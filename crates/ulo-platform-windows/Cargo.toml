@@ -1,0 +1,13 @@
+[package]
+name = "ulo-platform-windows"
+description = "Windows capture, rendering and window management for Universal Live Overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = ["Graphics_Capture"] }
+
+[lints]
+workspace = true

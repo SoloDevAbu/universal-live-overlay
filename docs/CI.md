@@ -1,0 +1,46 @@
+# CI
+
+GitHub Actions on free standard runners (the repository is public). The goal is the fewest
+minutes that still run every test that matters.
+
+## Workflows
+
+| Workflow | Runs when | What it does |
+|---|---|---|
+| `ci.yml` | Pull requests | All validation. |
+| `cache-seed.yml` | Push to `main` that changes `Cargo.lock`, a `Cargo.toml` or the toolchain | Compiles dependencies and saves the build cache. No tests, no lints. |
+| `audit.yml` | Weekly | Known-vulnerability check of Rust and npm dependencies. |
+
+## How minutes are kept low
+
+- **Nothing is validated twice.** `ci.yml` does not run on `main`. What passed on the pull
+  request is not run again after the merge.
+- **Jobs run only for what changed.** A change to the frontend does not compile Rust, and a
+  documentation-only pull request runs no build at all.
+- **One Rust compile per system.** The workspace is compiled only on Windows x64 and macOS
+  ARM64, the systems the app ships on. Lints and tests share that compile. The Linux jobs do
+  only cheap checks: formatting, license policy and the frontend.
+- **Superseded runs are cancelled** when a new commit is pushed to the same pull request.
+- **Caching.** GitHub lets a pull request read caches saved on `main` but not caches from
+  other pull requests. So pull requests only read the Rust cache, and `cache-seed.yml` saves
+  it on `main`, only when dependencies changed. This is the one thing that runs after a
+  merge, and it costs less than the cold builds it prevents.
+- **No debug info** in CI builds, which shortens compile and link time.
+
+## Merge rule
+
+`CI result` is the single check to wait for. It fails when any job failed and passes when
+jobs were skipped because their files did not change. Because CI does not run on `main`, a
+pull request should be up to date with `main` when another merge touched the same area.
+
+## Adding to CI
+
+Put a new check into the existing job that already has the right build, instead of adding a
+job that repeats setup. Benchmarks and installer builds get their own path filters.
+
+## Rules that keep the cache working
+
+- The `env:` blocks and the `shared-key` of the Rust cache must be identical in `ci.yml` and
+  `cache-seed.yml`. The cache key is derived from them, and a mismatch silently means cold builds.
+- Third-party actions are pinned to a full commit, with the version in a comment. Update the
+  commit and the comment together.

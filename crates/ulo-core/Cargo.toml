@@ -1,0 +1,18 @@
+[package]
+name = "ulo-core"
+description = "Platform-independent domain logic for Universal Live Overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

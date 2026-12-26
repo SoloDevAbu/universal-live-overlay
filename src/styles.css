@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens. Components use these names (bg-surface, text-muted, ...)
+ * and never raw colors, so light, dark and system appearance stay consistent.
+ */
+@theme {
+  --color-surface: light-dark(#ffffff, #16171a);
+  --color-surface-raised: light-dark(#f5f6f8, #1e2024);
+  --color-border: light-dark(#e3e5ea, #2c2f36);
+  --color-text: light-dark(#14161a, #f1f2f4);
+  --color-muted: light-dark(#5d6470, #9aa1ad);
+  --color-accent: light-dark(#3b5bfd, #7c93ff);
+  --color-danger: light-dark(#c62d3b, #ff7b86);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI Variable", "Segoe UI", sans-serif;
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+/* An explicit choice in Settings overrides the system appearance. */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+body {
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
