@@ -194,10 +194,7 @@ mod tests {
             }
 
             let opened = Storage::open(&path).expect("upgrade");
-            assert!(
-                opened.corrupt_file_moved_to.is_none(),
-                "from version {start}"
-            );
+            assert!(!opened.recovered_from_corruption, "from version {start}");
             let storage = opened.storage;
             assert_eq!(
                 storage.schema_version().expect("version"),

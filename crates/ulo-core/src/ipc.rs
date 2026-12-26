@@ -80,12 +80,13 @@ pub enum StorageHealth {
     Ok,
     /// The database file was damaged. It was renamed and kept next to the new,
     /// empty database, so settings and layouts are back to their defaults.
+    /// Reported on every start until `storage_acknowledge_recovery` is called.
     RecoveredFromCorruption,
     /// The database was written by a newer version of the app. It was left
     /// untouched, and changes made in this session are not saved.
     TemporaryNewerDatabase,
-    /// The database could not be opened or upgraded. It was left untouched,
-    /// and changes made in this session are not saved.
+    /// The database could not be opened or upgraded. Changes made in this
+    /// session are not saved.
     TemporaryUnavailable,
 }
 

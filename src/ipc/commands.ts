@@ -38,6 +38,14 @@ export function getStorageStatus(): Promise<StorageStatus> {
   return invoke<StorageStatus>("storage_status");
 }
 
+/**
+ * Call after the user has been shown that their damaged database was
+ * replaced (`recoveredFromCorruption`). Until then every start reports it.
+ */
+export function acknowledgeStorageRecovery(): Promise<StorageStatus> {
+  return invoke<StorageStatus>("storage_acknowledge_recovery");
+}
+
 export function getSettings(): Promise<Settings> {
   return invoke<Settings>("settings_get");
 }

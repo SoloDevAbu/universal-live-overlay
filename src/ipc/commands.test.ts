@@ -2,6 +2,7 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { describe, expect, it } from "vitest";
 import type { CommandError, Settings, StorageStatus } from "./commands";
 import {
+  acknowledgeStorageRecovery,
   getSettings,
   getStorageStatus,
   isCommandError,
@@ -96,5 +97,14 @@ describe("getStorageStatus", () => {
       return status;
     });
     await expect(getStorageStatus()).resolves.toEqual(status);
+  });
+
+  it("confirms that the user saw the recovery notice", async () => {
+    const status: StorageStatus = { health: "ok", persistent: true };
+    mockIPC((command) => {
+      expect(command).toBe("storage_acknowledge_recovery");
+      return status;
+    });
+    await expect(acknowledgeStorageRecovery()).resolves.toEqual(status);
   });
 });

@@ -21,7 +21,8 @@ fn storage_error(err: StorageError) -> CommandError {
             CommandError::new(ErrorCode::InvalidInput, reason.to_string())
         }
         other => {
-            tracing::error!(error = %other, "settings database error");
+            // The error's own text can hold the database path or stored values.
+            tracing::error!(error = %other.log_safe(), "settings database error");
             CommandError::new(
                 ErrorCode::Storage,
                 "Could not access the settings database.",
@@ -50,6 +51,13 @@ pub fn app_info(state: State<'_, AppState>) -> CommandResult<AppInfo> {
 #[tauri::command]
 pub fn storage_status(state: State<'_, AppState>) -> StorageStatus {
     state.storage_status()
+}
+
+/// Call after the user has been shown that their damaged database was
+/// replaced. Later starts then report a normal database again.
+#[tauri::command]
+pub fn storage_acknowledge_recovery(state: State<'_, AppState>) -> CommandResult<StorageStatus> {
+    state.acknowledge_storage_recovery().map_err(storage_error)
 }
 
 #[tauri::command]

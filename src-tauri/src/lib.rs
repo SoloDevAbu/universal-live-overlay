@@ -22,6 +22,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::storage_status,
+            commands::storage_acknowledge_recovery,
             commands::settings_get,
             commands::settings_update,
             commands::settings_reset,

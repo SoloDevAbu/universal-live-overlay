@@ -37,6 +37,9 @@ pub use overlays::{OverlayList, Overlays, StoredOverlay};
 pub use settings::SettingsStore;
 pub use shortcuts::{ShortcutBinding, Shortcuts};
 
+/// The `Display` text of this error must not be written to a log: SQLite
+/// puts the database path, which contains the user name, into some messages,
+/// and an encoding error can quote stored values. Log [`StorageError::log_safe`].
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
@@ -68,6 +71,41 @@ pub enum StorageError {
     AcceleratorTaken { action: String },
     #[error("a license key must not be empty")]
     InvalidLicenseKey,
+}
+
+impl StorageError {
+    /// A description for logs: the kind of failure and its error code, with
+    /// no path and no stored value.
+    pub fn log_safe(&self) -> String {
+        fn sqlite(err: &rusqlite::Error) -> String {
+            match err {
+                rusqlite::Error::SqliteFailure(failure, _) => format!(
+                    "SQLite {:?} (extended code {})",
+                    failure.code, failure.extended_code
+                ),
+                _ => "SQLite access error".to_owned(),
+            }
+        }
+        match self {
+            Self::Sqlite(err) => sqlite(err),
+            Self::Migration(rusqlite_migration::Error::RusqliteError { err, .. }) => {
+                format!("migration failed: {}", sqlite(err))
+            }
+            Self::Migration(_) => "migration failed".to_owned(),
+            Self::Io(err) => format!("file error: {}", err.kind()),
+            Self::Encode(err) => format!("encoding error: {:?}", err.classify()),
+            Self::AcceleratorTaken { .. } => "key combination already in use".to_owned(),
+            // These messages are fixed text and numbers.
+            Self::Corrupt
+            | Self::NewerSchema { .. }
+            | Self::InvalidSettings(_)
+            | Self::InvalidLayoutName
+            | Self::LayoutNameTaken
+            | Self::LayoutOrderMismatch
+            | Self::InvalidShortcut
+            | Self::InvalidLicenseKey => self.to_string(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;

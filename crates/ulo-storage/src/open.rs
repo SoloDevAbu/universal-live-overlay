@@ -20,15 +20,22 @@ const CORRUPT_FILES_KEPT: usize = 3;
 
 const BACKUP_INFIX: &str = ".backup-v";
 const CORRUPT_INFIX: &str = ".corrupt-";
+const PARTIAL_SUFFIX: &str = ".partial";
+/// Marker file that exists from the moment a damaged database is set aside
+/// until the user has been told. A file, not a database row, so that it
+/// survives when the new database cannot be created in the same start.
+const RECOVERY_NOTICE_SUFFIX: &str = ".recovery-notice";
 
 /// Result of [`Storage::open`].
 #[derive(Debug)]
 pub struct Opened {
     pub storage: Storage,
-    /// Set when the database file was damaged. The damaged file was renamed to
-    /// this path and a new, empty database was created in its place. The app
-    /// must tell the user, because their settings and layouts are gone.
-    pub corrupt_file_moved_to: Option<PathBuf>,
+    /// True when the database file was found damaged, on this start or an
+    /// earlier one, and the user has not been told yet. The damaged file was
+    /// renamed to `<name>.corrupt-<time>` and a new, empty database took its
+    /// place, so settings and layouts are gone. The app must tell the user
+    /// and then call [`Storage::acknowledge_recovery`].
+    pub recovered_from_corruption: bool,
 }
 
 impl Storage {
@@ -37,7 +44,7 @@ impl Storage {
     /// - A database from an older version is copied to a backup file next to
     ///   it and then upgraded in place.
     /// - A damaged file is renamed and replaced by a new, empty database; see
-    ///   [`Opened::corrupt_file_moved_to`].
+    ///   [`Opened::recovered_from_corruption`].
     /// - A database from a newer version is left untouched and
     ///   [`StorageError::NewerSchema`] is returned.
     /// - Any other failure (locked file, no permission, full disk) is returned
@@ -46,21 +53,33 @@ impl Storage {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        match open_file(path) {
-            Ok(storage) => Ok(Opened {
-                storage,
-                corrupt_file_moved_to: None,
-            }),
+        let storage = match open_file(path) {
             Err(err) if is_corruption(&err) => {
-                tracing::error!(error = %err, "the database file is damaged; starting a new one");
-                let moved_to = set_aside_corrupt_file(path)?;
-                Ok(Opened {
-                    storage: open_file(path)?,
-                    corrupt_file_moved_to: Some(moved_to),
-                })
+                tracing::error!(
+                    error = %err.log_safe(),
+                    "the database file is damaged; starting a new one"
+                );
+                set_aside_corrupt_file(path)?;
+                open_file(path)?
             }
-            Err(err) => Err(err),
-        }
+            other => other?,
+        };
+        Ok(Opened {
+            storage,
+            recovered_from_corruption: Self::recovery_pending(path),
+        })
+    }
+
+    /// Whether a damaged database at `path` was replaced and the user has
+    /// not been told yet. Also true when a recovery moved the damaged file
+    /// away but could not finish, so the next start still reports it.
+    pub fn recovery_pending(path: &Path) -> bool {
+        sibling(path, RECOVERY_NOTICE_SUFFIX).exists()
+    }
+
+    /// Call once the user has seen that their database was replaced.
+    pub fn acknowledge_recovery(path: &Path) -> Result<()> {
+        Ok(remove_if_present(&sibling(path, RECOVERY_NOTICE_SUFFIX))?)
     }
 
     /// Opens a private in-memory database. Used by tests, and by the app as a
@@ -151,7 +170,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 /// leave a half-written file that looks like a backup.
 fn back_up(conn: &Connection, path: &Path, version: u32) -> Result<()> {
     let target = sibling(path, &format!("{BACKUP_INFIX}{version:04}"));
-    let partial = sibling(path, &format!("{BACKUP_INFIX}{version:04}.partial"));
+    let partial = sibling(path, &format!("{BACKUP_INFIX}{version:04}{PARTIAL_SUFFIX}"));
     remove_if_present(&partial)?;
     let partial_text = partial.to_str().ok_or_else(|| {
         std::io::Error::new(
@@ -161,11 +180,13 @@ fn back_up(conn: &Connection, path: &Path, version: u32) -> Result<()> {
     })?;
     conn.execute("VACUUM INTO ?1", [partial_text])?;
     std::fs::rename(&partial, &target)?;
-    prune_siblings(path, BACKUP_INFIX, BACKUPS_KEPT);
+    prune_siblings(path, BACKUP_INFIX, BACKUPS_KEPT, &target);
     Ok(())
 }
 
 /// Renames a damaged database, and its write-ahead log files, out of the way.
+/// Fails only when the database file itself cannot be renamed; nothing has
+/// changed in that case.
 fn set_aside_corrupt_file(path: &Path) -> Result<PathBuf> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -173,20 +194,30 @@ fn set_aside_corrupt_file(path: &Path) -> Result<PathBuf> {
         .unwrap_or_default();
     // Zero-padded so the names sort by age. A counter keeps two recoveries
     // in the same second apart.
-    let target = (0u32..)
-        .map(|n| sibling(path, &format!("{CORRUPT_INFIX}{seconds:012}-{n}")))
+    let target = (0u32..1000)
+        .map(|n| sibling(path, &format!("{CORRUPT_INFIX}{seconds:012}-{n:03}")))
         .find(|candidate| !candidate.exists())
         .ok_or(StorageError::Corrupt)?;
     std::fs::rename(path, &target)?;
 
-    // A write-ahead log left behind would be replayed into the new database.
+    // From here on the user's data has moved, so nothing may stop the notice
+    // from being recorded, and later problems are logged instead of returned.
+    if let Err(err) = std::fs::write(sibling(path, RECOVERY_NOTICE_SUFFIX), b"") {
+        tracing::error!(error = %err.kind(), "could not record that the database was replaced");
+    }
+    // A write-ahead log left behind belongs to the damaged file. If it can be
+    // neither moved nor deleted, opening the new database decides: SQLite
+    // discards a log that does not match, or the open fails and is reported.
     for suffix in ["-wal", "-shm"] {
         let side_file = sibling(path, suffix);
-        if side_file.exists() && std::fs::rename(&side_file, sibling(&target, suffix)).is_err() {
-            remove_if_present(&side_file)?;
+        if side_file.exists()
+            && std::fs::rename(&side_file, sibling(&target, suffix)).is_err()
+            && let Err(err) = remove_if_present(&side_file)
+        {
+            tracing::error!(error = %err.kind(), "could not move a log file of the damaged database");
         }
     }
-    prune_siblings(path, CORRUPT_INFIX, CORRUPT_FILES_KEPT);
+    prune_siblings(path, CORRUPT_INFIX, CORRUPT_FILES_KEPT, &target);
     Ok(target)
 }
 
@@ -197,15 +228,21 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Deletes all but the `keep` newest copies named `<database><infix>...`.
-/// The names sort by age. A damaged copy has up to three files (main, `-wal`,
-/// `-shm`); they are kept or deleted together. This is housekeeping: a
-/// failure is logged and otherwise ignored, because the database itself is fine.
-fn prune_siblings(path: &Path, infix: &str, keep: usize) {
+/// Deletes all but `keep` copies named `<database><infix>...`: `newest`, which
+/// was just created and is always kept, and the ones whose names sort highest
+/// among the rest. A damaged copy has up to three files (main, `-wal`,
+/// `-shm`); they are kept or deleted together. Leftovers of an interrupted
+/// backup are deleted. This is housekeeping: a failure is logged and
+/// otherwise ignored, because the database itself is fine.
+fn prune_siblings(path: &Path, infix: &str, keep: usize, newest: &Path) {
     let (Some(dir), Some(file_name)) = (path.parent(), path.file_name()) else {
         return;
     };
     let prefix = format!("{}{infix}", file_name.to_string_lossy());
+    let newest = newest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -217,12 +254,21 @@ fn prune_siblings(path: &Path, infix: &str, keep: usize) {
         let name = name.strip_suffix("-wal").unwrap_or(name);
         name.strip_suffix("-shm").unwrap_or(name).to_owned()
     };
-    let mut copies: Vec<String> = names.iter().map(|name| copy_of(name)).collect();
-    copies.sort_unstable();
-    copies.dedup();
-    copies.truncate(copies.len().saturating_sub(keep));
 
-    for name in names.iter().filter(|name| copies.contains(&copy_of(name))) {
+    let mut older: Vec<String> = names
+        .iter()
+        .filter(|name| !name.ends_with(PARTIAL_SUFFIX))
+        .map(|name| copy_of(name))
+        .filter(|copy| *copy != newest)
+        .collect();
+    older.sort_unstable();
+    older.dedup();
+    older.truncate(older.len().saturating_sub(keep.saturating_sub(1)));
+
+    let doomed = names
+        .iter()
+        .filter(|name| name.ends_with(PARTIAL_SUFFIX) || older.contains(&copy_of(name)));
+    for name in doomed {
         if let Err(err) = std::fs::remove_file(dir.join(name)) {
             tracing::warn!(error = %err.kind(), "could not delete an old database copy");
         }
@@ -265,11 +311,22 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("nested").join("deeper").join("app.db");
         let opened = Storage::open(&path).expect("open");
-        assert!(opened.corrupt_file_moved_to.is_none());
+        assert!(!opened.recovered_from_corruption);
         assert_eq!(
             opened.storage.schema_version().expect("version"),
             LATEST_SCHEMA_VERSION
         );
+    }
+
+    /// The damaged copies next to `path`, without their log files.
+    fn corrupt_copies(path: &Path) -> Vec<PathBuf> {
+        let dir = path.parent().expect("parent");
+        files_in(dir)
+            .into_iter()
+            .filter(|name| name.contains(CORRUPT_INFIX) && !name.ends_with("-wal"))
+            .filter(|name| !name.ends_with("-shm"))
+            .map(|name| dir.join(name))
+            .collect()
     }
 
     #[test]
@@ -373,14 +430,10 @@ mod tests {
         std::fs::write(&path, &garbage).expect("write");
 
         let opened = Storage::open(&path).expect("recover");
-        let moved_to = opened.corrupt_file_moved_to.expect("reports recovery");
-        assert_eq!(std::fs::read(&moved_to).expect("kept"), garbage);
-        assert!(
-            moved_to
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("app.db.corrupt-"))
-        );
+        assert!(opened.recovered_from_corruption);
+        let copies = corrupt_copies(&path);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(&copies[0]).expect("kept"), garbage);
 
         // The new database works and is empty.
         assert_eq!(
@@ -391,13 +444,35 @@ mod tests {
         opened.storage.set_setting("probe", "2").expect("set");
         drop(opened.storage);
 
-        // The next start is a normal one.
+        // The notice stays until the user has seen it, across restarts.
         let again = Storage::open(&path).expect("reopen");
-        assert!(again.corrupt_file_moved_to.is_none());
+        assert!(again.recovered_from_corruption);
         assert_eq!(
             again.storage.get_setting("probe").expect("get").as_deref(),
             Some("2")
         );
+        drop(again);
+
+        Storage::acknowledge_recovery(&path).expect("acknowledge");
+        Storage::acknowledge_recovery(&path).expect("acknowledging twice is fine");
+        let normal = Storage::open(&path).expect("reopen");
+        assert!(!normal.recovered_from_corruption);
+        assert_eq!(corrupt_copies(&path).len(), 1, "the copy is kept");
+    }
+
+    #[test]
+    fn an_interrupted_recovery_is_still_reported_on_the_next_start() {
+        let dir = TempDir::new();
+        let path = dir.path().join("app.db");
+        std::fs::write(&path, b"main").expect("write");
+        // The damaged file was moved away, then the app stopped before it
+        // could create the new database.
+        set_aside_corrupt_file(&path).expect("set aside");
+        assert!(!path.exists());
+        assert!(Storage::recovery_pending(&path));
+
+        let opened = Storage::open(&path).expect("open");
+        assert!(opened.recovered_from_corruption);
     }
 
     #[test]
@@ -422,7 +497,8 @@ mod tests {
         std::fs::write(&path, &bytes).expect("damage");
 
         let opened = Storage::open(&path).expect("recover");
-        assert!(opened.corrupt_file_moved_to.is_some());
+        assert!(opened.recovered_from_corruption);
+        assert_eq!(corrupt_copies(&path).len(), 1);
         assert_eq!(opened.storage.get_setting("key-1").expect("get"), None);
     }
 
@@ -435,7 +511,7 @@ mod tests {
         std::fs::write(sibling(&path, "-shm"), b"stale index").expect("write shm");
 
         let opened = Storage::open(&path).expect("recover");
-        let moved_to = opened.corrupt_file_moved_to.expect("reports recovery");
+        let moved_to = corrupt_copies(&path).pop().expect("copy");
         // SQLite may delete a log it cannot use while it looks at the damaged
         // file. If it is still there, it must have moved with the copy.
         for (suffix, content) in [("-wal", &b"stale log"[..]), ("-shm", &b"stale index"[..])] {
@@ -471,7 +547,12 @@ mod tests {
             std::fs::read(sibling(&first, "-shm")).expect("shm"),
             b"index"
         );
-        assert_eq!(files_in(dir.path()).len(), 3, "nothing is left in place");
+        assert_eq!(
+            files_in(dir.path()).len(),
+            4,
+            "only the copy and the notice remain"
+        );
+        assert!(Storage::recovery_pending(&path));
 
         // A second recovery in the same second gets its own name.
         std::fs::write(&path, b"second").expect("write");
@@ -486,35 +567,85 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("app.db");
         for age in 1..=4 {
-            let old = sibling(&path, &format!("{CORRUPT_INFIX}{age:012}-0"));
+            let old = sibling(&path, &format!("{CORRUPT_INFIX}{age:012}-000"));
             std::fs::write(&old, b"old").expect("write");
             std::fs::write(sibling(&old, "-wal"), b"old").expect("write");
         }
         std::fs::write(&path, b"garbage ".repeat(200)).expect("write");
-        let moved_to = Storage::open(&path)
-            .expect("recover")
-            .corrupt_file_moved_to
-            .expect("reports recovery");
+        drop(Storage::open(&path).expect("recover"));
 
         let copies: Vec<String> = files_in(dir.path())
             .into_iter()
             .filter(|name| name.contains(CORRUPT_INFIX))
             .collect();
-        let newest = moved_to
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("name")
-            .to_owned();
+        assert_eq!(copies.len(), 5, "{copies:?}");
         assert_eq!(
-            copies,
+            copies[..4],
             [
-                "app.db.corrupt-000000000003-0".to_owned(),
-                "app.db.corrupt-000000000003-0-wal".to_owned(),
-                "app.db.corrupt-000000000004-0".to_owned(),
-                "app.db.corrupt-000000000004-0-wal".to_owned(),
-                newest,
+                "app.db.corrupt-000000000003-000",
+                "app.db.corrupt-000000000003-000-wal",
+                "app.db.corrupt-000000000004-000",
+                "app.db.corrupt-000000000004-000-wal",
             ]
         );
+    }
+
+    #[test]
+    fn the_copy_just_made_is_kept_even_when_its_name_sorts_lowest() {
+        let dir = TempDir::new();
+        let path = dir.path().join("app.db");
+
+        // Damaged copies dated in the future, as after a clock change.
+        for n in 0..CORRUPT_FILES_KEPT {
+            let future = sibling(&path, &format!("{CORRUPT_INFIX}999999999999-{n:03}"));
+            std::fs::write(&future, b"future").expect("write");
+        }
+        std::fs::write(&path, b"the user's data").expect("write");
+        let moved_to = set_aside_corrupt_file(&path).expect("set aside");
+        assert_eq!(std::fs::read(&moved_to).expect("kept"), b"the user's data");
+        assert_eq!(corrupt_copies(&path).len(), CORRUPT_FILES_KEPT);
+
+        // Backups of higher versions, as after restoring an old database file.
+        for version in [3, 4] {
+            std::fs::write(
+                sibling(&path, &format!("{BACKUP_INFIX}{version:04}")),
+                b"old",
+            )
+            .expect("write");
+        }
+        create_at_version(&path, 1);
+        drop(Storage::open(&path).expect("upgrade"));
+        let backups: Vec<String> = files_in(dir.path())
+            .into_iter()
+            .filter(|name| name.contains(BACKUP_INFIX))
+            .collect();
+        assert_eq!(backups, ["app.db.backup-v0001", "app.db.backup-v0004"]);
+    }
+
+    #[test]
+    fn leftovers_of_an_interrupted_backup_do_not_count_as_backups() {
+        let dir = TempDir::new();
+        let path = dir.path().join("app.db");
+        std::fs::write(sibling(&path, ".backup-v0002"), b"real").expect("write");
+        std::fs::write(sibling(&path, ".backup-v0009.partial"), b"half").expect("write");
+        create_at_version(&path, 3);
+        drop(Storage::open(&path).expect("upgrade"));
+        let backups: Vec<String> = files_in(dir.path())
+            .into_iter()
+            .filter(|name| name.contains(BACKUP_INFIX))
+            .collect();
+        assert_eq!(backups, ["app.db.backup-v0002", "app.db.backup-v0003"]);
+    }
+
+    #[test]
+    fn the_log_text_of_an_error_does_not_contain_the_path() {
+        let dir = TempDir::new();
+        let path = dir.path().join("user-name-in-path").join("app.db");
+        std::fs::create_dir_all(&path).expect("mkdir");
+        let err = Storage::open(&path).expect_err("cannot open a directory");
+        let text = err.log_safe();
+        assert!(!text.contains("user-name-in-path"), "{text}");
+        assert!(text.starts_with("SQLite "), "{text}");
     }
 
     #[test]
