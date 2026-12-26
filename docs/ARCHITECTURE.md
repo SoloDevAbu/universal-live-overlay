@@ -77,7 +77,29 @@ src/
 
 One SQLite file in the app data directory, opened in WAL mode. Migrations are numbered SQL
 files in `crates/ulo-storage/migrations/` and are append-only: a shipped migration is never
-edited. Only configuration is stored, never captured frames.
+edited, and a test pins the content of each one. Only configuration is stored, never captured frames.
+
+- **Repositories.** `Storage` owns the connection and hands out one small repository per kind
+  of data: `settings()`, `layouts()`, `overlays()` (the working session), `shortcuts()`, `license()`.
+- **Settings** are the `Settings` struct in `ulo_core::settings`, one database row per field.
+  A new field needs a default and no migration. A stored value that is missing or no longer
+  valid falls back to its default.
+- **Overlay configurations** (in `overlays` and `layout_items`) are JSON documents. Their Rust
+  type belongs to the overlay model, not to storage: the repositories are generic over it. A
+  new overlay option is a new field with `#[serde(default)]`, not a migration. A document that
+  cannot be read is skipped and counted, never fatal.
+- **Shortcuts** store only what the user changed. Defaults live with the shortcut code.
+  Accelerators must be passed in one canonical spelling, because uniqueness is checked as text.
+- **Opening the file** (`Storage::open`):
+  - older schema: the file is copied to `app.db.backup-v<version>` and then upgraded (2 backups kept);
+  - damaged file: it is renamed to `app.db.corrupt-<time>` and a new database is created (3 kept).
+    A marker file keeps this reported on every start until the user has been told;
+  - newer schema, or any other failure: the file is left untouched and an error is returned.
+- **The app always starts.** When the file cannot be used, `src-tauri` runs on an in-memory
+  database for the session. The `storage_status` command tells the frontend, which must tell
+  the user and then call `storage_acknowledge_recovery`.
+- **Logging.** Log `StorageError::log_safe()`, never the error's own text: SQLite puts the
+  database path, which contains the user name, into some messages.
 
 ## Error handling and logging
 

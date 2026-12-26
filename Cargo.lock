@@ -3327,6 +3327,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 name = "ulo-app"
 version = "0.1.0"
 dependencies = [
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",
@@ -3368,7 +3369,11 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "rusqlite_migration",
+ "serde",
+ "serde_json",
  "thiserror 2.0.24",
+ "tracing",
+ "ulo-core",
 ]
 
 [[package]]

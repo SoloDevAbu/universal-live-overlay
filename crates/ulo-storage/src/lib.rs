@@ -1,32 +1,114 @@
 //! Local SQLite persistence.
 //!
-//! The database stores configuration only: settings, and later layouts and
-//! shortcuts. Captured screen content is never written here.
+//! The database stores configuration only: settings, saved layouts, the
+//! overlays of the working session, shortcuts and the license key. Captured
+//! screen content is never written here.
 //!
 //! Schema changes are made by adding a new numbered file to `migrations/` and
-//! appending it to [`MIGRATIONS`]. A migration that has shipped is never edited
-//! or removed, so existing user data always upgrades in place.
+//! appending it to the list in `migrations.rs`. A migration that has shipped
+//! is never edited or removed, so existing user data always upgrades in place.
+//!
+//! [`Storage`] owns the connection. Each kind of data has its own small
+//! repository, reached through [`Storage::settings`], [`Storage::layouts`],
+//! [`Storage::overlays`], [`Storage::shortcuts`] and [`Storage::license`].
+//!
+//! Nothing in this crate logs stored values: window titles, layout names and
+//! the license key must stay out of the logs.
 
-use std::path::Path;
-use std::sync::LazyLock;
+mod layouts;
+mod license;
+mod migrations;
+mod open;
+mod overlays;
+mod settings;
+mod shortcuts;
+#[cfg(test)]
+mod test_support;
 
-use rusqlite::{Connection, OptionalExtension, params};
-use rusqlite_migration::{M, Migrations};
+use rusqlite::Connection;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
+pub use layouts::{Layout, LayoutSummary, Layouts, MAX_LAYOUT_NAME_CHARS};
+pub use license::{License, StoredLicense};
+pub use migrations::LATEST_SCHEMA_VERSION;
+pub use open::Opened;
+pub use overlays::{OverlayList, Overlays, StoredOverlay};
+pub use settings::SettingsStore;
+pub use shortcuts::{ShortcutBinding, Shortcuts};
+
+/// The `Display` text of this error must not be written to a log: SQLite
+/// puts the database path, which contains the user name, into some messages,
+/// and an encoding error can quote stored values. Log [`StorageError::log_safe`].
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("migration error: {0}")]
     Migration(#[from] rusqlite_migration::Error),
-    #[error("could not create the data directory: {0}")]
+    #[error("file error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("the database file is damaged")]
+    Corrupt,
+    #[error(
+        "the database was written by a newer version of the app (schema {found}, this version supports up to {supported})"
+    )]
+    NewerSchema { found: u32, supported: u32 },
+    #[error("could not encode a value for storage: {0}")]
+    Encode(#[from] serde_json::Error),
+    #[error("invalid setting: {0}")]
+    InvalidSettings(#[from] ulo_core::SettingsError),
+    #[error("a layout name must have between 1 and {MAX_LAYOUT_NAME_CHARS} characters")]
+    InvalidLayoutName,
+    #[error("another layout already has this name")]
+    LayoutNameTaken,
+    #[error("the list of layouts to reorder does not match the saved layouts")]
+    LayoutOrderMismatch,
+    #[error("a shortcut action and its key combination must not be empty")]
+    InvalidShortcut,
+    /// The key combination already belongs to the action named here.
+    #[error("the key combination is already used by another action")]
+    AcceleratorTaken { action: String },
+    #[error("a license key must not be empty")]
+    InvalidLicenseKey,
+}
+
+impl StorageError {
+    /// A description for logs: the kind of failure and its error code, with
+    /// no path and no stored value.
+    pub fn log_safe(&self) -> String {
+        fn sqlite(err: &rusqlite::Error) -> String {
+            match err {
+                rusqlite::Error::SqliteFailure(failure, _) => format!(
+                    "SQLite {:?} (extended code {})",
+                    failure.code, failure.extended_code
+                ),
+                _ => "SQLite access error".to_owned(),
+            }
+        }
+        match self {
+            Self::Sqlite(err) => sqlite(err),
+            Self::Migration(rusqlite_migration::Error::RusqliteError { err, .. }) => {
+                format!("migration failed: {}", sqlite(err))
+            }
+            Self::Migration(_) => "migration failed".to_owned(),
+            Self::Io(err) => format!("file error: {}", err.kind()),
+            Self::Encode(err) => format!("encoding error: {:?}", err.classify()),
+            Self::AcceleratorTaken { .. } => "key combination already in use".to_owned(),
+            // These messages are fixed text and numbers.
+            Self::Corrupt
+            | Self::NewerSchema { .. }
+            | Self::InvalidSettings(_)
+            | Self::InvalidLayoutName
+            | Self::LayoutNameTaken
+            | Self::LayoutOrderMismatch
+            | Self::InvalidShortcut
+            | Self::InvalidLicenseKey => self.to_string(),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
-
-static MIGRATIONS: LazyLock<Migrations<'static>> =
-    LazyLock::new(|| Migrations::new(vec![M::up(include_str!("../migrations/0001_settings.sql"))]));
 
 /// Handle to the application database.
 #[derive(Debug)]
@@ -35,121 +117,75 @@ pub struct Storage {
 }
 
 impl Storage {
-    /// Opens the database at `path`, creating it and its directory if needed,
-    /// and applies any migrations that have not run yet.
-    pub fn open(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        Self::init(Connection::open(path)?)
-    }
-
-    /// Opens a private in-memory database. Used by tests.
-    pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
-    }
-
-    fn init(mut conn: Connection) -> Result<Self> {
-        // WAL keeps readers and the writer from blocking each other and makes
-        // a crash mid-write recoverable. It is a no-op for in-memory databases.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        MIGRATIONS.to_latest(&mut conn)?;
-        Ok(Self { conn })
-    }
-
     /// Number of migrations applied to this database.
     pub fn schema_version(&self) -> Result<u32> {
-        Ok(self
-            .conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))?)
+        open::user_version(&self.conn)
     }
 
-    /// Reads a setting. Returns `None` when it has never been set.
-    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?)
+    /// Application settings.
+    pub fn settings(&self) -> SettingsStore<'_> {
+        SettingsStore::new(&self.conn)
     }
 
-    /// Creates or replaces a setting.
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE
-             SET value = excluded.value, updated_at = unixepoch()",
-            params![key, value],
-        )?;
-        Ok(())
+    /// Saved layouts.
+    pub fn layouts(&self) -> Layouts<'_> {
+        Layouts::new(&self.conn)
     }
 
-    /// Removes a setting. Returns whether it existed.
-    pub fn delete_setting(&self, key: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM settings WHERE key = ?1", params![key])?
-            > 0)
+    /// Overlays of the current working session.
+    pub fn overlays(&self) -> Overlays<'_> {
+        Overlays::new(&self.conn)
+    }
+
+    /// Keyboard shortcuts the user changed.
+    pub fn shortcuts(&self) -> Shortcuts<'_> {
+        Shortcuts::new(&self.conn)
+    }
+
+    /// The license key entered on this device.
+    pub fn license(&self) -> License<'_> {
+        License::new(&self.conn)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Whether `err` is a UNIQUE or PRIMARY KEY violation.
+fn is_unique_violation(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+    )
+}
 
-    #[test]
-    fn migrations_are_valid() {
-        MIGRATIONS
-            .validate()
-            .expect("migrations must apply cleanly");
-    }
+/// Encodes an overlay configuration for a `config` column.
+fn encode_config<C: Serialize>(config: &C) -> Result<String> {
+    Ok(serde_json::to_string(config)?)
+}
 
-    #[test]
-    fn new_database_is_at_latest_schema() {
-        let storage = Storage::open_in_memory().expect("open");
-        assert_eq!(storage.schema_version().expect("version"), 1);
-    }
-
-    #[test]
-    fn settings_round_trip() {
-        let storage = Storage::open_in_memory().expect("open");
-        assert_eq!(storage.get_setting("theme").expect("get"), None);
-        storage.set_setting("theme", "\"dark\"").expect("set");
-        storage
-            .set_setting("theme", "\"light\"")
-            .expect("overwrite");
-        assert_eq!(
-            storage.get_setting("theme").expect("get").as_deref(),
-            Some("\"light\"")
-        );
-        assert!(storage.delete_setting("theme").expect("delete"));
-        assert!(!storage.delete_setting("theme").expect("delete again"));
-    }
-
-    #[test]
-    fn data_survives_reopening_the_file() {
-        let dir = std::env::temp_dir().join(format!("ulo-storage-test-{}", std::process::id()));
-        let path = dir.join("nested").join("app.db");
-        {
-            let storage = Storage::open(&path).expect("create");
-            storage.set_setting("launchAtStartup", "true").expect("set");
+/// Decodes `config` columns in order. A document that no longer fits the
+/// model (written by a newer version, or damaged) is counted instead of
+/// failing the whole read, so one bad row cannot hide the others.
+fn decode_configs<C: DeserializeOwned>(
+    rows: impl Iterator<Item = rusqlite::Result<(i64, String)>>,
+    table: &'static str,
+) -> Result<(Vec<(i64, C)>, u32)> {
+    let mut decoded = Vec::new();
+    let mut unreadable = 0;
+    for row in rows {
+        let (id, text) = row?;
+        match serde_json::from_str(&text) {
+            Ok(config) => decoded.push((id, config)),
+            Err(_) => {
+                // The error text can quote stored values, so only the place is logged.
+                tracing::warn!(
+                    table,
+                    id,
+                    "skipped an overlay configuration that could not be read"
+                );
+                unreadable += 1;
+            }
         }
-        {
-            let storage = Storage::open(&path).expect("reopen");
-            assert_eq!(storage.schema_version().expect("version"), 1);
-            assert_eq!(
-                storage
-                    .get_setting("launchAtStartup")
-                    .expect("get")
-                    .as_deref(),
-                Some("true")
-            );
-        }
-        std::fs::remove_dir_all(&dir).expect("clean up");
     }
+    Ok((decoded, unreadable))
 }
