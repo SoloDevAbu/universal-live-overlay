@@ -25,6 +25,9 @@ export function AppShell() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      // Not while a dialog is open: it would be thrown away, and the shortcut
+      // recorder needs these keys for itself.
+      if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
       const route = routeForKey(event);
       if (!route) return;
       event.preventDefault();

@@ -140,6 +140,8 @@ describe("Overlay manager", () => {
       "true",
     );
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Tutorial video copy");
+    // The pressed button was replaced with the panel: focus moves to the copy's tab.
+    expect(screen.getByRole("tab", { name: /Tutorial video copy/ })).toHaveFocus();
   });
 
   it("asks before removing, and keeps the overlay on Cancel", async () => {

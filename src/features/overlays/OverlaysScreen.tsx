@@ -1,6 +1,6 @@
 import { Copy, Eye, EyeOff, Layers, Play, Snowflake, Trash2, TriangleAlert } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   Button,
@@ -32,6 +32,24 @@ export function OverlaysScreen() {
   const [chosenId, setChosenId] = useState<string>();
   // The chosen overlay can disappear (removed here, or closed elsewhere): fall back to the first.
   const selected = overlays.find((overlay) => overlay.id === chosenId) ?? overlays[0];
+  const tabListRef = useRef<HTMLDivElement>(null);
+  const focusAfterSelect = useRef<string>(undefined);
+  const selectedId = selected?.id;
+
+  // Selecting a new overlay replaces the details panel, and with it the button
+  // that was pressed. Focus goes to the new overlay's tab so it is not lost.
+  useEffect(() => {
+    if (!selectedId || focusAfterSelect.current !== selectedId) return;
+    focusAfterSelect.current = undefined;
+    tabListRef.current
+      ?.querySelector<HTMLElement>(`[data-overlay-id="${CSS.escape(selectedId)}"]`)
+      ?.focus();
+  }, [selectedId]);
+
+  function selectAndFocus(id: string) {
+    focusAfterSelect.current = id;
+    setChosenId(id);
+  }
 
   const newCapture = (
     <Button asChild variant="primary">
@@ -66,13 +84,14 @@ export function OverlaysScreen() {
         onValueChange={setChosenId}
         className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-start gap-5"
       >
-        <Tabs.List aria-label="Overlays" className="flex flex-col gap-1.5">
+        <Tabs.List ref={tabListRef} aria-label="Overlays" className="flex flex-col gap-1.5">
           {overlays.map((overlay) => {
             const Icon = SOURCE_KIND_ICONS[overlay.sourceKind];
             return (
               <Tabs.Trigger
                 key={overlay.id}
                 value={overlay.id}
+                data-overlay-id={overlay.id}
                 className={cn(
                   "flex items-center gap-3 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors",
                   "hover:bg-surface-hover data-[state=active]:border-accent data-[state=active]:bg-accent-soft",
@@ -91,7 +110,7 @@ export function OverlaysScreen() {
           })}
         </Tabs.List>
         <Tabs.Content value={selected.id} className="rounded-xl border border-border p-4">
-          <OverlayDetails key={selected.id} overlay={selected} onSelect={setChosenId} />
+          <OverlayDetails key={selected.id} overlay={selected} onSelect={selectAndFocus} />
         </Tabs.Content>
       </Tabs.Root>
     </>

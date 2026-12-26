@@ -3,8 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { APP_ROUTES } from "./app/routes";
+import { useLayoutsStore } from "./stores/layouts";
 import { useOverlaysStore } from "./stores/overlays";
-import { makeOverlay, mockAppInfo, renderApp } from "./test/render";
+import { useShortcutsStore } from "./stores/shortcuts";
+import { makeLayout, makeOverlay, mockAppInfo, renderApp } from "./test/render";
 
 const HEADINGS = [
   "Home",
@@ -93,6 +95,39 @@ describe("navigation", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Home" })).toBeInTheDocument();
   });
 
+  it("leaves Control and a digit to an open dialog", async () => {
+    mockAppInfo();
+    useLayoutsStore.setState({ layouts: [makeLayout({ name: "Coding" })] });
+    const { user } = renderApp("/layouts");
+    await user.click(screen.getByRole("button", { name: "Rename Coding" }));
+    await user.type(screen.getByRole("textbox", { name: "Name" }), " at night");
+
+    await user.keyboard("{Control>}6{/Control}");
+
+    // The screen behind a modal dialog is hidden from assistive technology.
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Saved layouts", hidden: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Coding at night");
+  });
+
+  it("lets Control and a digit be recorded as a shortcut", async () => {
+    mockAppInfo();
+    const { user } = renderApp("/shortcuts");
+    await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
+
+    await user.keyboard("{Control>}1{/Control}");
+
+    expect(screen.getByRole("textbox", { name: "New shortcut" })).toHaveTextContent(
+      "Control plus 1",
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(useShortcutsStore.getState().bindings.newCapture).toBe("Ctrl+1");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Keyboard shortcuts" }),
+    ).toBeInTheDocument();
+  });
+
   it("sends an unknown address to Home", () => {
     mockAppInfo();
     renderApp("/no-such-screen");
@@ -126,7 +161,6 @@ describe("error boundary", () => {
     // React reports the caught error to the console: keep the test output clean.
     vi.spyOn(console, "error").mockImplementation(() => {});
     // A layout whose name is not a string makes the Home screen throw while rendering.
-    const { useLayoutsStore } = await import("./stores/layouts");
     useLayoutsStore.setState({
       layouts: [
         { id: "bad", name: Symbol("bad") as unknown as string, overlayCount: 1, updatedAt: "" },
@@ -145,7 +179,6 @@ describe("error boundary", () => {
   it("clears the error when another screen is opened", async () => {
     mockAppInfo();
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const { useLayoutsStore } = await import("./stores/layouts");
     useLayoutsStore.setState({
       layouts: [
         { id: "bad", name: Symbol("bad") as unknown as string, overlayCount: 1, updatedAt: "" },
