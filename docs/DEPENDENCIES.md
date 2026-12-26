@@ -31,7 +31,7 @@ needs a line here saying why it is safe to sell with.
 | rusqlite | SQLite access | MIT |
 | SQLite (bundled by rusqlite) | Database engine | Public domain |
 | rusqlite_migration | Schema migrations | Apache-2.0 |
-| windows | Windows APIs | MIT OR Apache-2.0 |
+| windows, windows-numerics | Windows APIs and their matrix type (same project) | MIT OR Apache-2.0 |
 | objc2-foundation | macOS APIs | MIT |
 | react, react-dom | UI | MIT |
 | @tauri-apps/api | Frontend side of IPC | MIT OR Apache-2.0 |

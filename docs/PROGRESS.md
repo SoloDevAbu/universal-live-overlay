@@ -2,6 +2,40 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 1W: Windows capture and rendering proof (done)
+
+- `ulo-platform-windows` captures monitors and windows with Windows Graphics Capture and shows
+  the frames in a borderless always-on-top window through a Direct3D 11 flip-model swap chain
+  and DirectComposition. A frame stays a GPU texture from capture to present. Crop and scaling
+  happen in the one draw call. The decisions are in [ARCHITECTURE.md](ARCHITECTURE.md).
+- A synthetic frame source, pixel-correctness tests (pattern in, swap chain read back),
+  end-to-end capture tests (a window with known pixels is captured and followed to the
+  overlay), source-closed detection, and a cleanup test of 100 start and stop cycles.
+- Real capture works on the GitHub Windows runner, so all of this runs in CI, not only the
+  synthetic path. The runner has no GPU: Direct3D and the desktop compositor run in software.
+- Windows scenarios for `ulo-bench` and the baseline `crates/ulo-bench/baselines/windows-x64.json`.
+  Baseline on the hosted runner (debug build, software rendering): idle 0.00 % CPU; synthetic
+  1080p source at 60 FPS shown at 49 FPS with 6.5 ms median latency and 12 % CPU; real window
+  capture of a 720p window at 37 FPS with 10 ms median latency and 10 % CPU; 50 create and
+  destroy cycles grow memory by 0.09 MB. The frame rates are capped by the runner's software
+  compositor, and the CPU figure is the cost of drawing in software.
+
+**Found on the way, for later phases:**
+- Windows keeps one connection to its capture service (an "ALPC Port" handle) open for every
+  capture session ever started, also after the session is closed correctly. It is outside
+  our control. The cleanup test allows exactly that and nothing else. Phase 4 already shares
+  one session per source, which keeps the number small; Phase 12 should confirm it on real hardware.
+- Windows reports process CPU time sampled at its clock tick, which is useless for work that
+  runs a few milliseconds per frame (1 %, 9 % and 20 % for the same run). The benchmark
+  counts processor cycles instead. Later performance work must use the same measure.
+- Dragging an overlay with the system's own move loop stops it rendering until the mouse
+  button is released. Phase 5 has to move the window from mouse messages itself.
+- A window with the overlay styles (tool window, no activation) cannot itself be captured by
+  Windows Graphics Capture. That is welcome for overlays, and it means source lists in Phase 4
+  must expect some windows to be refused.
+- Not provable on hosted runners, listed for the real-device pass in Phase 13: frame rate and
+  latency on a real GPU and display, video memory use, mixed-DPI monitors, DRM-protected
+  content, behaviour when the GPU device is lost.
 ## Phase 3: Persistence and settings (done)
 
 - Schema versions 2 to 5: `layouts`, `layout_items`, `overlays` (working session), `shortcuts`, `license`.

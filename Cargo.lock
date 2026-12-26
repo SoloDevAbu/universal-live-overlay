@@ -3340,6 +3340,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ulo-bench"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "ulo-platform-macos",
+ "ulo-platform-windows",
+]
+
+[[package]]
 name = "ulo-core"
 version = "0.1.0"
 dependencies = [
@@ -3360,7 +3371,9 @@ dependencies = [
 name = "ulo-platform-windows"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.24",
  "windows 0.101.0",
+ "windows-numerics 0.101.0",
 ]
 
 [[package]]

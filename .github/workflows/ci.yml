@@ -132,6 +132,16 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      # Fails when a metric regresses past the baseline in
+      # crates/ulo-bench/baselines. The report is printed to the log.
+      # Built with --workspace so Cargo resolves features exactly as in the
+      # steps above and reuses their build; `cargo run -p` would resolve
+      # them for one package and compile the dependencies a second time.
+      - name: Benchmark against the baseline
+        shell: bash
+        run: |
+          cargo build --workspace --bin ulo-bench --locked
+          target/debug/ulo-bench run --check
       - name: Check that the TypeScript bindings match the Rust types
         shell: bash
         run: |

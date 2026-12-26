@@ -1,19 +1,31 @@
 //! Windows implementation: Windows Graphics Capture, Direct3D 11 / DXGI and
 //! Win32 overlay windows. The crate is empty on every other system.
+//!
+//! The frame path is: a capture source hands out a GPU texture, the overlay
+//! surface draws it into a flip-model swap chain, DirectComposition shows the
+//! swap chain in a borderless window. A frame is never copied to system memory
+//! on that path. [`diagnostics`] can read pixels back, for tests only.
 #![cfg(windows)]
 
-use windows::Graphics::Capture::GraphicsCaptureSession;
+pub mod capture;
+pub mod diagnostics;
+mod error;
+mod event;
+pub mod frame;
+pub mod gpu;
+pub mod metrics;
+pub mod overlay;
+pub mod surface;
+pub mod synthetic;
+pub mod time;
+pub mod window;
 
-/// Whether this Windows build offers Windows Graphics Capture.
-pub fn is_capture_supported() -> bool {
-    GraphicsCaptureSession::IsSupported().unwrap_or(false)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn capture_support_can_be_queried() {
-        // The answer depends on the machine; the call itself must not fail.
-        let _ = super::is_capture_supported();
-    }
-}
+pub use capture::{CaptureOptions, CaptureTarget, WgcSession, is_capture_supported};
+pub use error::{PlatformError, Result};
+pub use frame::{Frame, FrameSource, PixelSize};
+pub use gpu::{AdapterKind, AdapterPreference, GpuDevice};
+pub use overlay::{Overlay, OverlayConfig, PresentedFrame};
+pub use surface::{OverlaySurface, SourceCrop};
+pub use synthetic::{SyntheticPattern, SyntheticSource};
+pub use time::QpcTime;
+pub use window::{OverlayWindow, WindowRect};
