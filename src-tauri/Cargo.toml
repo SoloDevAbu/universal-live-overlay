@@ -25,6 +25,9 @@ tracing.workspace = true
 ulo-core.workspace = true
 ulo-storage.workspace = true
 
+[dev-dependencies]
+rusqlite.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 ulo-platform-windows.workspace = true
 

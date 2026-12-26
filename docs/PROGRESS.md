@@ -30,6 +30,24 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Not provable on hosted runners, listed for the real-device pass in Phase 13: frame rate and
   latency on a real GPU and display, video memory use, mixed-DPI monitors, DRM-protected
   content, behaviour when the GPU device is lost.
+## Phase 3: Persistence and settings (done)
+
+- Schema versions 2 to 5: `layouts`, `layout_items`, `overlays` (working session), `shortcuts`, `license`.
+- Typed repositories in `ulo-storage` for settings, layouts, session overlays, shortcuts and the license key.
+- `Settings` model with defaults and validation in `ulo-core`; commands `settings_get`,
+  `settings_update`, `settings_reset`, `storage_status` and `storage_acknowledge_recovery`, with wrappers in `src/ipc/commands.ts`.
+- Backup before a schema upgrade, recovery from a damaged file, and an in-memory fallback so the app always starts.
+- Tests: upgrade from every earlier schema version with data, round trips for each repository, damaged-file recovery.
+
+**For later phases:**
+- Phases 4 and 5 define the overlay configuration type. Storage takes any serde type, see ARCHITECTURE.md.
+- Phase 6 shows the `storage_status` result to the user, then calls `storage_acknowledge_recovery`, and builds the Settings screen on the settings commands.
+- Phase 7 applies `launchAtStartup`, `startMinimized` and `closeToTray`, and owns shortcut defaults and accelerator spelling.
+- Phase 8 uses `layouts()` and applies `restoreLastLayout`. Phase 9 verifies the key kept by `license()`.
+- Phase 11 applies `checkForUpdates`.
+- The draft `Settings` in `src/ipc/models.ts` differs from the real one (`theme` is `appearance`,
+  `captureScale` is `resolutionScalePercent`). Phase 6 switches the settings store to the generated type.
+
 ## Phase 2: App shell and design system (done)
 
 - Sidebar navigation and routing for the six screens, each with empty states. `Ctrl` / `Cmd` + `1` to `6` switches screens.
