@@ -510,19 +510,23 @@ mod macos {
         Ok(())
     }
 
-    // TEMPORARY: is the memory closed sessions leave behind bounded?
+    // TEMPORARY: what makes a closed session keep one frame buffer?
     fn diagnose_session_memory(context: &Context) -> Outcome {
+        use std::sync::atomic::Ordering::Relaxed;
         let settled = || {
             let mut lowest = f64::MAX;
-            for _ in 0..12 {
+            for _ in 0..10 {
                 standalone::pump(context.mtm, Duration::from_millis(500));
                 let memory = ProcessSample::now().expect("macOS").memory_bytes;
                 lowest = lowest.min(memory as f64 / 1_048_576.0);
             }
             lowest
         };
-        let cycles = |count: u32, frames: bool| {
-            for _ in 0..count {
+        // live: how long frames flow. after: pause between the last frame
+        // and closing. hide: hide the panel before the pause. single: one
+        // synchronous frame instead of a stream.
+        let cycles = |live: u64, after: u64, hide: bool, single: bool| {
+            for _ in 0..50 {
                 standalone::with_autorelease_pool(|| {
                     let options = OverlayOptions {
                         x: 40.0,
@@ -537,49 +541,58 @@ mod macos {
                         &options,
                     ));
                     panel.show();
-                    let mut source = if frames {
+                    if single {
                         let mut presenter = panel.presenter();
-                        Some(ok(SyntheticSource::start(
+                        let frame = ok(pattern_frame(Size::new(320, 180), 0));
+                        presenter.present(&frame);
+                        standalone::pump(context.mtm, Duration::from_millis(live));
+                    } else {
+                        let mut presenter = panel.presenter();
+                        let mut source = ok(SyntheticSource::start(
                             Size::new(320, 180),
                             240,
                             move |frame| {
                                 presenter.present(&frame);
                             },
-                        )))
-                    } else {
-                        None
-                    };
-                    standalone::pump(context.mtm, Duration::from_millis(30));
-                    if let Some(source) = source.as_mut() {
+                        ));
+                        standalone::pump(context.mtm, Duration::from_millis(live));
                         source.stop();
+                    }
+                    if hide {
+                        panel.hide();
+                    }
+                    if after > 0 {
+                        standalone::pump(context.mtm, Duration::from_millis(after));
                     }
                     drop(panel);
                 });
                 standalone::pump(context.mtm, Duration::from_millis(5));
             }
         };
-        let start = settled();
-        let mut total = 0;
-        for step in [50, 50] {
-            cycles(step, true);
-            total += step;
-            println!(
-                "    DIAG after {total} sessions: {:.1} MB above the start",
-                settled() - start
-            );
-        }
-        ulo_platform_macos::DIAG_DETACH.store(true, std::sync::atomic::Ordering::Relaxed);
-        cycles(100, true);
-        println!(
-            "    DIAG after 100 sessions without presented handlers: {:.1} MB above the start",
-            settled() - start
-        );
-        ulo_platform_macos::DIAG_DETACH.store(false, std::sync::atomic::Ordering::Relaxed);
-        cycles(100, false);
-        println!(
-            "    DIAG after 100 frameless sessions: {:.1} MB above the start",
-            settled() - start
-        );
+        let mut last = settled();
+        let mut report = |name: &str| {
+            let now = settled();
+            println!("    DIAG {name}: {:.3} MB per session", (now - last) / 50.0);
+            last = now;
+        };
+        cycles(30, 0, false, false);
+        report("as built");
+        ulo_platform_macos::DIAG_DETACH.store(true, Relaxed);
+        cycles(30, 0, false, false);
+        report("no presented handlers");
+        ulo_platform_macos::DIAG_DETACH.store(false, Relaxed);
+        cycles(30, 150, false, false);
+        report("150 ms pause before closing");
+        cycles(30, 150, true, false);
+        report("hidden, then 150 ms pause");
+        cycles(30, 0, false, true);
+        report("one frame only");
+        cycles(300, 0, false, false);
+        report("300 ms of frames");
+        ulo_platform_macos::DIAG_DETACH.store(true, Relaxed);
+        cycles(30, 150, true, false);
+        report("no handlers, hidden, pause");
+        ulo_platform_macos::DIAG_DETACH.store(false, Relaxed);
         Ok(())
     }
 
