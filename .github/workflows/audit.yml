@@ -1,0 +1,23 @@
+# Weekly check for known vulnerabilities in dependencies. Kept out of pull
+# request CI so a newly published advisory cannot block unrelated work.
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+      - uses: pnpm/action-setup@v4
+      - run: pnpm audit --prod

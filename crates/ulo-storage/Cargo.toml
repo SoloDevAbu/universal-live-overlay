@@ -1,0 +1,15 @@
+[package]
+name = "ulo-storage"
+description = "SQLite persistence and migrations for Universal Live Overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+rusqlite_migration.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

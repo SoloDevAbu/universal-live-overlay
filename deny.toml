@@ -1,0 +1,48 @@
+# Dependency policy for the Rust side. Run with `cargo deny check`.
+# The app is sold as closed source, so only permissive licenses are allowed.
+# Read docs/DEPENDENCIES.md before changing this file.
+
+[graph]
+# Only the platforms the app ships on are judged.
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+all-features = false
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "CC0-1.0",
+    "BSL-1.0",
+    "Unicode-3.0",
+    # File-level copyleft only: we may ship these unmodified inside a closed
+    # app. Required by Tauri itself (cssparser, selectors, option-ext). If one
+    # of these crates is ever patched, the patched files must be published.
+    "MPL-2.0",
+]
+
+[licenses.private]
+# Our own unpublished crates carry no license field.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[advisories]
+# Checked by the weekly audit workflow, not on every pull request, so an
+# advisory published overnight cannot block unrelated work.
+yanked = "warn"

@@ -1,0 +1,44 @@
+# Dependencies and licenses
+
+The app is sold as a closed-source product, so every dependency that ships inside it must
+allow that.
+
+## Policy
+
+- Allowed: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, 0BSD, Unlicense, CC0-1.0,
+  BSL-1.0, Unicode-3.0, and for npm also BlueOak-1.0.0.
+- Allowed with a condition: **MPL-2.0**, unmodified only. It is file-level copyleft, so
+  shipping it inside a closed app is fine, but if we ever patch such a crate the patched
+  files must be published. Tauri itself requires these crates.
+- Not allowed: GPL, AGPL, LGPL (when statically linked), SSPL, "non-commercial" or
+  "source-available" licenses, and anything with no license.
+- Prefer official OS APIs and mature, maintained libraries. Avoid heavy runtimes.
+- Development tools that are not shipped (test runners, linters) are not restricted.
+
+Enforced in CI by `cargo deny check licenses bans sources` (`deny.toml`) and
+`pnpm check:licenses` (`scripts/check-licenses.mjs`). Adding a license to either allowlist
+needs a line here saying why it is safe to sell with.
+
+## Direct dependencies that ship in the app
+
+| Dependency | Used for | License |
+|---|---|---|
+| tauri, tauri-build | Desktop framework | MIT OR Apache-2.0 |
+| serde, serde_json | Serialization | MIT OR Apache-2.0 |
+| thiserror | Error types | MIT OR Apache-2.0 |
+| tracing | Logging | MIT |
+| ts-rs | TypeScript types generated from Rust | MIT |
+| rusqlite | SQLite access | MIT |
+| SQLite (bundled by rusqlite) | Database engine | Public domain |
+| rusqlite_migration | Schema migrations | Apache-2.0 |
+| windows | Windows APIs | MIT OR Apache-2.0 |
+| objc2-foundation | macOS APIs | MIT |
+| react, react-dom | UI | MIT |
+| @tauri-apps/api | Frontend side of IPC | MIT OR Apache-2.0 |
+
+Transitive dependencies are covered by the automated checks. A full third-party notices file
+is generated for the installers in Phase 12.
+
+## Development-only tools
+
+Vite, Vitest, TypeScript, Tailwind CSS, Biome, Testing Library, jsdom, Tauri CLI, cargo-deny.

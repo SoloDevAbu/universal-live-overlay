@@ -1,0 +1,35 @@
+[package]
+name = "ulo-app"
+description = "Universal Live Overlay desktop application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ulo_app_lib"
+crate-type = ["lib"]
+
+[[bin]]
+name = "universal-live-overlay"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+tauri.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+ulo-core.workspace = true
+ulo-storage.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ulo-platform-windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ulo-platform-macos.workspace = true
+
+[lints]
+workspace = true
