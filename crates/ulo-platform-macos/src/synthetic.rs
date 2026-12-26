@@ -98,6 +98,7 @@ impl SyntheticSource {
         let thread = std::thread::Builder::new()
             .name("ulo-synthetic-source".to_owned())
             .spawn(move || {
+                crate::activity::mark_thread_user_interactive();
                 let mut next = Instant::now();
                 let mut sequence = 0u64;
                 while !stop_flag.load(Ordering::Acquire) {

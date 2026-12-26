@@ -232,7 +232,7 @@ impl Bench {
         let snapshots: Vec<StatsSnapshot> = panels.iter().map(|p| p.stats().snapshot()).collect();
 
         let seconds = after.taken_at.duration_since(before.taken_at).as_secs_f64();
-        let presented: u64 = snapshots.iter().map(StatsSnapshot::presented).sum();
+        let presented: u64 = snapshots.iter().map(|s| s.presented).sum();
         let received: u64 = snapshots.iter().map(|s| s.received).sum();
         let lost: u64 = snapshots.iter().map(|s| s.dropped + s.failed).sum();
         let mut latency = Samples::default();

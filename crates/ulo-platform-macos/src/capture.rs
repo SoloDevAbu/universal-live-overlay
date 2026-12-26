@@ -14,17 +14,23 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{
+    DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained, GlobalQueueIdentifier,
+};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::CVPixelBufferGetIOSurface;
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString,
+};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput,
+    SCStreamOutputType, SCWindow,
 };
 use ulo_core::Size;
 
@@ -235,9 +241,13 @@ define_class!(
             if kind != SCStreamOutputType::Screen {
                 return;
             }
+            // Only complete frames carry new content. Idle, blank, suspended
+            // and start or stop markers are not pictures to show.
+            if frame_status(sample_buffer).is_some_and(|status| status != SCFrameStatus::Complete) {
+                return;
+            }
             // SAFETY: the sample buffer is valid for the duration of the call.
             let Some(image) = (unsafe { sample_buffer.image_buffer() }) else {
-                // Status-only sample: nothing changed on screen.
                 return;
             };
             let Some(surface) = CVPixelBufferGetIOSurface(Some(&image)) else {
@@ -281,6 +291,22 @@ impl StreamOutput {
         // SAFETY: NSObject's `init` is the designated initializer of the superclass.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+/// Reads ScreenCaptureKit's status attachment. `None` when the sample has no
+/// readable status, in which case the image buffer decides.
+fn frame_status(sample_buffer: &CMSampleBuffer) -> Option<SCFrameStatus> {
+    // SAFETY: the sample buffer is valid, and asking not to create the
+    // attachments array leaves it unchanged.
+    let attachments = unsafe { sample_buffer.sample_attachments_array(false) }?;
+    // SAFETY: CFArray is toll-free bridged to NSArray, and the reference
+    // does not outlive `attachments`.
+    let attachments: &NSArray = unsafe { &*CFRetained::as_ptr(&attachments).as_ptr().cast() };
+    let info = attachments.firstObject()?.downcast::<NSDictionary>().ok()?;
+    // SAFETY: an immutable NSString constant exported by ScreenCaptureKit.
+    let key: &NSString = unsafe { SCStreamFrameInfoStatus };
+    let status = info.objectForKey(key)?.downcast::<NSNumber>().ok()?;
+    Some(SCFrameStatus(status.integerValue()))
 }
 
 /// A running capture. Stops when dropped.
@@ -337,7 +363,16 @@ impl CaptureSession {
         };
 
         let output = StreamOutput::new(Box::new(sink));
-        let queue = DispatchQueue::new("app.ulo.capture", DispatchQueueAttr::SERIAL);
+        // Frames are drawn on this queue, so it runs at the scheduling class
+        // of work the user is watching, not as background work.
+        let interactive = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInteractive,
+        ));
+        let queue = DispatchQueue::new_with_target(
+            "app.ulo.capture",
+            DispatchQueueAttr::SERIAL,
+            Some(&interactive),
+        );
         // SAFETY: the filter and configuration are valid, and the delegate
         // and output are kept alive by this session for the stream's lifetime.
         let stream = unsafe {
@@ -363,10 +398,20 @@ impl CaptureSession {
             _queue: queue,
             running: false,
         };
-        session.wait_for("the capture to start", |stream, handler| {
+        let started = session.wait_for("the capture to start", |stream, handler| {
             // SAFETY: the block is copied by ScreenCaptureKit.
             unsafe { stream.startCaptureWithCompletionHandler(Some(handler)) }
-        })?;
+        });
+        if let Err(error) = started {
+            // The start may still succeed after a timeout. Ask for a stop
+            // without waiting, so no capture runs that nobody owns.
+            if matches!(error, MacError::Timeout(_)) {
+                // SAFETY: stopping a stream that has not started only yields
+                // an error, which there is no handler to receive.
+                unsafe { session.stream.stopCaptureWithCompletionHandler(None) };
+            }
+            return Err(error);
+        }
         session.running = true;
         Ok(session)
     }

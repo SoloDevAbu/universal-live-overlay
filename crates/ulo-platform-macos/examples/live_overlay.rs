@@ -93,10 +93,7 @@ mod macos {
         let stats = panel.stats().snapshot();
         println!(
             "{seconds} s: received {}, presented {}, dropped {}, failed {}",
-            stats.received,
-            stats.presented(),
-            stats.dropped,
-            stats.failed
+            stats.received, stats.presented, stats.dropped, stats.failed
         );
         Ok(())
     }

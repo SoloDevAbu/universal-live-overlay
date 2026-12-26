@@ -347,7 +347,7 @@ mod macos {
         println!(
             "    1.5 s at 60 FPS: received {}, presented {}, dropped {}, failed {}, on-screen reports {}",
             stats.received,
-            stats.presented(),
+            stats.presented,
             stats.dropped,
             stats.failed,
             stats.present_latency.len()
@@ -362,9 +362,9 @@ mod macos {
         // frames flow steadily, not a particular rate. The benchmark baseline
         // guards the rate.
         assert!(
-            stats.presented() >= 20,
+            stats.presented >= 20,
             "only {} frames presented",
-            stats.presented()
+            stats.presented
         );
         assert!(
             stats.gpu_latency.iter().all(|l| *l < 1.0),
@@ -425,9 +425,9 @@ mod macos {
             let stats = panel.stats().snapshot();
             assert_eq!(stats.failed, 0);
             assert!(
-                stats.presented() >= 8,
+                stats.presented >= 8,
                 "overlay {index} presented {}",
-                stats.presented()
+                stats.presented
             );
         }
         // The overlays share the source's surfaces: three overlays must not
@@ -569,14 +569,14 @@ mod macos {
         println!(
             "    2 s of display capture: delivered {}, presented {}, dropped {}, failed {}",
             session.frames_delivered(),
-            stats.presented(),
+            stats.presented,
             stats.dropped,
             stats.failed
         );
         // ScreenCaptureKit sends a frame when capture starts and then only on
         // change, so an idle desktop legitimately produces very few.
         assert!(session.frames_delivered() >= 1, "no frame was captured");
-        assert!(stats.presented() >= 1, "no captured frame was presented");
+        assert!(stats.presented >= 1, "no captured frame was presented");
         assert_eq!(stats.failed, 0);
         assert!(!session.stopped_by_system());
 

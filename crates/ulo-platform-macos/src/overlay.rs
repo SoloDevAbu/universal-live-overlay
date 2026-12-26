@@ -2,8 +2,7 @@
 
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -33,15 +32,24 @@ const MAX_FRAMES_IN_FLIGHT: usize = 2;
 /// How long closing an overlay waits for frames still on the GPU.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// A wait for a drawable longer than this means the system has stopped
+/// recycling them (the overlay is covered, or its display is asleep).
+const SLOW_DRAWABLE: Duration = Duration::from_millis(100);
+
+/// After such a wait, frames are skipped for this long before trying again.
+const STALL_BACKOFF: Duration = Duration::from_millis(500);
+
 /// State shared between a panel and its presenters, which live on other threads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
     /// Frames submitted to the GPU and not yet finished.
     in_flight: AtomicUsize,
-    /// `true` once the panel is closing. A presenter holds this lock while it
-    /// takes a drawable and submits a frame, so after the panel has set the
-    /// flag no new frame can be on its way to a window that is going away.
-    closed: Mutex<bool>,
+    /// Presenters currently between taking a drawable and submitting it.
+    presenting: AtomicUsize,
+    /// Set by `show` and `hide`. Nothing is drawn for a hidden overlay.
+    visible: AtomicBool,
+    /// Set once the panel is closing. Nothing is drawn after that.
+    closed: AtomicBool,
 }
 
 /// Where and how an overlay window is created. Positions and sizes are in
@@ -193,7 +201,12 @@ impl OverlayPanel {
             layer,
             gpu,
             stats: Arc::new(PresenterStats::default()),
-            shared: Arc::new(Shared::default()),
+            shared: Arc::new(Shared {
+                in_flight: AtomicUsize::new(0),
+                presenting: AtomicUsize::new(0),
+                visible: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }),
             pixel_size,
         })
     }
@@ -201,9 +214,13 @@ impl OverlayPanel {
     /// Shows the overlay without activating the application.
     pub fn show(&self) {
         self.panel.orderFrontRegardless();
+        self.shared.visible.store(true, Ordering::Release);
     }
 
+    /// Hides the overlay. Frames presented while it is hidden are skipped
+    /// before any GPU work is done.
     pub fn hide(&self) {
+        self.shared.visible.store(false, Ordering::Release);
         self.panel.orderOut(None);
     }
 
@@ -244,6 +261,7 @@ impl OverlayPanel {
             stats: self.stats.clone(),
             shared: self.shared.clone(),
             params: DrawParams::default(),
+            retry_after: None,
         }
     }
 }
@@ -252,14 +270,14 @@ impl Drop for OverlayPanel {
     fn drop(&mut self) {
         // Stop presenters first, then let the GPU finish what is under way.
         // Closing a window while frames for it are still in flight leaves
-        // their drawables and source surfaces allocated.
-        *self
-            .shared
-            .closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = true;
+        // their drawables and source surfaces allocated. The wait is bounded
+        // so a stuck GPU cannot freeze the main thread.
+        self.shared.closed.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + CLOSE_TIMEOUT;
-        while self.shared.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        while (self.shared.presenting.load(Ordering::SeqCst) > 0
+            || self.shared.in_flight.load(Ordering::SeqCst) > 0)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(1));
         }
         autoreleasepool(|_| {
@@ -298,6 +316,8 @@ pub struct OverlayPresenter {
     stats: Arc<PresenterStats>,
     shared: Arc<Shared>,
     params: DrawParams,
+    /// Set after the system was slow to hand out a drawable.
+    retry_after: Option<Instant>,
 }
 
 impl std::fmt::Debug for OverlayPresenter {
@@ -317,33 +337,62 @@ impl OverlayPresenter {
         &self.stats
     }
 
-    /// Draws `frame` and schedules it for display. Never blocks on the GPU.
+    /// Draws `frame` and schedules it for display.
+    ///
+    /// Does not wait for the GPU, and skips the frame at once when the
+    /// overlay is hidden, closing or still busy with earlier frames. The one
+    /// wait that cannot be avoided is for a free drawable: when the system
+    /// stops recycling them (a covered window, a sleeping display) a single
+    /// call can wait up to a second, after which frames are skipped for a
+    /// while instead of waiting again.
     pub fn present(&mut self, frame: &Frame) -> PresentOutcome {
         self.stats.frame_received();
-        if self.shared.in_flight.load(Ordering::Acquire) >= MAX_FRAMES_IN_FLIGHT {
-            self.stats.frame_dropped();
-            return PresentOutcome::DroppedBusy;
-        }
-        let shared = self.shared.clone();
-        let closed = shared.closed.lock().unwrap_or_else(PoisonError::into_inner);
-        let outcome = if *closed {
-            PresentOutcome::DroppedNoDrawable
-        } else {
-            // Drawables are autoreleased, and capture threads have no pool of their own.
-            autoreleasepool(|_| match self.layer.0.nextDrawable() {
-                None => PresentOutcome::DroppedNoDrawable,
-                Some(drawable) => match self.submit(frame, &drawable) {
-                    Ok(()) => PresentOutcome::Presented,
-                    Err(error) => PresentOutcome::Failed(error),
-                },
-            })
-        };
-        drop(closed);
+        let outcome = self.present_inner(frame);
         match &outcome {
             PresentOutcome::Presented => {}
             PresentOutcome::Failed(_) => self.stats.frame_failed(),
             _ => self.stats.frame_dropped(),
         }
+        outcome
+    }
+
+    fn present_inner(&mut self, frame: &Frame) -> PresentOutcome {
+        if !self.shared.visible.load(Ordering::Acquire) {
+            return PresentOutcome::DroppedNoDrawable;
+        }
+        if self.shared.in_flight.load(Ordering::Acquire) >= MAX_FRAMES_IN_FLIGHT {
+            return PresentOutcome::DroppedBusy;
+        }
+        if self.retry_after.is_some_and(|at| Instant::now() < at) {
+            return PresentOutcome::DroppedNoDrawable;
+        }
+        self.retry_after = None;
+
+        // Announce the attempt before checking `closed`: a closing panel sets
+        // the flag and then waits for this counter, so it either sees this
+        // attempt or this attempt sees the flag.
+        let shared = self.shared.clone();
+        shared.presenting.fetch_add(1, Ordering::SeqCst);
+        let outcome = if shared.closed.load(Ordering::SeqCst) {
+            PresentOutcome::DroppedNoDrawable
+        } else {
+            let asked = Instant::now();
+            // Drawables are autoreleased, and capture threads have no pool of their own.
+            autoreleasepool(|_| {
+                let drawable = self.layer.0.nextDrawable();
+                if drawable.is_none() || asked.elapsed() > SLOW_DRAWABLE {
+                    self.retry_after = Some(Instant::now() + STALL_BACKOFF);
+                }
+                match drawable {
+                    None => PresentOutcome::DroppedNoDrawable,
+                    Some(drawable) => match self.submit(frame, &drawable) {
+                        Ok(()) => PresentOutcome::Presented,
+                        Err(error) => PresentOutcome::Failed(error),
+                    },
+                }
+            })
+        };
+        shared.presenting.fetch_sub(1, Ordering::SeqCst);
         outcome
     }
 
@@ -415,9 +464,7 @@ impl OverlayPresenter {
                 "the overlay was not created readable".to_owned(),
             ));
         }
-        let shared = self.shared.clone();
-        let closed = shared.closed.lock().unwrap_or_else(PoisonError::into_inner);
-        if *closed {
+        if self.shared.closed.load(Ordering::SeqCst) {
             return Err(MacError::SourceUnavailable);
         }
         autoreleasepool(|_| {

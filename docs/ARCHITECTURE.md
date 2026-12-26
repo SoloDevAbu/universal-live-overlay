@@ -75,6 +75,17 @@ the detail with `tracing`. Logs must not contain window titles, screen content o
 - **Backpressure: drop, never queue.** At most two frames are in flight per overlay. A frame
   arriving while the GPU or display is behind is dropped, so latency cannot build up and the
   capture thread never blocks.
+- **Scheduling.** An overlay utility is rarely the frontmost application, and macOS throttles
+  background processes. While an overlay is live the application holds a `LiveActivity`
+  (no App Nap, no timer coalescing), and the threads and queues that deliver frames run at
+  the user-interactive class. Measured on the CI runner: without the thread class a 16 ms
+  timer fired about every 43 ms. The activity is dropped when no overlay is live.
+- **Hidden overlays cost nothing.** A frame for a hidden or closing overlay is skipped before
+  any GPU work. When the system is slow to hand out a drawable (covered window, sleeping
+  display) the presenter backs off for half a second instead of waiting on every frame.
+- **Closing.** A panel first stops its presenters, waits (bounded) for frames still on the
+  GPU, then closes. Timing statistics keep a fixed window of recent frames, so a long-running
+  overlay does not grow.
 - **Surface reuse.** A frame marks its IOSurface "in use" until the GPU has finished with it,
   which keeps ScreenCaptureKit from recycling a surface that is still being read.
 - **Pixels and colour.** BGRA 8-bit, non-sRGB formats from capture to drawable, so bytes pass
