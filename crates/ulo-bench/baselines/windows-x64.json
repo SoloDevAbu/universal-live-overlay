@@ -65,7 +65,7 @@
           "unit": "frames_per_second",
           "direction": "higher_is_better",
           "tolerance": {
-            "relative": 0.15,
+            "relative": 0.35,
             "absolute": 1.0
           }
         },
@@ -130,7 +130,7 @@
           "unit": "frames_per_second",
           "direction": "higher_is_better",
           "tolerance": {
-            "relative": 0.15,
+            "relative": 0.35,
             "absolute": 1.0
           }
         },
@@ -193,7 +193,8 @@
       }
     }
   ],
-  "notes": [
-    "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second, and that, not the app, limits fps and causes the dropped frames. dropped_percent therefore has a wider tolerance (15 points) than the catalogue default."
+  "notes": [],
+  "baseline_notes": [
+    "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second and unevenly, and that, not the app, limits fps and causes the dropped frames. So fps has a relative tolerance of 0.35 instead of 0.15, and dropped_percent an absolute tolerance of 15 points instead of 5. Runs of the same code gave 45.8 to 50.8 fps for synthetic_1080p_60."
   ]
 }

@@ -84,11 +84,17 @@ the macOS overlay window type (Phase 1M), the platform trait shapes (Phase 4).
 - **Shaders** are two small HLSL functions compiled once per device at start-up with the
   system's `d3dcompiler_47.dll`. Precompiled bytecode would need the Windows SDK on every build
   machine; revisit only if Phase 12 measures a start-up cost.
-- **DPI.** The platform crate works in physical pixels only. The overlay thread is switched to
-  per-monitor-v2 awareness when a window is created, so the system never bitmap-scales an
-  overlay whatever the executable's manifest says. On `WM_DPICHANGED` the window takes the
-  rectangle the system suggests. Conversion between logical and physical units belongs to
-  `ulo-core` and the UI.
+- **DPI.** The platform crate works in physical pixels only. Creating its first window switches
+  the overlay thread to per-monitor-v2 awareness for good, so the system never bitmap-scales
+  an overlay or the sizes it reports for one, whatever the executable's manifest says. On
+  `WM_DPICHANGED` the window takes the rectangle the system suggests. Conversion between
+  logical and physical units belongs to `ulo-core` and the UI.
+- **Resizing.** The swap chain is resized when the next frame is drawn. A capture delivers no
+  frame while its source is unchanged, so until then the picture already on screen is
+  stretched to the new window size with a composition transform.
+- **Dragging is not built yet.** Letting the system drag the window (`HTCAPTION`) runs its
+  modal move loop, which stops the overlay thread from rendering until the button is
+  released. Phase 5 must move the window from mouse messages itself.
 - **Self-capture.** Overlay windows set `WDA_EXCLUDEFROMCAPTURE`, so an overlay of a monitor
   does not show itself. The same call is the basis of privacy mode in Phase 5.
 - **Capture border and cursor.** The yellow border is switched off where the system allows
