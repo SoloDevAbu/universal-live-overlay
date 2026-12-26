@@ -1,7 +1,7 @@
 //! Live capture of a monitor or a window with Windows Graphics Capture.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -29,7 +29,10 @@ const POOL_BUFFERS: i32 = 2;
 
 /// Whether this Windows build offers Windows Graphics Capture.
 pub fn is_capture_supported() -> bool {
-    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+    // Asked once: the answer cannot change while the process runs, and every
+    // call opens a connection to a system service that is never closed.
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| GraphicsCaptureSession::IsSupported().unwrap_or(false))
 }
 
 /// The monitor that holds the taskbar.

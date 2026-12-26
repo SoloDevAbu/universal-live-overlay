@@ -40,7 +40,7 @@ const MEMORY_SLACK_BYTES: u64 = 24 * 1024 * 1024;
 /// handles and are outside this crate's control, so they are counted
 /// separately and held to what the system is known to keep per session.
 const SYSTEM_PORT_KIND: &str = "ALPC Port";
-const SYSTEM_PORTS_PER_CAPTURE: u32 = 2;
+const SYSTEM_PORTS_PER_CAPTURE: u32 = 1;
 
 fn synthetic_cycle(gpu: &GpuDevice) {
     let source =

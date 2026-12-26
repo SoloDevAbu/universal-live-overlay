@@ -23,7 +23,10 @@ pub struct OverlayConfig {
     pub rect: WindowRect,
     /// The part of the source to show. `None` shows all of it.
     pub crop: Option<SourceCrop>,
-    /// 1 presents on the screen's refresh, 0 presents at once.
+    /// 0 hands a frame to the compositor at once and never blocks: the
+    /// compositor shows the newest one at its next refresh, without tearing.
+    /// 1 blocks the thread until a refresh, which stalls every other overlay
+    /// on the thread and adds up to a frame of latency.
     pub sync_interval: u32,
     /// Keep the overlay out of screen captures, so an overlay of a monitor
     /// does not capture itself.
@@ -31,13 +34,13 @@ pub struct OverlayConfig {
 }
 
 impl OverlayConfig {
-    /// An overlay at `rect` that shows the whole source, synchronised with
-    /// the screen and hidden from captures.
+    /// An overlay at `rect` that shows the whole source, presents without
+    /// blocking and is hidden from captures.
     pub const fn new(rect: WindowRect) -> Self {
         Self {
             rect,
             crop: None,
-            sync_interval: 1,
+            sync_interval: 0,
             exclude_from_capture: true,
         }
     }

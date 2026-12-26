@@ -98,7 +98,7 @@ impl SyntheticSource {
 
         let timer = WakeTimer::new()?;
         timer.arm(Duration::ZERO)?;
-        Ok(Self {
+        let source = Self {
             context: gpu.context1().clone(),
             texture,
             target,
@@ -108,7 +108,15 @@ impl SyntheticSource {
             timer,
             next_due: QpcTime::now(),
             frame_index: 0,
-        })
+        };
+        let whole = RECT {
+            left: 0,
+            top: 0,
+            right: size.width as i32,
+            bottom: size.height as i32,
+        };
+        source.paint_quadrants(&whole);
+        Ok(source)
     }
 
     /// Frames generated so far.
@@ -116,7 +124,8 @@ impl SyntheticSource {
         self.frame_index
     }
 
-    fn paint(&self) {
+    /// The four quadrants, clipped to `area`.
+    fn paint_quadrants(&self, area: &RECT) {
         let half_width = (self.size.width / 2) as i32;
         let half_height = (self.size.height / 2) as i32;
         let width = self.size.width as i32;
@@ -147,29 +156,50 @@ impl SyntheticSource {
                 bottom: height,
             },
         ];
-        for (rect, [red, green, blue]) in quadrants.iter().zip(SyntheticPattern::QUADRANT_COLORS) {
-            self.clear(
-                rect,
-                [
+        for (quadrant, [red, green, blue]) in
+            quadrants.iter().zip(SyntheticPattern::QUADRANT_COLORS)
+        {
+            let clipped = RECT {
+                left: quadrant.left.max(area.left),
+                top: quadrant.top.max(area.top),
+                right: quadrant.right.min(area.right),
+                bottom: quadrant.bottom.min(area.bottom),
+            };
+            if clipped.left < clipped.right && clipped.top < clipped.bottom {
+                let color = [
                     f32::from(red) / 255.0,
                     f32::from(green) / 255.0,
                     f32::from(blue) / 255.0,
                     1.0,
-                ],
-            );
+                ];
+                self.clear(&clipped, color);
+            }
         }
-        if self.pattern == SyntheticPattern::MovingBar {
-            let bar_width = (width / 16).max(1);
-            let travel = (width - bar_width).max(1);
-            let left = ((self.frame_index * 4) % travel.unsigned_abs() as u64) as i32;
-            let bar = RECT {
-                left,
-                top: 0,
-                right: left + bar_width,
-                bottom: height,
-            };
-            self.clear(&bar, [1.0; 4]);
+    }
+
+    fn bar_rect(&self, frame_index: u64) -> RECT {
+        let width = self.size.width as i32;
+        let bar_width = (width / 16).max(1);
+        let travel = u64::from((width - bar_width).max(1).unsigned_abs());
+        let left = ((frame_index * 4) % travel) as i32;
+        RECT {
+            left,
+            top: 0,
+            right: left + bar_width,
+            bottom: self.size.height as i32,
         }
+    }
+
+    /// Paints only what differs from the previous frame, so that generating
+    /// a frame costs next to nothing and a benchmark measures the renderer.
+    fn paint(&self) {
+        if self.pattern != SyntheticPattern::MovingBar {
+            return;
+        }
+        if self.frame_index > 0 {
+            self.paint_quadrants(&self.bar_rect(self.frame_index - 1));
+        }
+        self.clear(&self.bar_rect(self.frame_index), [1.0; 4]);
     }
 
     fn clear(&self, rect: &RECT, color: [f32; 4]) {

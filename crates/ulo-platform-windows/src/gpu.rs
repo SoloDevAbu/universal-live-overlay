@@ -60,6 +60,7 @@ pub struct GpuDevice {
     context1: ID3D11DeviceContext1,
     composition: IDCompositionDevice,
     kind: AdapterKind,
+    adapter_name: String,
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
@@ -81,7 +82,7 @@ impl GpuDevice {
 
         let context1: ID3D11DeviceContext1 = context.cast().context("query Direct3D 11.1")?;
         let dxgi_device: IDXGIDevice = device.cast().context("query DXGI device")?;
-        let kind = adapter_kind(&dxgi_device);
+        let (kind, adapter_name) = adapter_identity(&dxgi_device);
         // SAFETY: the DXGI device is live for the call.
         let composition: IDCompositionDevice =
             unsafe { DCompositionCreateDevice(&dxgi_device) }.context("create composition")?;
@@ -130,6 +131,7 @@ impl GpuDevice {
             context1,
             composition,
             kind,
+            adapter_name,
             vertex_shader: created(vertex_shader, "create vertex shader")?,
             pixel_shader: created(pixel_shader, "create pixel shader")?,
             sampler: created(sampler, "create sampler")?,
@@ -140,6 +142,11 @@ impl GpuDevice {
     /// Whether the device runs on a real GPU or on the software renderer.
     pub fn kind(&self) -> AdapterKind {
         self.kind
+    }
+
+    /// The adapter's product name, such as the name of the graphics card.
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
     }
 
     /// The Direct3D 11 device.
@@ -198,8 +205,8 @@ impl GpuDevice {
     }
 
     /// Bytes of video memory this process uses on the adapter, when the
-    /// adapter reports it. The software renderer keeps its textures in system
-    /// memory and reports nothing useful.
+    /// adapter reports it. The software renderer and virtual adapters keep
+    /// textures in system memory and report nothing or zero, which is `None`.
     pub fn video_memory_bytes(&self) -> Option<u64> {
         if self.kind == AdapterKind::Software {
             return None;
@@ -209,7 +216,7 @@ impl GpuDevice {
         // SAFETY: `info` is valid for the call.
         unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
             .ok()?;
-        Some(info.CurrentUsage)
+        (info.CurrentUsage > 0).then_some(info.CurrentUsage)
     }
 
     /// Turns a device-removed failure into [`PlatformError::DeviceLost`].
@@ -229,17 +236,30 @@ impl GpuDevice {
 
 /// Asks the adapter itself. A machine without a GPU still offers a
 /// "hardware" device, which is the software renderer under another name.
-fn adapter_kind(device: &IDXGIDevice) -> AdapterKind {
+fn adapter_identity(device: &IDXGIDevice) -> (AdapterKind, String) {
+    /// Vendor and device number of the Microsoft Basic Render Driver.
+    const BASIC_RENDER_DRIVER: (u32, u32) = (0x1414, 0x8c);
     // SAFETY: plain COM calls on live interfaces.
     let description = unsafe { device.GetAdapter() }
         .and_then(|adapter| adapter.cast::<IDXGIAdapter1>())
         .and_then(|adapter| unsafe { adapter.GetDesc1() });
-    match description {
-        Ok(description) if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 => {
-            AdapterKind::Hardware
-        }
-        _ => AdapterKind::Software,
-    }
+    let Ok(description) = description else {
+        return (AdapterKind::Software, String::from("unknown adapter"));
+    };
+    let software = description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (description.VendorId, description.DeviceId) == BASIC_RENDER_DRIVER;
+    let length = description
+        .Description
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(description.Description.len());
+    let name = String::from_utf16_lossy(&description.Description[..length]);
+    let kind = if software {
+        AdapterKind::Software
+    } else {
+        AdapterKind::Hardware
+    };
+    (kind, name)
 }
 
 fn create_device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {

@@ -15,6 +15,7 @@ use ulo_bench::metrics::{
 };
 use ulo_bench::report::{Report, ScenarioResult, SourceKind};
 use ulo_bench::stats::{Samples, bytes_to_mb};
+use ulo_platform_windows::diagnostics::AnimatedWindow;
 use ulo_platform_windows::metrics::ProcessSnapshot;
 use ulo_platform_windows::{
     AdapterKind, AdapterPreference, CaptureOptions, CaptureTarget, FrameSource, GpuDevice, Overlay,
@@ -41,10 +42,11 @@ const HD: PixelSize = PixelSize::new(1280, 720);
 
 pub fn run() -> Result<Report, String> {
     let gpu = GpuDevice::new(AdapterPreference::Auto).map_err(describe)?;
-    let renderer = match gpu.kind() {
-        AdapterKind::Hardware => "Direct3D 11, hardware adapter",
-        AdapterKind::Software => "Direct3D 11, WARP software adapter",
+    let kind = match gpu.kind() {
+        AdapterKind::Hardware => "hardware",
+        AdapterKind::Software => "software",
     };
+    let renderer = format!("Direct3D 11, {} ({kind})", gpu.adapter_name());
     let mut report = Report::new(PLATFORM, renderer);
 
     report.scenarios.push(idle(&gpu)?);
@@ -95,8 +97,8 @@ fn synthetic(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
     Ok(scenario)
 }
 
-/// A real capture: a second thread shows a 720p window whose content changes
-/// 60 times per second, Windows Graphics Capture captures that window, and an
+/// A real capture: a second thread shows an ordinary 720p window whose content
+/// changes 60 times per second, Windows Graphics Capture captures that window, and an
 /// overlay shows the captured frames. CPU and memory include the thread that
 /// animates the captured window.
 fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
@@ -108,25 +110,15 @@ fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
     let thread_stop = Arc::clone(&stop);
     let animator = std::thread::spawn(move || {
         let run = || -> Result<(), PlatformError> {
-            let gpu = GpuDevice::new(AdapterPreference::Auto)?;
-            let source = SyntheticSource::new(&gpu, HD, TARGET_FPS, SyntheticPattern::MovingBar)?;
             let rect = WindowRect {
                 x: 0,
                 y: 0,
                 width: HD.width,
                 height: HD.height,
             };
-            // This window is the thing being captured, so it must be visible to captures.
-            let config = OverlayConfig {
-                exclude_from_capture: false,
-                ..OverlayConfig::new(rect)
-            };
-            let mut overlay = Overlay::new(&gpu, source, config)?;
-            let _ = handle_sender.send(Ok(overlay.window().raw_handle()));
-            while !thread_stop.load(Ordering::Acquire) {
-                overlay.run_for(Duration::from_millis(100), |_| {})?;
-            }
-            Ok(())
+            let mut window = AnimatedWindow::show(rect)?;
+            let _ = handle_sender.send(Ok(window.raw_handle()));
+            window.animate_until(&thread_stop, TARGET_FPS)
         };
         if let Err(error) = run() {
             let _ = handle_sender.send(Err(error.to_string()));
