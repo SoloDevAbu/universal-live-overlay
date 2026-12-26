@@ -3,6 +3,8 @@
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
@@ -27,6 +29,20 @@ use crate::stats::PresenterStats;
 /// while this many are unfinished is dropped instead of queued, so a slow
 /// display never builds up latency or blocks the capture thread.
 const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
+/// How long closing an overlay waits for frames still on the GPU.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// State shared between a panel and its presenters, which live on other threads.
+#[derive(Debug, Default)]
+struct Shared {
+    /// Frames submitted to the GPU and not yet finished.
+    in_flight: AtomicUsize,
+    /// `true` once the panel is closing. A presenter holds this lock while it
+    /// takes a drawable and submits a frame, so after the panel has set the
+    /// flag no new frame can be on its way to a window that is going away.
+    closed: Mutex<bool>,
+}
 
 /// Where and how an overlay window is created. Positions and sizes are in
 /// points in AppKit screen coordinates (origin at the bottom left of the
@@ -74,6 +90,7 @@ pub struct OverlayPanel {
     layer: Retained<CAMetalLayer>,
     gpu: Arc<GpuContext>,
     stats: Arc<PresenterStats>,
+    shared: Arc<Shared>,
     pixel_size: Size,
 }
 
@@ -176,6 +193,7 @@ impl OverlayPanel {
             layer,
             gpu,
             stats: Arc::new(PresenterStats::default()),
+            shared: Arc::new(Shared::default()),
             pixel_size,
         })
     }
@@ -224,7 +242,7 @@ impl OverlayPanel {
             layer: LayerHandle(self.layer.clone()),
             renderer: Renderer::new(self.gpu.clone()),
             stats: self.stats.clone(),
-            in_flight: Arc::new(AtomicUsize::new(0)),
+            shared: self.shared.clone(),
             params: DrawParams::default(),
         }
     }
@@ -232,6 +250,18 @@ impl OverlayPanel {
 
 impl Drop for OverlayPanel {
     fn drop(&mut self) {
+        // Stop presenters first, then let the GPU finish what is under way.
+        // Closing a window while frames for it are still in flight leaves
+        // their drawables and source surfaces allocated.
+        *self
+            .shared
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        while self.shared.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         autoreleasepool(|_| {
             self.panel.orderOut(None);
             self.panel.setContentView(None);
@@ -256,7 +286,7 @@ pub enum PresentOutcome {
     /// Skipped because earlier frames are still being drawn.
     DroppedBusy,
     /// Skipped because the layer had no free drawable, for example while the
-    /// overlay is hidden.
+    /// overlay is hidden, or because the overlay is closing.
     DroppedNoDrawable,
     Failed(MacError),
 }
@@ -266,7 +296,7 @@ pub struct OverlayPresenter {
     layer: LayerHandle,
     renderer: Renderer,
     stats: Arc<PresenterStats>,
-    in_flight: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
     params: DrawParams,
 }
 
@@ -290,18 +320,25 @@ impl OverlayPresenter {
     /// Draws `frame` and schedules it for display. Never blocks on the GPU.
     pub fn present(&mut self, frame: &Frame) -> PresentOutcome {
         self.stats.frame_received();
-        if self.in_flight.load(Ordering::Acquire) >= MAX_FRAMES_IN_FLIGHT {
+        if self.shared.in_flight.load(Ordering::Acquire) >= MAX_FRAMES_IN_FLIGHT {
             self.stats.frame_dropped();
             return PresentOutcome::DroppedBusy;
         }
-        // Drawables are autoreleased, and capture threads have no pool of their own.
-        let outcome = autoreleasepool(|_| match self.layer.0.nextDrawable() {
-            None => PresentOutcome::DroppedNoDrawable,
-            Some(drawable) => match self.submit(frame, &drawable) {
-                Ok(()) => PresentOutcome::Presented,
-                Err(error) => PresentOutcome::Failed(error),
-            },
-        });
+        let shared = self.shared.clone();
+        let closed = shared.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = if *closed {
+            PresentOutcome::DroppedNoDrawable
+        } else {
+            // Drawables are autoreleased, and capture threads have no pool of their own.
+            autoreleasepool(|_| match self.layer.0.nextDrawable() {
+                None => PresentOutcome::DroppedNoDrawable,
+                Some(drawable) => match self.submit(frame, &drawable) {
+                    Ok(()) => PresentOutcome::Presented,
+                    Err(error) => PresentOutcome::Failed(error),
+                },
+            })
+        };
+        drop(closed);
         match &outcome {
             PresentOutcome::Presented => {}
             PresentOutcome::Failed(_) => self.stats.frame_failed(),
@@ -340,13 +377,13 @@ impl OverlayPresenter {
         commands.presentDrawable(drawable);
 
         let stats = self.stats.clone();
-        let in_flight = self.in_flight.clone();
+        let shared = self.shared.clone();
         // The frame travels with the command buffer, so its surface stays
         // marked "in use" until the GPU has finished reading it.
         let frame = frame.clone();
         let completed = RcBlock::new(
             move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                in_flight.fetch_sub(1, Ordering::AcqRel);
+                shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                 // SAFETY: Metal passes a valid command buffer for the duration of the call.
                 let commands = unsafe { commands.as_ref() };
                 if commands.error().is_some() {
@@ -362,7 +399,7 @@ impl OverlayPresenter {
                 stats.frame_completed(frame.host_time(), completed_at);
             },
         );
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
         // SAFETY: as above.
         unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&completed)) };
         commands.commit();
@@ -377,6 +414,11 @@ impl OverlayPresenter {
             return Err(MacError::Metal(
                 "the overlay was not created readable".to_owned(),
             ));
+        }
+        let shared = self.shared.clone();
+        let closed = shared.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(MacError::SourceUnavailable);
         }
         autoreleasepool(|_| {
             let drawable = self

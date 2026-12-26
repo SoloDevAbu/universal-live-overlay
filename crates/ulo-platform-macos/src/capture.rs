@@ -243,9 +243,10 @@ define_class!(
             let Some(surface) = CVPixelBufferGetIOSurface(Some(&image)) else {
                 return;
             };
-            // SAFETY: as above.
-            let captured_at = seconds(unsafe { sample_buffer.presentation_time_stamp() })
-                .unwrap_or_else(host_time_now);
+            // Timed from arrival here. The sample's own timestamp is the
+            // display time of the source frame, which can lie slightly in
+            // the future and so cannot be the start of a latency.
+            let captured_at = host_time_now();
             let state = self.ivars();
             let sequence = state.sequence.fetch_add(1, Ordering::Relaxed);
             let frame = Frame::new(Surface::from_retained(surface), captured_at, sequence);
@@ -280,11 +281,6 @@ impl StreamOutput {
         // SAFETY: NSObject's `init` is the designated initializer of the superclass.
         unsafe { msg_send![super(this), init] }
     }
-}
-
-/// Converts a host-clock `CMTime` to seconds. `None` when it is not a valid time.
-fn seconds(time: CMTime) -> Option<f64> {
-    (time.timescale > 0).then(|| time.value as f64 / f64::from(time.timescale))
 }
 
 /// A running capture. Stops when dropped.

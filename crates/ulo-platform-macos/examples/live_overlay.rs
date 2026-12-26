@@ -24,7 +24,7 @@ mod macos {
         self, CaptureConfig, CaptureSession, CaptureTarget, ShareableContent,
     };
     use ulo_platform_macos::synthetic::SyntheticSource;
-    use ulo_platform_macos::{GpuContext, OverlayOptions, OverlayPanel, standalone};
+    use ulo_platform_macos::{GpuContext, LiveActivity, OverlayOptions, OverlayPanel, standalone};
 
     pub fn run() -> Result<(), String> {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,6 +48,7 @@ mod macos {
         let panel =
             OverlayPanel::new(mtm, gpu, &OverlayOptions::default()).map_err(|e| e.to_string())?;
         panel.show();
+        let _activity = LiveActivity::begin();
         let mut presenter = panel.presenter();
 
         // Whichever source runs is kept alive until the end of the function.

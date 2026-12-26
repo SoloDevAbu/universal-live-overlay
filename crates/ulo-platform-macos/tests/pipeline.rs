@@ -23,8 +23,8 @@ mod macos {
     };
     use ulo_platform_macos::synthetic::{SyntheticSource, pattern_frame, test_pattern};
     use ulo_platform_macos::{
-        DrawParams, Frame, GpuContext, MacError, MainThreadMarker, OverlayOptions, OverlayPanel,
-        PresentOutcome, Renderer, Surface, host_time_now, standalone,
+        DrawParams, Frame, GpuContext, LiveActivity, MacError, MainThreadMarker, OverlayOptions,
+        OverlayPanel, PresentOutcome, Renderer, Surface, host_time_now, standalone,
     };
 
     struct Context {
@@ -107,6 +107,8 @@ mod macos {
             }
         );
         let context = Context { mtm, gpu };
+        // What the application does while overlays are live.
+        let _activity = LiveActivity::begin();
 
         let filter = std::env::args().nth(1).filter(|arg| !arg.starts_with('-'));
         let (mut passed, mut skipped, mut failed) = (0, 0, 0);
@@ -471,12 +473,16 @@ mod macos {
             cycle();
         }
         let (memory_before, gpu_before) = measure();
-        for _ in 0..100 {
+        for _ in 0..50 {
+            cycle();
+        }
+        let (memory_middle, _) = measure();
+        for _ in 0..50 {
             cycle();
         }
         let (memory_after, gpu_after) = measure();
         println!(
-            "    100 sessions: memory {memory_before:.1} -> {memory_after:.1} MB, GPU memory {gpu_before:.1} -> {gpu_after:.1} MB"
+            "    100 sessions: memory {memory_before:.1} -> {memory_middle:.1} -> {memory_after:.1} MB, GPU memory {gpu_before:.1} -> {gpu_after:.1} MB"
         );
         // One leaked session would hold a 0.9 MB drawable set at the very
         // least; a hundred of them cannot hide inside these limits.

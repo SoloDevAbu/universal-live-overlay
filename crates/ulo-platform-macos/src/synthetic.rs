@@ -98,17 +98,22 @@ impl SyntheticSource {
         let thread = std::thread::Builder::new()
             .name("ulo-synthetic-source".to_owned())
             .spawn(move || {
-                let started = Instant::now();
+                let mut next = Instant::now();
                 let mut sequence = 0u64;
                 while !stop_flag.load(Ordering::Acquire) {
                     let surface = pool[(sequence % POOL_SIZE as u64) as usize].clone();
                     sink(Frame::new(surface, host_time_now(), sequence));
                     sequence += 1;
-                    // Sleep to an absolute schedule so timing errors do not add up.
-                    let next = interval.saturating_mul(sequence.min(u64::from(u32::MAX)) as u32);
-                    if let Some(wait) = next.checked_sub(started.elapsed()) {
-                        std::thread::sleep(wait);
+                    // Keep to an absolute schedule so small timing errors do
+                    // not add up. After a long stall, start a new schedule
+                    // instead of sending the missed frames in a burst: a
+                    // display would not do that either.
+                    next += interval;
+                    let now = Instant::now();
+                    if next < now {
+                        next = now + interval;
                     }
+                    std::thread::sleep(next - now);
                 }
             })
             .map_err(|_| MacError::Capture("could not start the source thread".to_owned()))?;

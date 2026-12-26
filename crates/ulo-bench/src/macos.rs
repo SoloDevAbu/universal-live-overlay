@@ -17,8 +17,8 @@ use ulo_platform_macos::capture::{
 };
 use ulo_platform_macos::synthetic::SyntheticSource;
 use ulo_platform_macos::{
-    GpuContext, MainThreadMarker, OverlayOptions, OverlayPanel, OverlayPresenter, StatsSnapshot,
-    standalone,
+    GpuContext, LiveActivity, MainThreadMarker, OverlayOptions, OverlayPanel, OverlayPresenter,
+    StatsSnapshot, standalone,
 };
 
 pub const PLATFORM: &str = "macos-arm64";
@@ -47,6 +47,9 @@ fn run_scenarios() -> Result<Report, String> {
     );
 
     report.scenarios.push(bench.idle()?);
+    // From here on overlays are live, and the process says so to the system,
+    // as the application will. The idle scenario above runs without it.
+    let _activity = LiveActivity::begin();
     for (name, size, fps, overlays, seconds) in [
         ("synthetic_1080p_60", Size::new(1920, 1080), 60, 1, 5),
         ("synthetic_1080p_30", Size::new(1920, 1080), 30, 1, 3),

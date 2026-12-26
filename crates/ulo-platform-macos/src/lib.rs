@@ -14,6 +14,7 @@
 //! ```
 #![cfg(target_os = "macos")]
 
+mod activity;
 pub mod capture;
 mod error;
 mod frame;
@@ -24,6 +25,7 @@ pub mod standalone;
 mod stats;
 pub mod synthetic;
 
+pub use activity::LiveActivity;
 pub use error::MacError;
 pub use frame::{Frame, Surface, host_time_now};
 pub use gpu::GpuContext;
