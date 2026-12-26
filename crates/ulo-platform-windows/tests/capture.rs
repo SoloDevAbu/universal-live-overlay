@@ -1,8 +1,10 @@
 //! Real capture with Windows Graphics Capture: a window with known content is
 //! captured, and its pixels are followed to the overlay's swap chain.
 //!
-//! These tests need a desktop session. On a machine whose Windows build has no
-//! Windows Graphics Capture they report that and pass without testing.
+//! These tests need a desktop session. On a developer machine whose Windows
+//! build has no Windows Graphics Capture they report that and pass without
+//! testing. On the CI runner, which is known to support it, that is a failure,
+//! so the tests cannot quietly stop testing.
 #![cfg(windows)]
 
 mod support;
@@ -24,6 +26,10 @@ fn capture_available() -> bool {
     if is_capture_supported() {
         return true;
     }
+    assert!(
+        std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "Windows Graphics Capture must be available on the CI runner"
+    );
     eprintln!("SKIPPED: Windows Graphics Capture is not supported on this machine");
     false
 }

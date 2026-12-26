@@ -111,6 +111,10 @@ fn a_hundred_sessions_leave_nothing_behind() {
     assert_returned("synthetic sessions", &before, &after);
 
     if !is_capture_supported() {
+        assert!(
+            std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "Windows Graphics Capture must be available on the CI runner"
+        );
         eprintln!("SKIPPED: Windows Graphics Capture is not supported on this machine");
         return;
     }

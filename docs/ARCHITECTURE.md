@@ -54,4 +54,39 @@ the detail with `tracing`. Logs must not contain window titles, screen content o
 ## Decisions still open
 
 Made in the phase that has the evidence, then recorded here: the ScreenCaptureKit binding and
-the overlay window types (Phase 1), the platform trait shapes (Phase 4).
+the macOS overlay window type (Phase 1M), the platform trait shapes (Phase 4).
+
+## Windows decisions (Phase 1W)
+
+- **Overlay window.** A borderless `WS_POPUP` window with `WS_EX_NOREDIRECTIONBITMAP`,
+  `WS_EX_TOPMOST`, `WS_EX_TOOLWINDOW` and `WS_EX_NOACTIVATE`: always on top, no taskbar button,
+  never takes focus, and has no surface of its own.
+- **Presentation.** A flip-model swap chain made with `CreateSwapChainForComposition`
+  (premultiplied alpha) and shown in the window by a DirectComposition visual. Chosen over a
+  swap chain bound to the window because the compositor then blends per-pixel alpha, which
+  Phase 5 needs for opacity, rounded corners and shadows, without a layered window or a copy.
+- **One device for everything.** `GpuDevice` holds the Direct3D 11 device, the composition
+  device, the shaders and the sampler. Capture sessions and overlays share it, so a captured
+  texture is drawn directly. It prefers a real GPU and falls back to WARP, the software renderer.
+- **Capture.** Windows Graphics Capture with a free-threaded frame pool of two buffers. The
+  frame-arrived callback only signals an event; the overlay thread fetches the newest frame
+  and drops older ones. A pool nobody drains is full after two frames and then costs nothing,
+  which is how hidden and frozen overlays will stop work in Phase 4.
+- **Overlay thread.** Windows and drawing live on one thread that sleeps in
+  `MsgWaitForMultipleObjectsEx` on the sources' wake handles and the message queue. Nothing polls.
+- **Scaling and cropping** happen in one draw call: a full-window triangle whose texture
+  coordinates are the crop rectangle. There is no intermediate texture.
+- **Shaders** are two small HLSL functions compiled once per device at start-up with the
+  system's `d3dcompiler_47.dll`. Precompiled bytecode would need the Windows SDK on every build
+  machine; revisit only if Phase 12 measures a start-up cost.
+- **DPI.** The platform crate works in physical pixels only. The overlay thread is switched to
+  per-monitor-v2 awareness when a window is created, so the system never bitmap-scales an
+  overlay whatever the executable's manifest says. On `WM_DPICHANGED` the window takes the
+  rectangle the system suggests. Conversion between logical and physical units belongs to
+  `ulo-core` and the UI.
+- **Self-capture.** Overlay windows set `WDA_EXCLUDEFROMCAPTURE`, so an overlay of a monitor
+  does not show itself. The same call is the basis of privacy mode in Phase 5.
+- **Capture border and cursor.** The yellow border is switched off where the system allows
+  (Windows 11); Windows 10 always draws it. Cursor capture is an option per session.
+- **Latency figure.** "Capture to present" is the time from the frame's system timestamp to
+  `Present` returning. Time until the pixels are lit cannot be measured without real hardware.
