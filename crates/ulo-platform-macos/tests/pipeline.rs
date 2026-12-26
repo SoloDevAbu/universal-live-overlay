@@ -344,13 +344,22 @@ mod macos {
         standalone::pump(context.mtm, Duration::from_millis(200));
 
         let stats = panel.stats().snapshot();
+        let mut waits = stats.drawable_wait.clone();
+        waits.sort_by(f64::total_cmp);
         println!(
-            "    1.5 s at 60 FPS: received {}, presented {}, dropped {}, failed {}, on-screen reports {}",
+            "    1.5 s at 60 FPS: received {}, presented {}, dropped {}, failed {}, drawables reported back {}, with an on-screen time {}",
             stats.received,
             stats.presented,
             stats.dropped,
             stats.failed,
+            stats.released,
             stats.present_latency.len()
+        );
+        println!(
+            "    wait for a drawable: median {:.1} ms, worst {:.1} ms; worst timer lateness {:.1} ms",
+            waits.get(waits.len() / 2).copied().unwrap_or(0.0) * 1000.0,
+            waits.last().copied().unwrap_or(0.0) * 1000.0,
+            source.worst_timer_lateness().as_secs_f64() * 1000.0
         );
         assert!(
             (60..=100).contains(&stats.received),

@@ -380,7 +380,9 @@ impl OverlayPresenter {
             // Drawables are autoreleased, and capture threads have no pool of their own.
             autoreleasepool(|_| {
                 let drawable = self.layer.0.nextDrawable();
-                if drawable.is_none() || asked.elapsed() > SLOW_DRAWABLE {
+                let waited = asked.elapsed();
+                self.stats.drawable_waited(waited.as_secs_f64());
+                if drawable.is_none() || waited > SLOW_DRAWABLE {
                     self.retry_after = Some(Instant::now() + STALL_BACKOFF);
                 }
                 match drawable {
@@ -415,6 +417,7 @@ impl OverlayPresenter {
         let on_screen = RcBlock::new(move |drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
             // SAFETY: Metal passes a valid drawable for the duration of the call.
             let presented_at = unsafe { drawable.as_ref() }.presentedTime();
+            stats.drawable_released();
             // Zero means the system did not show this drawable.
             if presented_at > 0.0 {
                 stats.frame_on_screen(captured_at, presented_at);

@@ -6,7 +6,7 @@
 //! is not possible, such as hosted CI runners.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,8 @@ pub fn pattern_frame(size: Size, phase: u32) -> Result<Frame, MacError> {
 /// Generates frames at a fixed rate on its own thread until dropped.
 #[derive(Debug)]
 pub struct SyntheticSource {
+    /// Worst lateness of the pacing timer, in microseconds.
+    worst_late_micros: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -94,6 +96,8 @@ impl SyntheticSource {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let worst_late_micros = Arc::new(AtomicU64::new(0));
+        let worst_late = worst_late_micros.clone();
         let interval = Duration::from_secs(1) / frames_per_second;
         let thread = std::thread::Builder::new()
             .name("ulo-synthetic-source".to_owned())
@@ -115,13 +119,22 @@ impl SyntheticSource {
                         next = now + interval;
                     }
                     std::thread::sleep(next - now);
+                    let late = Instant::now().saturating_duration_since(next);
+                    worst_late.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
                 }
             })
             .map_err(|_| MacError::Capture("could not start the source thread".to_owned()))?;
         Ok(Self {
+            worst_late_micros,
             stop,
             thread: Some(thread),
         })
+    }
+
+    /// The longest the pacing timer has overslept so far. Tells a slow
+    /// machine (late timers) apart from a slow pipeline (slow sink).
+    pub fn worst_timer_lateness(&self) -> Duration {
+        Duration::from_micros(self.worst_late_micros.load(Ordering::Relaxed))
     }
 
     /// Stops the source and waits until its thread has finished, so no frame

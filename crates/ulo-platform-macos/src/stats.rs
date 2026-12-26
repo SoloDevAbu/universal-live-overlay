@@ -15,6 +15,7 @@ pub struct PresenterStats {
     received: AtomicU64,
     dropped: AtomicU64,
     failed: AtomicU64,
+    released: AtomicU64,
     presented: AtomicU64,
     timings: Mutex<Timings>,
 }
@@ -28,6 +29,8 @@ struct Timings {
     /// Seconds from capture to the frame being on screen, where the system
     /// reported a presentation time.
     present_latency: VecDeque<f64>,
+    /// Seconds spent waiting for the layer to hand out a drawable.
+    drawable_wait: VecDeque<f64>,
 }
 
 fn push_bounded(window: &mut VecDeque<f64>, value: f64) {
@@ -48,10 +51,15 @@ pub struct StatsSnapshot {
     pub failed: u64,
     /// Frames the GPU finished and handed to the display.
     pub presented: u64,
+    /// Drawables the display system has reported back as shown or discarded.
+    pub released: u64,
     /// The timing lists hold the most recent [`TIMING_WINDOW`] frames, oldest first.
     pub completed_at: Vec<f64>,
     pub gpu_latency: Vec<f64>,
     pub present_latency: Vec<f64>,
+    /// Seconds each presented frame waited for a free drawable. Long waits
+    /// mean the display, not the pipeline, limits the frame rate.
+    pub drawable_wait: Vec<f64>,
 }
 
 impl PresenterStats {
@@ -77,6 +85,14 @@ impl PresenterStats {
         );
     }
 
+    pub(crate) fn drawable_released(&self) {
+        self.released.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn drawable_waited(&self, seconds: f64) {
+        push_bounded(&mut self.lock().drawable_wait, seconds);
+    }
+
     pub(crate) fn frame_on_screen(&self, captured_at: f64, presented_at: f64) {
         push_bounded(
             &mut self.lock().present_latency,
@@ -91,9 +107,11 @@ impl PresenterStats {
             dropped: self.dropped.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
             presented: self.presented.load(Ordering::Relaxed),
+            released: self.released.load(Ordering::Relaxed),
             completed_at: timings.completed_at.iter().copied().collect(),
             gpu_latency: timings.gpu_latency.iter().copied().collect(),
             present_latency: timings.present_latency.iter().copied().collect(),
+            drawable_wait: timings.drawable_wait.iter().copied().collect(),
         }
     }
 
@@ -105,6 +123,7 @@ impl PresenterStats {
         self.dropped.store(0, Ordering::Relaxed);
         self.failed.store(0, Ordering::Relaxed);
         self.presented.store(0, Ordering::Relaxed);
+        self.released.store(0, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Timings> {
