@@ -5,10 +5,16 @@
 //! real path. Used by tests and benchmarks on machines where screen capture
 //! is not possible, such as hosted CI runners.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use dispatch2::{
+    _dispatch_source_type_timer, DispatchObject, DispatchQoS, DispatchQueue, DispatchQueueAttr,
+    DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
+    dispatch_source_timer_flags_t,
+};
 
 use ulo_core::Size;
 
@@ -66,23 +72,43 @@ pub fn pattern_frame(size: Size, phase: u32) -> Result<Frame, MacError> {
     Ok(Frame::new(surface, host_time_now(), u64::from(phase)))
 }
 
-/// Generates frames at a fixed rate on its own thread until dropped.
-#[derive(Debug)]
+/// Generates frames at a fixed rate until stopped or dropped.
+///
+/// Frames are paced by a strict dispatch timer and delivered on a private
+/// serial queue at the user-interactive class, the same way ScreenCaptureKit
+/// delivers samples. A sleeping thread is not precise enough: on a busy
+/// virtual machine a 16 ms sleep was measured to take up to 80 ms.
 pub struct SyntheticSource {
-    /// Worst lateness of the pacing timer, in microseconds.
+    timer: DispatchRetained<DispatchSource>,
+    queue: DispatchRetained<DispatchQueue>,
+    state: Arc<Mutex<Option<State>>>,
     worst_late_micros: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    stopped: bool,
+}
+
+struct State {
+    pool: Vec<Surface>,
+    sink: Box<dyn FnMut(Frame) + Send>,
+    sequence: u64,
+    last_fired: Option<Instant>,
+}
+
+impl std::fmt::Debug for SyntheticSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyntheticSource")
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyntheticSource {
     /// Starts delivering frames of `size` to `sink`, `frames_per_second`
-    /// times a second. The sink runs on the source's thread, like a
+    /// times a second. The sink runs on the source's queue, like a
     /// ScreenCaptureKit sample handler.
     pub fn start(
         size: Size,
         frames_per_second: u32,
-        mut sink: impl FnMut(Frame) + Send + 'static,
+        sink: impl FnMut(Frame) + Send + 'static,
     ) -> Result<Self, MacError> {
         if frames_per_second == 0 {
             return Err(MacError::EmptySize);
@@ -93,58 +119,90 @@ impl SyntheticSource {
             surface.write_bgra(&test_pattern(size, phase))?;
             pool.push(surface);
         }
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        let worst_late_micros = Arc::new(AtomicU64::new(0));
-        let worst_late = worst_late_micros.clone();
         let interval = Duration::from_secs(1) / frames_per_second;
-        let thread = std::thread::Builder::new()
-            .name("ulo-synthetic-source".to_owned())
-            .spawn(move || {
-                crate::activity::mark_thread_user_interactive();
-                let mut next = Instant::now();
-                let mut sequence = 0u64;
-                while !stop_flag.load(Ordering::Acquire) {
-                    let surface = pool[(sequence % POOL_SIZE as u64) as usize].clone();
-                    sink(Frame::new(surface, host_time_now(), sequence));
-                    sequence += 1;
-                    // Keep to an absolute schedule so small timing errors do
-                    // not add up. After a long stall, start a new schedule
-                    // instead of sending the missed frames in a burst: a
-                    // display would not do that either.
-                    next += interval;
-                    let now = Instant::now();
-                    if next < now {
-                        next = now + interval;
-                    }
-                    std::thread::sleep(next - now);
-                    let late = Instant::now().saturating_duration_since(next);
-                    worst_late.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
-                }
-            })
-            .map_err(|_| MacError::Capture("could not start the source thread".to_owned()))?;
+        let state = Arc::new(Mutex::new(Some(State {
+            pool,
+            sink: Box::new(sink),
+            sequence: 0,
+            last_fired: None,
+        })));
+        let worst_late_micros = Arc::new(AtomicU64::new(0));
+
+        let interactive = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInteractive,
+        ));
+        let queue = DispatchQueue::new_with_target(
+            "app.ulo.synthetic-source",
+            DispatchQueueAttr::SERIAL,
+            Some(&interactive),
+        );
+        // SAFETY: the timer source type takes no handle, and its mask is a
+        // set of timer flags. "Strict" asks the system not to delay the
+        // timer to save energy.
+        let timer = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_timer).cast_mut(),
+                0,
+                dispatch_source_timer_flags_t::DISPATCH_TIMER_STRICT.0 as usize,
+                Some(&queue),
+            )
+        };
+        let (handler_state, worst_late) = (state.clone(), worst_late_micros.clone());
+        let handler = RcBlock::new(move || {
+            let mut guard = handler_state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(state) = guard.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            if let Some(last) = state.last_fired {
+                let late = now.duration_since(last).saturating_sub(interval);
+                worst_late.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
+            }
+            state.last_fired = Some(now);
+            let surface = state.pool[(state.sequence % POOL_SIZE as u64) as usize].clone();
+            let frame = Frame::new(surface, host_time_now(), state.sequence);
+            state.sequence += 1;
+            (state.sink)(frame);
+        });
+        // SAFETY: libdispatch copies the block, which captures only data
+        // that may be used from the source's queue.
+        unsafe { timer.set_event_handler_with_block(RcBlock::as_ptr(&handler)) };
+        timer.set_timer(DispatchTime::NOW, interval.as_nanos() as u64, 0);
+        timer.activate();
+
         Ok(Self {
+            timer,
+            queue,
+            state,
             worst_late_micros,
-            stop,
-            thread: Some(thread),
+            stopped: false,
         })
     }
 
-    /// The longest the pacing timer has overslept so far. Tells a slow
-    /// machine (late timers) apart from a slow pipeline (slow sink).
+    /// The longest a frame has been late so far. Tells a slow machine (late
+    /// timers) apart from a slow pipeline (slow sink).
     pub fn worst_timer_lateness(&self) -> Duration {
         Duration::from_micros(self.worst_late_micros.load(Ordering::Relaxed))
     }
 
-    /// Stops the source and waits until its thread has finished, so no frame
-    /// is delivered after this returns.
+    /// Stops the source. When this returns no frame is being delivered, none
+    /// will be, and the sink has been dropped.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            // A panic in the sink already printed its message; nothing to add.
-            let _ = thread.join();
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
         }
+        self.timer.cancel();
+        // Wait for a handler that is running right now.
+        self.queue.exec_sync(|| {});
+        // Drop the sink here rather than whenever libdispatch releases the
+        // handler: the sink usually owns a presenter, which must be gone
+        // before its overlay closes.
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(state);
     }
 }
 

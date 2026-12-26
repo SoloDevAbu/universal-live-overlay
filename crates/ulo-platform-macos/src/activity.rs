@@ -38,14 +38,3 @@ impl Drop for LiveActivity {
         unsafe { NSProcessInfo::processInfo().endActivity(&self.token) };
     }
 }
-
-/// Marks the calling thread as doing work the user is watching. Threads that
-/// pace or draw frames need this: at the default class macOS may delay their
-/// timers by tens of milliseconds, which shows as stutter.
-pub(crate) fn mark_thread_user_interactive() {
-    // SAFETY: changes only the calling thread's scheduling class. A failure
-    // leaves the thread as it was, which is safe, only slower.
-    unsafe {
-        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
-    }
-}
