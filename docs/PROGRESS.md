@@ -2,6 +2,22 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 3: Persistence and settings (done)
+
+- Schema versions 2 to 5: `layouts`, `layout_items`, `overlays` (working session), `shortcuts`, `license`.
+- Typed repositories in `ulo-storage` for settings, layouts, session overlays, shortcuts and the license key.
+- `Settings` model with defaults and validation in `ulo-core`; commands `settings_get`,
+  `settings_update`, `settings_reset` and `storage_status`, with wrappers in `src/ipc/commands.ts`.
+- Backup before a schema upgrade, recovery from a damaged file, and an in-memory fallback so the app always starts.
+- Tests: upgrade from every earlier schema version with data, round trips for each repository, damaged-file recovery.
+
+**For later phases:**
+- Phases 4 and 5 define the overlay configuration type. Storage takes any serde type, see ARCHITECTURE.md.
+- Phase 6 shows the `storage_status` result to the user and builds the Settings screen on the settings commands.
+- Phase 7 applies `launchAtStartup`, `startMinimized` and `closeToTray`, and owns shortcut defaults and accelerator spelling.
+- Phase 8 uses `layouts()` and applies `restoreLastLayout`. Phase 9 verifies the key kept by `license()`.
+- Phase 11 applies `checkForUpdates`.
+
 ## Phase 0: Foundation (done)
 
 - Cargo workspace with `ulo-core`, `ulo-storage`, `ulo-platform-windows`, `ulo-platform-macos` and the Tauri app in `src-tauri`.

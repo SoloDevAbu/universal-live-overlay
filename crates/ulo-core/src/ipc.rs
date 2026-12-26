@@ -65,6 +65,50 @@ pub enum ErrorCode {
     Internal,
     Storage,
     Unsupported,
+    /// The frontend sent a value the command does not accept.
+    InvalidInput,
+}
+
+/// How the settings database came up when the app started. Anything other
+/// than `Ok` is shown to the user once, because it means data was set aside
+/// or will not be kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageHealth {
+    /// The database opened normally.
+    Ok,
+    /// The database file was damaged. It was renamed and kept next to the new,
+    /// empty database, so settings and layouts are back to their defaults.
+    RecoveredFromCorruption,
+    /// The database was written by a newer version of the app. It was left
+    /// untouched, and changes made in this session are not saved.
+    TemporaryNewerDatabase,
+    /// The database could not be opened or upgraded. It was left untouched,
+    /// and changes made in this session are not saved.
+    TemporaryUnavailable,
+}
+
+/// Result of the `storage_status` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStatus {
+    pub health: StorageHealth,
+    /// Whether changes made now survive a restart.
+    pub persistent: bool,
+}
+
+impl StorageStatus {
+    pub const fn new(health: StorageHealth) -> Self {
+        Self {
+            health,
+            persistent: matches!(
+                health,
+                StorageHealth::Ok | StorageHealth::RecoveredFromCorruption
+            ),
+        }
+    }
 }
 
 impl CommandError {
@@ -93,6 +137,14 @@ mod tests {
         assert_eq!(json["captureSupported"], true);
         assert_eq!(json["schemaVersion"], 1);
         assert_eq!(json["platform"], "windows");
+    }
+
+    #[test]
+    fn only_temporary_storage_is_not_persistent() {
+        assert!(StorageStatus::new(StorageHealth::Ok).persistent);
+        assert!(StorageStatus::new(StorageHealth::RecoveredFromCorruption).persistent);
+        assert!(!StorageStatus::new(StorageHealth::TemporaryNewerDatabase).persistent);
+        assert!(!StorageStatus::new(StorageHealth::TemporaryUnavailable).persistent);
     }
 
     #[test]
