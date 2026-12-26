@@ -76,7 +76,6 @@ mod macos {
             "hundred_sessions_leave_nothing_behind",
             hundred_sessions_leave_nothing_behind,
         ),
-        ("diagnose_session_memory", diagnose_session_memory),
         (
             "capture_refuses_without_permission",
             capture_refuses_without_permission,
@@ -468,31 +467,31 @@ mod macos {
             });
             standalone::pump(context.mtm, Duration::from_millis(5));
         };
+        // The system frees the drawables of a closed overlay in batches, up
+        // to several seconds later, and keeps a bounded pool of them (measured
+        // on the CI machine). So memory is read as the lowest value seen
+        // while waiting, and the warm-up is long enough to fill that pool.
         let measure = || {
-            standalone::pump(context.mtm, Duration::from_millis(300));
-            let memory = ProcessSample::now()
-                .expect("supported on macOS")
-                .memory_bytes;
-            (
-                memory as f64 / 1_048_576.0,
-                context.gpu.allocated_bytes() as f64 / 1_048_576.0,
-            )
+            let mut lowest = f64::MAX;
+            for _ in 0..12 {
+                standalone::pump(context.mtm, Duration::from_millis(500));
+                let memory = ProcessSample::now()
+                    .expect("supported on macOS")
+                    .memory_bytes;
+                lowest = lowest.min(memory as f64 / 1_048_576.0);
+            }
+            (lowest, context.gpu.allocated_bytes() as f64 / 1_048_576.0)
         };
-        // Warm up first: caches and pools fill on the first few sessions.
-        for _ in 0..10 {
+        for _ in 0..40 {
             cycle();
         }
         let (memory_before, gpu_before) = measure();
-        for _ in 0..50 {
-            cycle();
-        }
-        let (memory_middle, _) = measure();
-        for _ in 0..50 {
+        for _ in 0..100 {
             cycle();
         }
         let (memory_after, gpu_after) = measure();
         println!(
-            "    100 sessions: memory {memory_before:.1} -> {memory_middle:.1} -> {memory_after:.1} MB, GPU memory {gpu_before:.1} -> {gpu_after:.1} MB"
+            "    100 sessions: memory {memory_before:.1} -> {memory_after:.1} MB, GPU memory {gpu_before:.1} -> {gpu_after:.1} MB"
         );
         // One leaked session would hold a 0.9 MB drawable set at the very
         // least; a hundred of them cannot hide inside these limits.
@@ -505,96 +504,6 @@ mod macos {
             memory_after - memory_before < 24.0,
             "memory grew by {:.1} MB",
             memory_after - memory_before
-        );
-        Ok(())
-    }
-
-    // TEMPORARY: finds what a closed session leaves behind.
-    fn diagnose_session_memory(context: &Context) -> Outcome {
-        let footprint = || {
-            standalone::pump(context.mtm, Duration::from_millis(300));
-            ProcessSample::now().expect("macOS").memory_bytes as f64 / 1_048_576.0
-        };
-        let windows = || {
-            objc2_app_kit::NSApplication::sharedApplication(context.mtm)
-                .windows()
-                .count()
-        };
-        let variant = |name: &str, width: f64, shown: bool, frames: bool| {
-            let cycle = || {
-                standalone::with_autorelease_pool(|| {
-                    let options = OverlayOptions {
-                        x: 40.0,
-                        y: 40.0,
-                        width,
-                        height: width * 9.0 / 16.0,
-                        ..OverlayOptions::default()
-                    };
-                    let panel = ok(OverlayPanel::new(
-                        context.mtm,
-                        context.gpu.clone(),
-                        &options,
-                    ));
-                    if shown {
-                        panel.show();
-                    }
-                    let mut source = if frames {
-                        let mut presenter = panel.presenter();
-                        Some(ok(SyntheticSource::start(
-                            Size::new(320, 180),
-                            240,
-                            move |frame| {
-                                presenter.present(&frame);
-                            },
-                        )))
-                    } else {
-                        None
-                    };
-                    standalone::pump(context.mtm, Duration::from_millis(30));
-                    if let Some(source) = source.as_mut() {
-                        source.stop();
-                    }
-                    drop(panel);
-                });
-                standalone::pump(context.mtm, Duration::from_millis(5));
-            };
-            for _ in 0..5 {
-                cycle();
-            }
-            let before = footprint();
-            for _ in 0..40 {
-                cycle();
-            }
-            let after = footprint();
-            println!(
-                "    DIAG {name}: {:.3} MB per session, {} windows alive",
-                (after - before) / 40.0,
-                windows()
-            );
-        };
-        let start = footprint();
-        variant("shown 960 frames", 960.0, true, true);
-        for waited in [1, 3, 6, 10, 20] {
-            standalone::pump(context.mtm, Duration::from_secs(waited));
-            println!(
-                "    DIAG after {waited} s more: {:.1} MB above the start",
-                footprint() - start
-            );
-        }
-        variant("shown 960 frames", 960.0, true, true);
-        println!(
-            "    DIAG second round: {:.1} MB above the start",
-            footprint() - start
-        );
-        variant("hidden 480", 480.0, false, false);
-        println!(
-            "    DIAG after 40 hidden: {:.1} MB above the start",
-            footprint() - start
-        );
-        variant("shown 480 no frames", 480.0, true, false);
-        println!(
-            "    DIAG after 40 shown: {:.1} MB above the start",
-            footprint() - start
         );
         Ok(())
     }

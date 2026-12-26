@@ -306,14 +306,18 @@ impl Bench {
             standalone::pump(self.mtm, Duration::from_millis(5));
             Ok(())
         };
+        // The system frees a closed overlay's drawables in batches, seconds
+        // later, and keeps a bounded pool of them. Read memory as the lowest
+        // value seen while waiting, after a warm-up that fills the pool.
         let settle = || -> Result<(f64, f64), String> {
-            standalone::pump(self.mtm, Duration::from_millis(300));
-            Ok((
-                bytes_to_mb(self.sample()?.memory_bytes),
-                bytes_to_mb(self.gpu.allocated_bytes()),
-            ))
+            let mut lowest = f64::MAX;
+            for _ in 0..12 {
+                standalone::pump(self.mtm, Duration::from_millis(500));
+                lowest = lowest.min(bytes_to_mb(self.sample()?.memory_bytes));
+            }
+            Ok((lowest, bytes_to_mb(self.gpu.allocated_bytes())))
         };
-        for _ in 0..10 {
+        for _ in 0..40 {
             cycle()?;
         }
         let (memory_before, gpu_before) = settle()?;
