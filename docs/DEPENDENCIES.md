@@ -32,7 +32,10 @@ needs a line here saying why it is safe to sell with.
 | SQLite (bundled by rusqlite) | Database engine | Public domain |
 | rusqlite_migration | Schema migrations | Apache-2.0 |
 | windows | Windows APIs | MIT OR Apache-2.0 |
-| objc2-foundation | macOS APIs | MIT |
+| objc2, block2, dispatch2 | Objective-C runtime, blocks and dispatch queues on macOS | MIT (objc2, block2); Zlib OR Apache-2.0 OR MIT (dispatch2) |
+| objc2-foundation | macOS Foundation | MIT |
+| objc2-app-kit, objc2-screen-capture-kit, objc2-metal, objc2-quartz-core, objc2-core-foundation, objc2-core-graphics, objc2-core-media, objc2-core-video, objc2-io-surface | macOS windows, capture and GPU rendering APIs | Zlib OR Apache-2.0 OR MIT |
+| libc | System calls on macOS | MIT OR Apache-2.0 |
 | react, react-dom | UI | MIT |
 | @tauri-apps/api | Frontend side of IPC | MIT OR Apache-2.0 |
 
@@ -42,3 +45,4 @@ is generated for the installers in Phase 12.
 ## Development-only tools
 
 Vite, Vitest, TypeScript, Tailwind CSS, Biome, Testing Library, jsdom, Tauri CLI, cargo-deny.
+`ulo-bench` (the benchmark harness) is a development tool and is not shipped.

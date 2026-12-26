@@ -91,6 +91,16 @@ impl OverlayPanel {
         gpu: Arc<GpuContext>,
         options: &OverlayOptions,
     ) -> Result<Self, MacError> {
+        // AppKit hands out temporary objects while a window is built. Release
+        // them here instead of whenever the caller's pool happens to drain.
+        autoreleasepool(|_| Self::build(mtm, gpu, options))
+    }
+
+    fn build(
+        mtm: MainThreadMarker,
+        gpu: Arc<GpuContext>,
+        options: &OverlayOptions,
+    ) -> Result<Self, MacError> {
         if !(options.width >= 1.0 && options.height >= 1.0) {
             return Err(MacError::EmptySize);
         }
@@ -222,9 +232,11 @@ impl OverlayPanel {
 
 impl Drop for OverlayPanel {
     fn drop(&mut self) {
-        self.panel.orderOut(None);
-        self.panel.setContentView(None);
-        self.panel.close();
+        autoreleasepool(|_| {
+            self.panel.orderOut(None);
+            self.panel.setContentView(None);
+            self.panel.close();
+        });
     }
 }
 

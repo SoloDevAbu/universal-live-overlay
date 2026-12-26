@@ -114,7 +114,10 @@ mod macos {
             if filter.as_ref().is_some_and(|f| !name.contains(f.as_str())) {
                 continue;
             }
-            match catch_unwind(AssertUnwindSafe(|| test(&context))) {
+            let result = standalone::with_autorelease_pool(|| {
+                catch_unwind(AssertUnwindSafe(|| test(&context)))
+            });
+            match result {
                 Ok(Ok(())) => {
                     passed += 1;
                     println!("test {name} ... ok");
@@ -437,18 +440,20 @@ mod macos {
 
     fn hundred_sessions_leave_nothing_behind(context: &Context) -> Outcome {
         let cycle = || {
-            let panel = panel_quick(context);
-            let mut presenter = panel.presenter();
-            let mut source = ok(SyntheticSource::start(
-                Size::new(320, 180),
-                240,
-                move |frame| {
-                    presenter.present(&frame);
-                },
-            ));
-            standalone::pump(context.mtm, Duration::from_millis(30));
-            source.stop();
-            drop(panel);
+            standalone::with_autorelease_pool(|| {
+                let panel = panel_quick(context);
+                let mut presenter = panel.presenter();
+                let mut source = ok(SyntheticSource::start(
+                    Size::new(320, 180),
+                    240,
+                    move |frame| {
+                        presenter.present(&frame);
+                    },
+                ));
+                standalone::pump(context.mtm, Duration::from_millis(30));
+                source.stop();
+                drop(panel);
+            });
             standalone::pump(context.mtm, Duration::from_millis(5));
         };
         let measure = || {

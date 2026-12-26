@@ -33,6 +33,17 @@ minutes that still run every test that matters.
 jobs were skipped because their files did not change. Because CI does not run on `main`, a
 pull request should be up to date with `main` when another merge touched the same area.
 
+## Benchmarks
+
+The desktop job ends with `cargo run -p ulo-bench -- run --check`. It runs the dev build the
+tests already compiled, so it costs run time (about half a minute) but no second compile. It
+fails when a metric is worse than the baseline in `crates/ulo-bench/baselines/` by more than
+that metric's tolerance, or when a benchmark in the baseline no longer runs.
+
+Hosted runners are shared virtual machines without a real GPU, so tolerances are wide: the
+check catches a cost that doubles, not one that grows by a few percent. To refresh a baseline,
+copy the report from the step's log (see `crates/ulo-bench/baselines/README.md`).
+
 ## Adding to CI
 
 Put a new check into the existing job that already has the right build, instead of adding a

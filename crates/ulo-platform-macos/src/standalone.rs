@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_foundation::{NSDate, NSRunLoop};
 use objc2_quartz_core::CATransaction;
@@ -26,18 +27,28 @@ pub fn pump(_mtm: MainThreadMarker, duration: Duration) {
     const SLICE: Duration = Duration::from_millis(10);
     let deadline = Instant::now() + duration;
     loop {
-        CATransaction::flush();
         let now = Instant::now();
         if now >= deadline {
             return;
         }
         let slice = SLICE.min(deadline - now);
-        let until = NSDate::dateWithTimeIntervalSinceNow(slice.as_secs_f64());
-        NSRunLoop::currentRunLoop().runUntilDate(&until);
+        with_autorelease_pool(|| {
+            CATransaction::flush();
+            let until = NSDate::dateWithTimeIntervalSinceNow(slice.as_secs_f64());
+            NSRunLoop::currentRunLoop().runUntilDate(&until);
+        });
         // A run loop with nothing to wait for returns at once. Sleep the
         // rest of the slice so waiting never turns into a busy loop.
         if let Some(rest) = slice.checked_sub(now.elapsed()) {
             std::thread::sleep(rest);
         }
     }
+}
+
+/// Runs `work` and then releases the temporary Objective-C objects it left
+/// behind. `NSApplication`'s event loop does this once per event; a process
+/// without that loop must do it itself, or windows and their GPU resources
+/// stay alive after they are dropped.
+pub fn with_autorelease_pool<R>(work: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| work())
 }

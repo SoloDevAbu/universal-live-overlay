@@ -32,6 +32,10 @@ struct Bench {
 }
 
 pub fn run() -> Result<Report, String> {
+    standalone::with_autorelease_pool(run_scenarios)
+}
+
+fn run_scenarios() -> Result<Report, String> {
     let mtm = standalone::init().ok_or("the benchmark must start on the main thread")?;
     let gpu = GpuContext::new().map_err(|e| e.to_string())?;
     let bench = Bench { mtm, gpu };
@@ -285,15 +289,17 @@ impl Bench {
     fn session_churn(&self) -> Result<ScenarioResult, String> {
         const SESSIONS: u32 = 100;
         let cycle = || -> Result<(), String> {
-            let panels = self.panels(1)?;
-            let mut presenter = panels[0].presenter();
-            let mut source = SyntheticSource::start(Size::new(320, 180), 240, move |frame| {
-                presenter.present(&frame);
-            })
-            .map_err(|e| e.to_string())?;
-            standalone::pump(self.mtm, Duration::from_millis(30));
-            source.stop();
-            drop(panels);
+            standalone::with_autorelease_pool(|| -> Result<(), String> {
+                let panels = self.panels(1)?;
+                let mut presenter = panels[0].presenter();
+                let mut source = SyntheticSource::start(Size::new(320, 180), 240, move |frame| {
+                    presenter.present(&frame);
+                })
+                .map_err(|e| e.to_string())?;
+                standalone::pump(self.mtm, Duration::from_millis(30));
+                source.stop();
+                Ok(())
+            })?;
             standalone::pump(self.mtm, Duration::from_millis(5));
             Ok(())
         };
