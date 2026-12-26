@@ -1,0 +1,199 @@
+{
+  "schema": 1,
+  "platform": "windows-x64",
+  "profile": "debug",
+  "renderer": "Direct3D 11, Microsoft Basic Render Driver (software)",
+  "scenarios": [
+    {
+      "name": "idle",
+      "source": "none",
+      "width": 0,
+      "height": 0,
+      "target_fps": 0,
+      "overlays": 0,
+      "duration_ms": 2000,
+      "metrics": {
+        "cpu_percent": {
+          "value": 0.0,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "memory_mb": {
+          "value": 2.684,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "synthetic_1080p_60",
+      "source": "synthetic",
+      "width": 1920,
+      "height": 1080,
+      "target_fps": 60,
+      "overlays": 1,
+      "duration_ms": 5001,
+      "metrics": {
+        "cpu_percent": {
+          "value": 9.373,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "dropped_percent": {
+          "value": 23.667,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 15.0
+          }
+        },
+        "fps": {
+          "value": 45.79,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.15,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 31.69,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 7.792,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 3.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 15.881,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 10.0
+          }
+        },
+        "memory_mb": {
+          "value": 12.617,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "window_capture_720p_60",
+      "source": "window",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 60,
+      "overlays": 1,
+      "duration_ms": 5000,
+      "metrics": {
+        "cpu_percent": {
+          "value": 13.124,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "fps": {
+          "value": 35.196,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.15,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 47.773,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 12.984,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 3.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 30.551,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 10.0
+          }
+        },
+        "memory_mb": {
+          "value": 5.34,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "overlay_lifecycle",
+      "source": "synthetic",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 0,
+      "overlays": 50,
+      "duration_ms": 2422,
+      "metrics": {
+        "memory_growth_mb": {
+          "value": 0.023,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 8.0
+          }
+        }
+      }
+    }
+  ],
+  "notes": [
+    "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second, and that, not the app, limits fps and causes the dropped frames. dropped_percent therefore has a wider tolerance (15 points) than the catalogue default."
+  ]
+}
