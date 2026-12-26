@@ -5,15 +5,14 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-    SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HTCAPTION, HWND_TOPMOST,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HWND_TOPMOST, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DPICHANGED, WM_ERASEBKGND,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -43,9 +42,10 @@ pub struct WindowRect {
 /// per-pixel transparency, opacity and rounded corners without extra copies.
 ///
 /// The window belongs to the thread that created it, and that thread must run
-/// a message loop. All coordinates are physical pixels: the creating thread is
-/// switched to per-monitor DPI awareness, so the system never scales the
-/// window, whatever the manifest of the executable says.
+/// a message loop. All coordinates are physical pixels: creating the first
+/// window switches the thread to per-monitor DPI awareness for good, so the
+/// system never scales an overlay or the sizes reported for it, whatever the
+/// manifest of the executable says.
 #[derive(Debug)]
 pub struct OverlayWindow {
     hwnd: HWND,
@@ -59,7 +59,7 @@ impl OverlayWindow {
                 "window size must not be zero",
             ));
         }
-        let _dpi = ThreadDpiAwareness::per_monitor();
+        use_physical_pixels_on_this_thread();
         register_class()?;
         // SAFETY: the class is registered, the strings are static and no
         // creation parameter is passed.
@@ -200,9 +200,6 @@ extern "system" fn window_proc(
     match message {
         // Nothing is ever painted into the window itself.
         WM_ERASEBKGND => LRESULT(1),
-        // The whole surface drags the window. The system then moves it on its
-        // own, without a round trip through application code per mouse move.
-        WM_NCHITTEST => LRESULT(HTCAPTION as isize),
         // The window moved to a monitor with another scale factor. Taking the
         // suggested rectangle keeps its apparent size.
         WM_DPICHANGED => {
@@ -229,23 +226,13 @@ extern "system" fn window_proc(
     }
 }
 
-/// Switches the current thread to per-monitor DPI awareness and switches back
-/// when dropped. A window keeps the awareness it was created with.
-#[derive(Debug)]
-pub(crate) struct ThreadDpiAwareness(DPI_AWARENESS_CONTEXT);
-
-impl ThreadDpiAwareness {
-    pub(crate) fn per_monitor() -> Self {
-        // SAFETY: the context value is a system constant.
-        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
-    }
-}
-
-impl Drop for ThreadDpiAwareness {
-    fn drop(&mut self) {
-        if !self.0.0.is_null() {
-            // SAFETY: the value was returned by the system for this thread.
-            unsafe { SetThreadDpiAwarenessContext(self.0) };
-        }
-    }
+/// Switches the calling thread to per-monitor DPI awareness for good.
+///
+/// The setting decides how every later window call on the thread reports and
+/// takes sizes, not only how a window is created. It therefore stays: an
+/// overlay thread works in physical pixels from its first window on,
+/// whatever the manifest of the executable says.
+fn use_physical_pixels_on_this_thread() {
+    // SAFETY: the context value is a system constant.
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }

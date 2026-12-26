@@ -17,7 +17,7 @@ use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface, factory};
 
-use crate::error::{Context, PlatformError, Result};
+use crate::error::{Context, PlatformError, Result, classify};
 use crate::event::WakeEvent;
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::GpuDevice;
@@ -132,6 +132,9 @@ impl WgcSession {
         )
         .context("create frame pool")?;
 
+        // From here on a failure must close the pool, or its buffers and
+        // threads would stay until the process ends.
+        let pool = PoolGuard(Some(pool));
         let frame_event = Arc::new(WakeEvent::new()?);
         let closed = Arc::new(AtomicBool::new(false));
 
@@ -139,6 +142,7 @@ impl WgcSession {
         // so no GPU object crosses threads.
         let wake = Arc::clone(&frame_event);
         let frame_token = pool
+            .get()
             .FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
                     wake.set();
@@ -159,18 +163,22 @@ impl WgcSession {
             .context("subscribe to source closing")?;
 
         let session = pool
+            .get()
             .CreateCaptureSession(&item)
             .context("create capture session")?;
         // Both settings are missing on older Windows 10 builds. Capture works
         // without them, so a failure here is not an error.
         let _ = session.SetIsCursorCaptureEnabled(options.cursor);
         let _ = session.SetIsBorderRequired(options.border);
-        session.StartCapture().context("start capture")?;
+        if let Err(error) = session.StartCapture() {
+            let _ = session.Close();
+            return Err(classify("start capture", error));
+        }
 
         Ok(Self {
             device,
             item,
-            pool,
+            pool: pool.release(),
             session,
             pool_size,
             frame_event,
@@ -190,16 +198,27 @@ impl WgcSession {
         size_of_pool(self.pool_size)
     }
 
-    fn newest_capture_frame(&self) -> Option<Direct3D11CaptureFrame> {
-        let mut newest = None;
-        // The call fails when the pool holds no further frame.
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
-            if let Some(stale) = newest.replace(frame) {
-                let stale: Direct3D11CaptureFrame = stale;
-                let _ = stale.Close();
+    fn newest_capture_frame(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+        let mut newest: Option<Direct3D11CaptureFrame> = None;
+        loop {
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    if let Some(stale) = newest.replace(frame) {
+                        let _ = stale.Close();
+                    }
+                }
+                // An empty pool is reported as an error that carries the
+                // success code. Anything else is a real failure, such as a
+                // removed graphics device, and must not look like "no frame".
+                Err(error) if error.code().is_ok() => return Ok(newest),
+                Err(error) => {
+                    if let Some(frame) = newest {
+                        let _ = frame.Close();
+                    }
+                    return Err(classify("get captured frame", error));
+                }
             }
         }
-        newest
     }
 }
 
@@ -212,7 +231,7 @@ impl FrameSource for WgcSession {
         if self.is_source_lost() {
             return Err(PlatformError::SourceLost);
         }
-        let Some(capture_frame) = self.newest_capture_frame() else {
+        let Some(capture_frame) = self.newest_capture_frame()? else {
             return Ok(None);
         };
 
@@ -257,7 +276,7 @@ impl FrameSource for WgcSession {
                     POOL_BUFFERS,
                     content,
                 )
-                .context("resize frame pool")?;
+                .map_err(|error| classify("resize frame pool", error))?;
             self.pool_size = content;
         }
         Ok(Some(frame))
@@ -271,6 +290,29 @@ impl Drop for WgcSession {
         // Closing in this order stops delivery before the buffers are freed.
         let _ = self.session.Close();
         let _ = self.pool.Close();
+        // Only the wrapper made for this session, not the shared device.
+        let _ = self.device.Close();
+    }
+}
+
+/// Closes a frame pool unless it was handed on.
+struct PoolGuard(Option<Direct3D11CaptureFramePool>);
+
+impl PoolGuard {
+    fn get(&self) -> &Direct3D11CaptureFramePool {
+        self.0.as_ref().expect("the pool is only taken by release")
+    }
+
+    fn release(mut self) -> Direct3D11CaptureFramePool {
+        self.0.take().expect("the pool is only taken by release")
+    }
+}
+
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.take() {
+            let _ = pool.Close();
+        }
     }
 }
 

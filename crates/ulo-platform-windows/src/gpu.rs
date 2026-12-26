@@ -18,9 +18,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter, IDXGIAdapter1,
-    IDXGIAdapter3, IDXGIDevice, IDXGIFactory2,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice, IDXGIFactory2,
 };
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows::core::{Interface, PCSTR, s};
@@ -217,20 +216,6 @@ impl GpuDevice {
         unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
             .ok()?;
         (info.CurrentUsage > 0).then_some(info.CurrentUsage)
-    }
-
-    /// Turns a device-removed failure into [`PlatformError::DeviceLost`].
-    pub(crate) fn classify(
-        &self,
-        context: &'static str,
-        source: windows::core::Error,
-    ) -> PlatformError {
-        let code = source.code();
-        if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
-            PlatformError::DeviceLost
-        } else {
-            PlatformError::Os { context, source }
-        }
     }
 }
 

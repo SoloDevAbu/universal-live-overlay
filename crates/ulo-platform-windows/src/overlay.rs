@@ -115,7 +115,7 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
     /// had nothing new.
     pub fn draw_next(&mut self) -> Result<Option<QpcTime>> {
         match self.source.next_frame()? {
-            Some(frame) => self.draw(&frame).map(Some),
+            Some(frame) => self.draw(&frame),
             None => Ok(None),
         }
     }
@@ -129,23 +129,35 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
         };
         // Presenting works without the wait too, it then blocks instead.
         self.surface.wait_until_ready(PRESENT_WAIT);
-        self.present_frame(&frame).map(Some)
+        self.present_frame(&frame)
     }
 
-    fn draw(&mut self, frame: &Frame) -> Result<QpcTime> {
+    /// Draws `frame` at the window's current size. `None` when the frame
+    /// had no content, in which case nothing was drawn.
+    fn draw(&mut self, frame: &Frame) -> Result<Option<QpcTime>> {
         let size: PixelSize = self.window.client_size()?;
         self.surface.resize(self.gpu, size)?;
-        self.surface.draw(self.gpu, frame, self.crop)?;
-        Ok(frame.timestamp)
+        let drawn = self.surface.draw(self.gpu, frame, self.crop)?;
+        Ok(drawn.then_some(frame.timestamp))
     }
 
-    fn present_frame(&mut self, frame: &Frame) -> Result<PresentedFrame> {
-        let source_time = self.draw(frame)?;
-        self.surface.present(self.gpu)?;
-        Ok(PresentedFrame {
+    fn present_frame(&mut self, frame: &Frame) -> Result<Option<PresentedFrame>> {
+        let Some(source_time) = self.draw(frame)? else {
+            return Ok(None);
+        };
+        self.surface.present()?;
+        Ok(Some(PresentedFrame {
             source_time,
             presented_at: QpcTime::now(),
-        })
+        }))
+    }
+
+    /// Makes the picture fill the window after the window changed size. The
+    /// picture on screen is stretched until the source delivers a frame that
+    /// is drawn at the new size.
+    pub fn follow_window_size(&mut self) -> Result<()> {
+        let size = self.window.client_size()?;
+        self.surface.stretch_to(size)
     }
 
     /// Runs the overlay for `duration`, or until the thread receives a quit
@@ -199,11 +211,17 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
                     self.pending = Some(frame);
                 }
             } else if index < waited.len() {
-                if let Some(frame) = self.pending.take() {
-                    on_frame(&self.present_frame(&frame)?);
+                if let Some(frame) = self.pending.take()
+                    && let Some(presented) = self.present_frame(&frame)?
+                {
+                    on_frame(&presented);
                 }
-            } else if !pump_messages() {
-                return Ok(());
+            } else {
+                if !pump_messages() {
+                    return Ok(());
+                }
+                // A message may have resized the window.
+                self.follow_window_size()?;
             }
         }
     }

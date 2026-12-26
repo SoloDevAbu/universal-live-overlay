@@ -44,3 +44,15 @@ impl<T> Context<T> for windows::core::Result<T> {
         self.map_err(|source| PlatformError::Os { context, source })
     }
 }
+
+/// Like [`Context::context`], but a removed or reset graphics device becomes
+/// [`PlatformError::DeviceLost`], which callers handle by rebuilding everything.
+pub(crate) fn classify(context: &'static str, source: windows::core::Error) -> PlatformError {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+    let code = source.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET {
+        PlatformError::DeviceLost
+    } else {
+        PlatformError::Os { context, source }
+    }
+}

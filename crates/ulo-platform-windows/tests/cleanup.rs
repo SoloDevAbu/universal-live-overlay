@@ -7,6 +7,7 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::time::Duration;
 
 use support::{SourceWindow, handle_census};
@@ -85,6 +86,24 @@ fn settle(gpu: &GpuDevice) -> Counters {
 }
 
 fn assert_returned(what: &str, before: &Counters, after: &Counters, system_ports_allowed: u32) {
+    // Written straight to the log, where the test harness shows it for
+    // passing tests too: the counts are worth seeing on every run.
+    let changes: Vec<String> = after
+        .handles
+        .iter()
+        .filter_map(|(kind, &count)| {
+            let change =
+                i64::from(count) - i64::from(before.handles.get(kind).copied().unwrap_or(0));
+            (change != 0).then(|| format!("{kind} {change:+}"))
+        })
+        .collect();
+    let _ = writeln!(
+        std::io::stdout(),
+        "{what}, {CYCLES} cycles: handle changes [{}], private bytes {} -> {}",
+        changes.join(", "),
+        before.process.private_bytes,
+        after.process.private_bytes
+    );
     for (kind, &count) in &after.handles {
         let started_with = before.handles.get(kind).copied().unwrap_or(0);
         let allowed = if kind == SYSTEM_PORT_KIND {

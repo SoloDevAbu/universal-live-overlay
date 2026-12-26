@@ -21,8 +21,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
+use windows_numerics::Matrix3x2;
 
-use crate::error::{Context, PlatformError, Result};
+use crate::error::{Context, PlatformError, Result, classify};
 use crate::event::OwnedHandle;
 use crate::frame::{Frame, PixelSize};
 use crate::gpu::{GpuDevice, created};
@@ -61,10 +62,13 @@ pub struct OverlaySurface {
     ready: OwnedHandle,
     composition: IDCompositionDevice,
     target: IDCompositionTarget,
-    // Only held to keep the composition tree alive.
-    _visual: IDCompositionVisual,
+    visual: IDCompositionVisual,
     render_target: Option<ID3D11RenderTargetView>,
     size: PixelSize,
+    /// The size the picture is stretched to while the buffers still have `size`.
+    shown_size: PixelSize,
+    /// Texture size of the frames the cached views belong to.
+    source_size: Option<PixelSize>,
     views: Vec<(usize, ID3D11ShaderResourceView)>,
 }
 
@@ -129,9 +133,11 @@ impl OverlaySurface {
             ready,
             composition: composition.clone(),
             target,
-            _visual: visual,
+            visual,
             render_target: None,
             size,
+            shown_size: size,
+            source_size: None,
             views: Vec::with_capacity(VIEW_CACHE_SIZE),
         })
     }
@@ -160,16 +166,57 @@ impl OverlaySurface {
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
             )
         }
-        .map_err(|error| gpu.classify("resize swap chain", error))?;
+        .map_err(|error| classify("resize swap chain", error))?;
         self.size = size;
+        self.stretch_to(size)
+    }
+
+    /// Stretches the picture that is already on screen to `size` without
+    /// touching the buffers. Used when the window changed size and the source
+    /// has no new frame to draw at the new size yet: a capture only delivers
+    /// frames when its source changes. The next [`OverlaySurface::resize`]
+    /// replaces the stretch with real pixels.
+    pub fn stretch_to(&mut self, size: PixelSize) -> Result<()> {
+        if size == self.shown_size || size.is_empty() {
+            return Ok(());
+        }
+        let scale = Matrix3x2 {
+            m11: size.width as f32 / self.size.width as f32,
+            m12: 0.0,
+            m21: 0.0,
+            m22: size.height as f32 / self.size.height as f32,
+            m31: 0.0,
+            m32: 0.0,
+        };
+        // SAFETY: plain COM calls; the matrix outlives the call.
+        unsafe {
+            self.visual.SetTransform2(&scale).context("scale visual")?;
+            self.composition.Commit().context("commit composition")?;
+        }
+        self.shown_size = size;
         Ok(())
     }
 
     /// Draws `frame`, scaled to fill the surface. `crop` picks a part of the
     /// frame's content; `None` shows all of it. Nothing is on screen until
     /// [`OverlaySurface::present`] is called.
-    pub fn draw(&mut self, gpu: &GpuDevice, frame: &Frame, crop: Option<SourceCrop>) -> Result<()> {
-        let uv_rect = uv_rect(frame.texture_size, frame.content_size, crop)?;
+    ///
+    /// Returns `false`, having drawn nothing, when the frame has no content.
+    pub fn draw(
+        &mut self,
+        gpu: &GpuDevice,
+        frame: &Frame,
+        crop: Option<SourceCrop>,
+    ) -> Result<bool> {
+        let Some(uv_rect) = uv_rect(frame.texture_size, frame.content_size, crop) else {
+            return Ok(false);
+        };
+        // The source's buffers were replaced, for example because the captured
+        // window was resized. Views of the old ones would keep them alive.
+        if self.source_size != Some(frame.texture_size) {
+            self.views.clear();
+            self.source_size = Some(frame.texture_size);
+        }
         let view = self.view_for(gpu, &frame.texture)?;
         let render_target = self.render_target(gpu)?;
         let context = gpu.context();
@@ -205,7 +252,7 @@ impl OverlaySurface {
             context.PSSetShaderResources(0, Some(&[None]));
             context.OMSetRenderTargets(None, None);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Signalled when the swap chain can take a frame without queueing it
@@ -226,11 +273,11 @@ impl OverlaySurface {
     /// Hands what was drawn to the compositor, which shows it at its next
     /// refresh. Returns at once when the ready handle was waited for first;
     /// otherwise it may block until the frame before it has been shown.
-    pub fn present(&mut self, gpu: &GpuDevice) -> Result<()> {
+    pub fn present(&mut self) -> Result<()> {
         // SAFETY: plain COM call on a live swap chain.
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }
             .ok()
-            .map_err(|error| gpu.classify("present", error))
+            .map_err(|error| classify("present", error))
     }
 
     /// The buffer the next [`OverlaySurface::draw`] renders into. For tests
@@ -257,7 +304,7 @@ impl OverlaySurface {
             gpu.device()
                 .CreateRenderTargetView(&buffer, None, Some(&mut view))
         }
-        .map_err(|error| gpu.classify("create render target", error))?;
+        .map_err(|error| classify("create render target", error))?;
         let view = created(view, "create render target")?;
         self.render_target = Some(view.clone());
         Ok(view)
@@ -280,7 +327,7 @@ impl OverlaySurface {
             gpu.device()
                 .CreateShaderResourceView(texture, None, Some(&mut view))
         }
-        .map_err(|error| gpu.classify("create texture view", error))?;
+        .map_err(|error| classify("create texture view", error))?;
         let view = created(view, "create texture view")?;
         if self.views.len() == VIEW_CACHE_SIZE {
             self.views.remove(0);
@@ -303,32 +350,34 @@ impl Drop for OverlaySurface {
 }
 
 /// Texture coordinates of the crop: offset `xy` and extent `zw`, as fractions
-/// of the texture. A crop that reaches outside the content is clamped to it.
-fn uv_rect(texture: PixelSize, content: PixelSize, crop: Option<SourceCrop>) -> Result<[f32; 4]> {
-    if texture.is_empty() {
-        return Err(PlatformError::InvalidArgument("frame texture is empty"));
-    }
+/// of the texture. A crop that reaches outside the content is clamped to it,
+/// and one that lies outside it altogether shows the whole content instead:
+/// the source may shrink under a crop at any time, and that must not stop the
+/// overlay. `None` when the frame has no content at all.
+fn uv_rect(texture: PixelSize, content: PixelSize, crop: Option<SourceCrop>) -> Option<[f32; 4]> {
     let content_width = content.width.min(texture.width);
     let content_height = content.height.min(texture.height);
+    if content_width == 0 || content_height == 0 {
+        return None;
+    }
+    let whole = (0, 0, content_width, content_height);
     let (x, y, width, height) = match crop {
-        None => (0, 0, content_width, content_height),
+        None => whole,
         Some(crop) => {
             let x = crop.x.min(content_width);
             let y = crop.y.min(content_height);
-            (
-                x,
-                y,
-                crop.width.min(content_width - x),
-                crop.height.min(content_height - y),
-            )
+            let width = crop.width.min(content_width - x);
+            let height = crop.height.min(content_height - y);
+            if width == 0 || height == 0 {
+                whole
+            } else {
+                (x, y, width, height)
+            }
         }
     };
-    if width == 0 || height == 0 {
-        return Err(PlatformError::InvalidArgument("crop is empty"));
-    }
     // The fullscreen triangle spans twice the window in each direction, so
     // the extent is the size of the crop itself.
-    Ok([
+    Some([
         x as f32 / texture.width as f32,
         y as f32 / texture.height as f32,
         width as f32 / texture.width as f32,
@@ -344,43 +393,43 @@ mod tests {
 
     #[test]
     fn no_crop_covers_the_content() {
-        let uv = uv_rect(TEXTURE, PixelSize::new(100, 50), None).expect("valid");
-        assert_eq!(uv, [0.0, 0.0, 0.5, 0.5]);
+        let uv = uv_rect(TEXTURE, PixelSize::new(100, 50), None);
+        assert_eq!(uv, Some([0.0, 0.0, 0.5, 0.5]));
+    }
+
+    fn crop(x: u32, y: u32, width: u32, height: u32) -> Option<SourceCrop> {
+        Some(SourceCrop {
+            x,
+            y,
+            width,
+            height,
+        })
     }
 
     #[test]
     fn crop_is_expressed_as_fractions_of_the_texture() {
-        let crop = SourceCrop {
-            x: 50,
-            y: 25,
-            width: 100,
-            height: 50,
-        };
-        let uv = uv_rect(TEXTURE, TEXTURE, Some(crop)).expect("valid");
-        assert_eq!(uv, [0.25, 0.25, 0.5, 0.5]);
+        let uv = uv_rect(TEXTURE, TEXTURE, crop(50, 25, 100, 50));
+        assert_eq!(uv, Some([0.25, 0.25, 0.5, 0.5]));
     }
 
     #[test]
     fn crop_is_clamped_to_the_content() {
-        let crop = SourceCrop {
-            x: 150,
-            y: 0,
-            width: 500,
-            height: 500,
-        };
-        let uv = uv_rect(TEXTURE, TEXTURE, Some(crop)).expect("valid");
-        assert_eq!(uv, [0.75, 0.0, 0.25, 1.0]);
+        let uv = uv_rect(TEXTURE, TEXTURE, crop(150, 0, 500, 500));
+        assert_eq!(uv, Some([0.75, 0.0, 0.25, 1.0]));
     }
 
     #[test]
-    fn empty_crop_is_rejected() {
-        let crop = SourceCrop {
-            x: 200,
-            y: 0,
-            width: 10,
-            height: 10,
-        };
-        assert!(uv_rect(TEXTURE, TEXTURE, Some(crop)).is_err());
-        assert!(uv_rect(PixelSize::new(0, 0), TEXTURE, None).is_err());
+    fn a_crop_outside_the_content_shows_everything() {
+        // The source shrank to 100 wide under a crop that starts at 150.
+        let content = PixelSize::new(100, 100);
+        let whole = Some([0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(uv_rect(TEXTURE, content, crop(150, 0, 40, 40)), whole);
+        assert_eq!(uv_rect(TEXTURE, content, crop(10, 10, 0, 10)), whole);
+    }
+
+    #[test]
+    fn a_frame_without_content_is_not_drawn() {
+        assert_eq!(uv_rect(TEXTURE, PixelSize::new(0, 50), None), None);
+        assert_eq!(uv_rect(PixelSize::new(0, 0), TEXTURE, None), None);
     }
 }
