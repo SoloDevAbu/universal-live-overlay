@@ -39,9 +39,6 @@ const SLOW_DRAWABLE: Duration = Duration::from_millis(100);
 /// After such a wait, frames are skipped for this long before trying again.
 const STALL_BACKOFF: Duration = Duration::from_millis(500);
 
-#[doc(hidden)]
-pub static DIAG_DETACH: AtomicBool = AtomicBool::new(false);
-
 /// State shared between a panel and its presenters, which live on other threads.
 #[derive(Debug)]
 struct Shared {
@@ -53,6 +50,8 @@ struct Shared {
     visible: AtomicBool,
     /// Set once the panel is closing. Nothing is drawn after that.
     closed: AtomicBool,
+    /// Set once a drawable has been presented.
+    presented: AtomicBool,
 }
 
 /// Where and how an overlay window is created. Positions and sizes are in
@@ -209,6 +208,7 @@ impl OverlayPanel {
                 presenting: AtomicUsize::new(0),
                 visible: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
+                presented: AtomicBool::new(false),
             }),
             pixel_size,
         })
@@ -284,6 +284,19 @@ impl Drop for OverlayPanel {
             std::thread::sleep(Duration::from_millis(1));
         }
         autoreleasepool(|_| {
+            // The drawable shown last stays allocated after the layer is
+            // gone (measured: one frame buffer per closed overlay, however
+            // long the overlay lived). Replace it with a one-pixel drawable
+            // first, invisibly, so that what is left behind is one pixel.
+            if self.shared.visible.load(Ordering::Acquire)
+                && self.shared.presented.load(Ordering::Acquire)
+            {
+                self.panel.setAlphaValue(0.0);
+                self.layer.setDrawableSize(CGSize::new(1.0, 1.0));
+                if let Some(drawable) = self.layer.nextDrawable() {
+                    drawable.present();
+                }
+            }
             self.panel.orderOut(None);
             self.panel.setContentView(None);
             self.panel.close();
@@ -427,11 +440,10 @@ impl OverlayPresenter {
             }
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(drawable);
-        if !DIAG_DETACH.load(Ordering::Relaxed) {
-            // SAFETY: Metal copies the block; it captures only thread-safe data.
-            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&on_screen)) };
-        }
+        // SAFETY: Metal copies the block; it captures only thread-safe data.
+        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&on_screen)) };
         commands.presentDrawable(drawable);
+        self.shared.presented.store(true, Ordering::Release);
 
         let stats = self.stats.clone();
         let shared = self.shared.clone();
@@ -495,6 +507,7 @@ impl OverlayPresenter {
             }
             let pixels = read_pixels(&texture)?;
             drawable.present();
+            self.shared.presented.store(true, Ordering::Release);
             Ok(pixels)
         })
     }
