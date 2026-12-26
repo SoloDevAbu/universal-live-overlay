@@ -132,9 +132,11 @@ the detail with `tracing`. Logs must not contain window titles, screen content o
   capture thread never blocks.
 - **Scheduling.** An overlay utility is rarely the frontmost application, and macOS throttles
   background processes. While an overlay is live the application holds a `LiveActivity`
-  (no App Nap, no timer coalescing), and the threads and queues that deliver frames run at
-  the user-interactive class. Measured on the CI runner: without the thread class a 16 ms
-  timer fired about every 43 ms. The activity is dropped when no overlay is live.
+  (no App Nap, no timer coalescing), and frames are delivered on serial dispatch queues at the
+  user-interactive class. Anything that paces frames uses a strict dispatch timer, never a
+  sleeping thread: on the CI runner a 16 ms `thread::sleep` was up to 67 ms late at any thread
+  class, while a strict timer was at most 1.6 ms late. The activity is dropped when no overlay
+  is live; Phase 4's session manager owns it.
 - **Hidden overlays cost nothing.** A frame for a hidden or closing overlay is skipped before
   any GPU work. When the system is slow to hand out a drawable (covered window, sleeping
   display) the presenter backs off for half a second instead of waiting on every frame.

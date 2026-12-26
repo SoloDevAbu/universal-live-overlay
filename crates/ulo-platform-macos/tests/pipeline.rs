@@ -572,11 +572,30 @@ mod macos {
                 windows()
             );
         };
-        variant("hidden 480", 480.0, false, false);
-        variant("shown 480 no frames", 480.0, true, false);
-        variant("shown 480 frames", 480.0, true, true);
+        let start = footprint();
         variant("shown 960 frames", 960.0, true, true);
-        variant("hidden 480 again", 480.0, false, false);
+        for waited in [1, 3, 6, 10, 20] {
+            standalone::pump(context.mtm, Duration::from_secs(waited));
+            println!(
+                "    DIAG after {waited} s more: {:.1} MB above the start",
+                footprint() - start
+            );
+        }
+        variant("shown 960 frames", 960.0, true, true);
+        println!(
+            "    DIAG second round: {:.1} MB above the start",
+            footprint() - start
+        );
+        variant("hidden 480", 480.0, false, false);
+        println!(
+            "    DIAG after 40 hidden: {:.1} MB above the start",
+            footprint() - start
+        );
+        variant("shown 480 no frames", 480.0, true, false);
+        println!(
+            "    DIAG after 40 shown: {:.1} MB above the start",
+            footprint() - start
+        );
         Ok(())
     }
 
