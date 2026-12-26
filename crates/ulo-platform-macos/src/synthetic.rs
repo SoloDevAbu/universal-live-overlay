@@ -5,7 +5,8 @@
 //! real path. Used by tests and benchmarks on machines where screen capture
 //! is not possible, such as hosted CI runners.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,7 @@ pub struct SyntheticSource {
     queue: DispatchRetained<DispatchQueue>,
     state: Arc<Mutex<Option<State>>>,
     worst_late_micros: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
     stopped: bool,
 }
 
@@ -90,7 +92,8 @@ struct State {
     pool: Vec<Surface>,
     sink: Box<dyn FnMut(Frame) + Send>,
     sequence: u64,
-    last_fired: Option<Instant>,
+    /// When the last delivered frame's handler started and ended.
+    last_fired: Option<(Instant, Instant)>,
 }
 
 impl std::fmt::Debug for SyntheticSource {
@@ -127,6 +130,7 @@ impl SyntheticSource {
             last_fired: None,
         })));
         let worst_late_micros = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
 
         let interactive = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
             DispatchQoS::UserInteractive,
@@ -148,21 +152,37 @@ impl SyntheticSource {
             )
         };
         let (handler_state, worst_late) = (state.clone(), worst_late_micros.clone());
+        let handler_failed = failed.clone();
         let handler = RcBlock::new(move || {
             let mut guard = handler_state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(state) = guard.as_mut() else {
                 return;
             };
             let now = Instant::now();
-            if let Some(last) = state.last_fired {
-                let late = now.duration_since(last).saturating_sub(interval);
+            if let Some((last_start, last_end)) = state.last_fired {
+                // A repeating timer keeps its schedule, so after a stall the
+                // next fire can follow at once. Skip it: frames closer than
+                // half an interval are not what a real source delivers.
+                if now.duration_since(last_start) < interval / 2 {
+                    return;
+                }
+                // Late against the moment this fire could first have run: a
+                // slow sink must not show up as a late timer.
+                let due = (last_start + interval).max(last_end);
+                let late = now.saturating_duration_since(due);
                 worst_late.fetch_max(late.as_micros() as u64, Ordering::Relaxed);
             }
-            state.last_fired = Some(now);
             let surface = state.pool[(state.sequence % POOL_SIZE as u64) as usize].clone();
             let frame = Frame::new(surface, host_time_now(), state.sequence);
             state.sequence += 1;
-            (state.sink)(frame);
+            // A panic must not unwind into libdispatch, which would abort the
+            // process. End the source instead and let the owner find out.
+            let delivered = catch_unwind(AssertUnwindSafe(|| (state.sink)(frame)));
+            state.last_fired = Some((now, Instant::now()));
+            if delivered.is_err() {
+                handler_failed.store(true, Ordering::Release);
+                *guard = None;
+            }
         });
         // SAFETY: libdispatch copies the block, which captures only data
         // that may be used from the source's queue.
@@ -175,6 +195,7 @@ impl SyntheticSource {
             queue,
             state,
             worst_late_micros,
+            failed,
             stopped: false,
         })
     }
@@ -183,6 +204,11 @@ impl SyntheticSource {
     /// timers) apart from a slow pipeline (slow sink).
     pub fn worst_timer_lateness(&self) -> Duration {
         Duration::from_micros(self.worst_late_micros.load(Ordering::Relaxed))
+    }
+
+    /// True once the sink has panicked. The source delivers nothing after that.
+    pub fn sink_panicked(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Stops the source. When this returns no frame is being delivered, none

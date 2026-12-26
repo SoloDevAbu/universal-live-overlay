@@ -341,6 +341,7 @@ mod macos {
         ));
         standalone::pump(context.mtm, Duration::from_millis(1500));
         source.stop();
+        assert!(!source.sink_panicked(), "the frame handler panicked");
         standalone::pump(context.mtm, Duration::from_millis(200));
 
         let stats = panel.stats().snapshot();
