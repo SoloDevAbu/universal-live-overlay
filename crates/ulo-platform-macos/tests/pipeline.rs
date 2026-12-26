@@ -76,6 +76,7 @@ mod macos {
             "hundred_sessions_leave_nothing_behind",
             hundred_sessions_leave_nothing_behind,
         ),
+        ("diagnose_session_memory", diagnose_session_memory),
         (
             "capture_refuses_without_permission",
             capture_refuses_without_permission,
@@ -505,6 +506,79 @@ mod macos {
             memory_after - memory_before < 24.0,
             "memory grew by {:.1} MB",
             memory_after - memory_before
+        );
+        Ok(())
+    }
+
+    // TEMPORARY: is the memory closed sessions leave behind bounded?
+    fn diagnose_session_memory(context: &Context) -> Outcome {
+        let settled = || {
+            let mut lowest = f64::MAX;
+            for _ in 0..12 {
+                standalone::pump(context.mtm, Duration::from_millis(500));
+                let memory = ProcessSample::now().expect("macOS").memory_bytes;
+                lowest = lowest.min(memory as f64 / 1_048_576.0);
+            }
+            lowest
+        };
+        let cycles = |count: u32, frames: bool| {
+            for _ in 0..count {
+                standalone::with_autorelease_pool(|| {
+                    let options = OverlayOptions {
+                        x: 40.0,
+                        y: 40.0,
+                        width: 480.0,
+                        height: 270.0,
+                        ..OverlayOptions::default()
+                    };
+                    let panel = ok(OverlayPanel::new(
+                        context.mtm,
+                        context.gpu.clone(),
+                        &options,
+                    ));
+                    panel.show();
+                    let mut source = if frames {
+                        let mut presenter = panel.presenter();
+                        Some(ok(SyntheticSource::start(
+                            Size::new(320, 180),
+                            240,
+                            move |frame| {
+                                presenter.present(&frame);
+                            },
+                        )))
+                    } else {
+                        None
+                    };
+                    standalone::pump(context.mtm, Duration::from_millis(30));
+                    if let Some(source) = source.as_mut() {
+                        source.stop();
+                    }
+                    drop(panel);
+                });
+                standalone::pump(context.mtm, Duration::from_millis(5));
+            }
+        };
+        let start = settled();
+        let mut total = 0;
+        for step in [50, 50, 100, 100] {
+            cycles(step, true);
+            total += step;
+            println!(
+                "    DIAG after {total} sessions: {:.1} MB above the start",
+                settled() - start
+            );
+        }
+        ulo_platform_macos::DIAG_DETACH.store(true, std::sync::atomic::Ordering::Relaxed);
+        cycles(100, true);
+        println!(
+            "    DIAG after 100 detached sessions: {:.1} MB above the start",
+            settled() - start
+        );
+        ulo_platform_macos::DIAG_DETACH.store(false, std::sync::atomic::Ordering::Relaxed);
+        cycles(100, false);
+        println!(
+            "    DIAG after 100 frameless sessions: {:.1} MB above the start",
+            settled() - start
         );
         Ok(())
     }

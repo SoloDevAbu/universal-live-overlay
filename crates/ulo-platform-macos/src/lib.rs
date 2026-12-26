@@ -31,7 +31,7 @@ pub use frame::{Frame, Surface, host_time_now};
 pub use gpu::GpuContext;
 /// Proof of running on the main thread, needed to create overlay windows.
 pub use objc2::MainThreadMarker;
-pub use overlay::{OverlayOptions, OverlayPanel, OverlayPresenter, PresentOutcome};
+pub use overlay::{DIAG_DETACH, OverlayOptions, OverlayPanel, OverlayPresenter, PresentOutcome};
 pub use renderer::{DrawParams, Renderer};
 pub use stats::{PresenterStats, StatsSnapshot};
 

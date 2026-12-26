@@ -39,6 +39,9 @@ const SLOW_DRAWABLE: Duration = Duration::from_millis(100);
 /// After such a wait, frames are skipped for this long before trying again.
 const STALL_BACKOFF: Duration = Duration::from_millis(500);
 
+#[doc(hidden)]
+pub static DIAG_DETACH: AtomicBool = AtomicBool::new(false);
+
 /// State shared between a panel and its presenters, which live on other threads.
 #[derive(Debug)]
 struct Shared {
@@ -282,8 +285,16 @@ impl Drop for OverlayPanel {
         }
         autoreleasepool(|_| {
             self.panel.orderOut(None);
+            if DIAG_DETACH.load(Ordering::Relaxed) {
+                self.layer.removeFromSuperlayer();
+                self.layer.setDrawableSize(CGSize::new(1.0, 1.0));
+                self.layer.setDevice(None);
+            }
             self.panel.setContentView(None);
             self.panel.close();
+            if DIAG_DETACH.load(Ordering::Relaxed) {
+                objc2_quartz_core::CATransaction::flush();
+            }
         });
     }
 }
