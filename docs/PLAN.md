@@ -120,10 +120,15 @@ crate. Spike code is written to engine quality so Phase 4 keeps it instead of re
 **Tests.** Pixel-correctness test: render a known pattern, read it back, compare. Resource
 cleanup test: start and stop 100 sessions and check that handle and memory counts return to the start.
 
-**Known risk.** Hosted runners have no real GPU (Windows uses the WARP software renderer) and
-macOS runners may refuse Screen Recording permission. Where real capture cannot run in CI, the
+**Known risk.** Hosted runners have no real GPU (Windows uses the WARP software renderer,
+macOS a paravirtual device on a virtual display). Where real capture cannot run in CI, the
 synthetic source is used and the gap is listed for the real-device pass in Phase 13. Numbers
 from hosted runners are for catching regressions, not for marketing claims.
+
+**Found in Phase 1M.** The macOS runner does have Screen Recording permission, so real display
+capture is tested in CI. What it cannot show is listed in [PROGRESS.md](PROGRESS.md) and goes
+to Phase 13: real-hardware timing, on-screen presentation times, the permission-denied path,
+window capture of real applications, multiple displays, Retina and HDR.
 
 **Done when.** Both tracks show live or synthetic frames on screen in CI, and the baseline is recorded.
 

@@ -106,9 +106,7 @@ edited, and a test pins the content of each one. Only configuration is stored, n
 Library crates return typed errors (`thiserror`). Commands map them to `CommandError` and log
 the detail with `tracing`. Logs must not contain window titles, screen content or personal data.
 
-## Decisions made in Phase 1
-
-### macOS (Phase 1M)
+## macOS decisions (Phase 1M)
 
 - **ScreenCaptureKit binding: `objc2-screen-capture-kit`**, not the `screencapturekit` crate.
   It is generated from Apple's headers, so it covers the whole API and follows new macOS
@@ -142,7 +140,8 @@ the detail with `tracing`. Logs must not contain window titles, screen content o
   display) the presenter backs off for half a second instead of waiting on every frame.
 - **Closing.** A panel first stops its presenters, waits (bounded) for frames still on the
   GPU, then closes. Timing statistics keep a fixed window of recent frames, so a long-running
-  overlay does not grow.
+  overlay does not grow. **Known leak:** each closed overlay that showed at least one frame
+  leaves about one buffer of its own size allocated (see [PROGRESS.md](PROGRESS.md)).
 - **Surface reuse.** A frame marks its IOSurface "in use" until the GPU has finished with it,
   which keeps ScreenCaptureKit from recycling a surface that is still being read.
 - **Pixels and colour.** BGRA 8-bit, non-sRGB formats from capture to drawable, so bytes pass

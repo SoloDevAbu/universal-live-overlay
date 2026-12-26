@@ -468,10 +468,8 @@ mod macos {
             });
             standalone::pump(context.mtm, Duration::from_millis(5));
         };
-        // The system frees the drawables of a closed overlay in batches, up
-        // to several seconds later, and keeps a bounded pool of them (measured
-        // on the CI machine). So memory is read as the lowest value seen
-        // while waiting, and the warm-up is long enough to fill that pool.
+        // Memory is read as the lowest value seen over six seconds, because
+        // the system gives some of it back late.
         let measure = || {
             let mut lowest = f64::MAX;
             for _ in 0..12 {
@@ -494,8 +492,12 @@ mod macos {
         println!(
             "    100 sessions: memory {memory_before:.1} -> {memory_after:.1} MB, GPU memory {gpu_before:.1} -> {gpu_after:.1} MB"
         );
-        // One leaked session would hold a 0.9 MB drawable set at the very
-        // least; a hundred of them cannot hide inside these limits.
+        // Known leak, see docs/PROGRESS.md (Phase 1M): each closed overlay
+        // that showed a frame leaves about one buffer of its own size behind,
+        // 0.06 MB for these small panels, about 9 MB over this test. The
+        // memory limit allows that and nothing more: a leaked source surface,
+        // texture cache or drawable set per session would exceed it. GPU
+        // memory must not grow at all.
         assert!(
             gpu_after - gpu_before < 4.0,
             "GPU memory grew by {:.1} MB",

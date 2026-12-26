@@ -2,6 +2,53 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 1M: macOS capture and rendering proof (done)
+
+- `ulo-platform-macos`: ScreenCaptureKit capture of a display or window, a borderless
+  non-activating `NSPanel` with a `CAMetalLayer`, and the path between them. A frame stays one
+  IOSurface from capture to screen; nothing is copied or sent through IPC.
+- Cropping and scaling in the one render pass, drop-instead-of-queue backpressure, hidden
+  overlays that cost nothing, explicit Screen Recording permission (never requested implicitly),
+  own windows excluded from display capture.
+- A synthetic frame source that feeds the same path without any permission, and the example
+  `cargo run -p ulo-platform-macos --example live_overlay`.
+- `ulo-bench` scenarios for macOS and the baseline `crates/ulo-bench/baselines/macos-arm64.json`,
+  checked on every pull request.
+- Tests on the macOS runner: pixel-exact render, crop and scale; drawable read-back; a live
+  60 FPS stream; one source into several overlays; 100 sessions opened and closed; real display capture.
+- Decisions are in [ARCHITECTURE.md](ARCHITECTURE.md#macos-decisions-phase-1m).
+
+**Known leak, open.** Closing an overlay that has shown at least one frame leaves about one
+buffer of the overlay's size allocated: 0.5 MB for 480x270, so about 8 MB for a 1080p overlay.
+GPU memory as Metal reports it does not grow. Six diagnostic runs on the CI runner ruled out
+the length of the stream, a pause or hiding before closing, the presented handlers, detaching
+the layer, and swapping in a one-pixel drawable before closing. An overlay that never shows a
+frame leaves nothing. It may be specific to the runner's virtual display, which also never
+reports presentation times; that can only be settled on a real Mac. Until then Phase 4 should
+keep closed overlay panels in a pool and reuse them instead of destroying them, which avoids
+the leak either way, and Phase 13 must measure it on hardware. The `session_churn_100`
+baseline records the leak so it cannot grow unnoticed.
+
+**Proven on the CI runner:** the GitHub macOS runner already has Screen Recording permission,
+so real ScreenCaptureKit display capture into an overlay runs there, as well as generated frames.
+
+**Not proven, for the real-device pass in Phase 13:**
+- Speed and smoothness on real hardware. The runner has a virtual display and a paravirtual
+  GPU, and stalls for tens to hundreds of milliseconds at random, so timing tolerances in the
+  baseline are wide.
+- When a frame is actually lit on screen. The runner does not report presentation times, so
+  latency is measured to the end of GPU work.
+- The permission-denied path against the real system (the runner cannot be made to refuse).
+- Window capture of a real application, several displays, Retina scale, HDR and wide colour.
+
+**For later phases:**
+- Phase 4 holds a `LiveActivity` while any overlay is live, creates the overlay before starting
+  its capture (needed for self-exclusion), and paces anything with dispatch timers, not sleeps.
+- Phase 4 turns `capture::CaptureSession`, `OverlayPanel` and `OverlayPresenter` into the
+  platform traits. Recovery when a source disappears is reported (`SourceUnavailable`) but not yet handled.
+- Phase 5 owns coordinate mapping across mixed-scale displays and HDR sources.
+- Processes without Tauri's event loop (tests, tools) must drain autorelease pools themselves; see `standalone.rs`.
+
 ## Phase 1W: Windows capture and rendering proof (done)
 
 - `ulo-platform-windows` captures monitors and windows with Windows Graphics Capture and shows

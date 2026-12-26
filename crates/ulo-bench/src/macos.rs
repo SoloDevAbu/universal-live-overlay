@@ -306,9 +306,10 @@ impl Bench {
             standalone::pump(self.mtm, Duration::from_millis(5));
             Ok(())
         };
-        // The system frees a closed overlay's drawables in batches, seconds
-        // later, and keeps a bounded pool of them. Read memory as the lowest
-        // value seen while waiting, after a warm-up that fills the pool.
+        // Memory is read as the lowest value seen over six seconds, because
+        // the system gives some of it back late. What remains is a known
+        // leak of about one overlay-sized buffer per session, see
+        // docs/PROGRESS.md (Phase 1M).
         let settle = || -> Result<(f64, f64), String> {
             let mut lowest = f64::MAX;
             for _ in 0..12 {
