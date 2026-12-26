@@ -55,13 +55,25 @@ mod imp {
         ))
     }
 
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    unsafe extern "C" {
+        // Declared here because the `libc` crate deprecated its binding.
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+    }
+
     /// `proc_pid_rusage` reports CPU time in Mach ticks, which are not
     /// nanoseconds on Apple Silicon.
     fn mach_ticks_to_duration(ticks: u64) -> Duration {
-        let mut timebase = libc::mach_timebase_info { numer: 0, denom: 0 };
-        // SAFETY: the pointer is to a live, writable mach_timebase_info.
-        unsafe { libc::mach_timebase_info(&raw mut timebase) };
-        if timebase.denom == 0 {
+        let mut timebase = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: the pointer is to a live, writable struct with the layout
+        // of the system's mach_timebase_info_data_t.
+        let status = unsafe { mach_timebase_info(&raw mut timebase) };
+        if status != 0 || timebase.denom == 0 {
             return Duration::from_nanos(ticks);
         }
         let nanos = u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom);
