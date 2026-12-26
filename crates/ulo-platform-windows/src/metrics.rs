@@ -95,10 +95,12 @@ impl ProcessSnapshot {
 /// CPU time of the process from its cycle count. `None` when the system
 /// does not provide the count.
 fn cycle_time(process: windows::Win32::Foundation::HANDLE) -> Option<Duration> {
+    // The rate first: measuring it burns CPU once, which must not land
+    // between this reading and the next.
+    let rate = cycles_per_second()?;
     let mut cycles = 0u64;
     // SAFETY: `cycles` is valid for the call.
     unsafe { QueryProcessCycleTime(process, &mut cycles) }.ok()?;
-    let rate = cycles_per_second()?;
     Some(Duration::from_secs_f64(cycles as f64 / rate))
 }
 
