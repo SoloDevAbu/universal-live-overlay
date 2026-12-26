@@ -1,6 +1,7 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use ulo_platform_windows::overlay::pump_messages;
@@ -149,4 +150,53 @@ pub fn close_to(actual: [u8; 4], expected: [u8; 3], tolerance: u8) -> bool {
         .iter()
         .zip(expected)
         .all(|(a, e)| a.abs_diff(e) <= tolerance)
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryObject(
+        handle: *mut core::ffi::c_void,
+        information_class: u32,
+        information: *mut core::ffi::c_void,
+        length: u32,
+        returned_length: *mut u32,
+    ) -> i32;
+}
+
+/// How many open handles the process has of each kernel object type, such as
+/// `Event`, `Thread` or `Section`. A plain handle count cannot tell a leak in
+/// this code from a connection the system keeps for itself.
+pub fn handle_census() -> BTreeMap<String, u32> {
+    const OBJECT_TYPE_INFORMATION: u32 = 2;
+    let mut census = BTreeMap::new();
+    // u64 elements keep the buffer aligned for the structure the system writes.
+    let mut buffer = vec![0u64; 256];
+    // Handle values are multiples of four and are handed out from the bottom.
+    for value in (4usize..0x1_0000).step_by(4) {
+        let mut returned = 0u32;
+        // SAFETY: the buffer is valid for its whole length. A value that is
+        // not an open handle makes the call fail without side effects.
+        let status = unsafe {
+            NtQueryObject(
+                value as *mut core::ffi::c_void,
+                OBJECT_TYPE_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * size_of::<u64>()) as u32,
+                &mut returned,
+            )
+        };
+        if status < 0 {
+            continue;
+        }
+        // SAFETY: on success the buffer starts with a UNICODE_STRING: a byte
+        // length, a capacity, padding, then a pointer to UTF-16 text that
+        // lies inside the buffer.
+        let name = unsafe {
+            let length = usize::from(*buffer.as_ptr().cast::<u16>()) / 2;
+            let text = *buffer.as_ptr().add(1).cast::<*const u16>();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+        };
+        *census.entry(name).or_insert(0) += 1;
+    }
+    census
 }

@@ -18,8 +18,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter, IDXGIAdapter3, IDXGIDevice, IDXGIFactory2,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter, IDXGIAdapter1,
+    IDXGIAdapter3, IDXGIDevice, IDXGIFactory2,
 };
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 use windows::core::{Interface, PCSTR, s};
@@ -68,7 +69,7 @@ pub struct GpuDevice {
 impl GpuDevice {
     /// Creates the device and the shared pipeline.
     pub fn new(preference: AdapterPreference) -> Result<Self> {
-        let (device, context, kind) = match preference {
+        let (device, context) = match preference {
             AdapterPreference::Software => create_device(D3D_DRIVER_TYPE_WARP)?,
             AdapterPreference::Auto => create_device(D3D_DRIVER_TYPE_HARDWARE)
                 .or_else(|_| create_device(D3D_DRIVER_TYPE_WARP))?,
@@ -80,6 +81,7 @@ impl GpuDevice {
 
         let context1: ID3D11DeviceContext1 = context.cast().context("query Direct3D 11.1")?;
         let dxgi_device: IDXGIDevice = device.cast().context("query DXGI device")?;
+        let kind = adapter_kind(&dxgi_device);
         // SAFETY: the DXGI device is live for the call.
         let composition: IDCompositionDevice =
             unsafe { DCompositionCreateDevice(&dxgi_device) }.context("create composition")?;
@@ -225,9 +227,22 @@ impl GpuDevice {
     }
 }
 
-fn create_device(
-    driver: D3D_DRIVER_TYPE,
-) -> Result<(ID3D11Device, ID3D11DeviceContext, AdapterKind)> {
+/// Asks the adapter itself. A machine without a GPU still offers a
+/// "hardware" device, which is the software renderer under another name.
+fn adapter_kind(device: &IDXGIDevice) -> AdapterKind {
+    // SAFETY: plain COM calls on live interfaces.
+    let description = unsafe { device.GetAdapter() }
+        .and_then(|adapter| adapter.cast::<IDXGIAdapter1>())
+        .and_then(|adapter| unsafe { adapter.GetDesc1() });
+    match description {
+        Ok(description) if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 => {
+            AdapterKind::Hardware
+        }
+        _ => AdapterKind::Software,
+    }
+}
+
+fn create_device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
     let mut device = None;
     let mut context = None;
@@ -248,15 +263,9 @@ fn create_device(
         )
     }
     .context("create Direct3D device")?;
-    let kind = if driver == D3D_DRIVER_TYPE_WARP {
-        AdapterKind::Software
-    } else {
-        AdapterKind::Hardware
-    };
     Ok((
         created(device, "create Direct3D device")?,
         created(context, "create Direct3D device")?,
-        kind,
     ))
 }
 

@@ -194,10 +194,11 @@ impl FrameSource for SyntheticSource {
         self.frame_index += 1;
 
         let now = QpcTime::now();
-        // Scheduling from the previous due time keeps the average rate exact.
-        // After a stall the schedule restarts instead of bursting to catch up.
+        // Scheduling from the previous due time keeps the average rate exact:
+        // a frame that was a little late is followed by a shorter wait. Only
+        // after a real stall does the schedule restart, instead of bursting.
         self.next_due = self.next_due.saturating_add(self.interval);
-        if self.next_due < now {
+        if self.next_due.saturating_add(self.interval * 2) < now {
             self.next_due = now;
         }
         self.timer.arm(self.next_due.saturating_since(now))?;

@@ -23,44 +23,11 @@ use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDev
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface, factory};
 
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtQueryObject(
-        handle: *mut core::ffi::c_void,
-        class: u32,
-        info: *mut core::ffi::c_void,
-        length: u32,
-        returned: *mut u32,
-    ) -> i32;
-}
-
 fn handle_types() -> BTreeMap<String, i64> {
-    let mut types = BTreeMap::new();
-    let mut buffer = vec![0u64; 256];
-    for value in (4usize..0x8000).step_by(4) {
-        let mut returned = 0u32;
-        // SAFETY: the buffer is large enough and aligned; invalid handles fail.
-        let status = unsafe {
-            NtQueryObject(
-                value as *mut core::ffi::c_void,
-                2,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * 8) as u32,
-                &mut returned,
-            )
-        };
-        if status < 0 {
-            continue;
-        }
-        // SAFETY: on success the buffer starts with a UNICODE_STRING.
-        let name = unsafe {
-            let length = *(buffer.as_ptr().cast::<u16>()) as usize / 2;
-            let pointer = *(buffer.as_ptr().add(1).cast::<*const u16>());
-            String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length))
-        };
-        *types.entry(name).or_insert(0) += 1;
-    }
-    types
+    support::handle_census()
+        .into_iter()
+        .map(|(kind, count)| (kind, i64::from(count)))
+        .collect()
 }
 
 fn out(text: &str) {
@@ -113,6 +80,19 @@ fn winrt_device(gpu: &GpuDevice) -> IDirect3DDevice {
 }
 
 fn raw_cycle(gpu: &GpuDevice, window: &SourceWindow, frames: bool, closed: bool, close: bool) {
+    raw_cycle_with(gpu, window, frames, closed, close, false, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_cycle_with(
+    gpu: &GpuDevice,
+    window: &SourceWindow,
+    frames: bool,
+    closed: bool,
+    close: bool,
+    border: bool,
+    cursor: bool,
+) {
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().expect("interop");
     // SAFETY: live window.
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window.hwnd) }.expect("item");
@@ -135,6 +115,12 @@ fn raw_cycle(gpu: &GpuDevice, window: &SourceWindow, frames: bool, closed: bool,
             .expect("closed")
     });
     let session = pool.CreateCaptureSession(&item).expect("session");
+    if border {
+        let _ = session.SetIsBorderRequired(false);
+    }
+    if cursor {
+        let _ = session.SetIsCursorCaptureEnabled(true);
+    }
     session.StartCapture().expect("start");
     window.repaint();
     std::thread::sleep(Duration::from_millis(30));
@@ -173,6 +159,12 @@ fn probe_handles() {
     probe("raw, closed handler", &gpu, || {
         raw_cycle(&gpu, &window, false, true, true)
     });
+    probe("raw, border call", &gpu, || {
+        raw_cycle_with(&gpu, &window, false, false, true, true, false)
+    });
+    probe("raw, cursor call", &gpu, || {
+        raw_cycle_with(&gpu, &window, false, false, true, false, true)
+    });
     probe("raw, no Close calls", &gpu, || {
         raw_cycle(&gpu, &window, false, false, false)
     });
@@ -193,6 +185,15 @@ fn probe_handles() {
         support::wait_for_wake(overlay.source(), Duration::from_millis(500));
         overlay.render_next().expect("render");
     });
+
+    let ports = |types: &BTreeMap<String, i64>| types.get("ALPC Port").copied().unwrap_or(0);
+    out(&format!("ALPC ports now: {}", ports(&handle_types())));
+    std::thread::sleep(Duration::from_secs(40));
+    pump_messages();
+    out(&format!(
+        "ALPC ports after 40 s idle: {}",
+        ports(&handle_types())
+    ));
 
     // Pacing on this machine, with and without waiting for the screen refresh.
     for sync_interval in [1u32, 0] {
