@@ -1,0 +1,77 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { render } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ReactElement } from "react";
+import { MemoryRouter } from "react-router";
+import { AppProviders } from "@/app/AppProviders";
+import { AppRoutes } from "@/app/AppRoutes";
+import type { AppInfo } from "@/ipc/commands";
+import type { Layout, Overlay } from "@/ipc/models";
+
+export const APP_INFO: AppInfo = {
+  version: "0.1.0",
+  platform: "windows",
+  arch: "x86_64",
+  captureSupported: true,
+  schemaVersion: 1,
+};
+
+/** Answers `app_info` and fails every other command, as the real app would for an unknown one. */
+export function mockAppInfo(info: AppInfo = APP_INFO): void {
+  mockIPC(
+    (command) => {
+      if (command === "app_info") return info;
+      throw new Error(`unexpected command: ${command}`);
+    },
+    { shouldMockEvents: true },
+  );
+}
+
+/** Renders the whole app (providers, shell and screens) at `path`. */
+export function renderApp(path = "/") {
+  const user = userEvent.setup();
+  const view = render(
+    <AppProviders>
+      <MemoryRouter initialEntries={[path]}>
+        <AppRoutes />
+      </MemoryRouter>
+    </AppProviders>,
+  );
+  return { user, ...view };
+}
+
+/** Renders one component with the providers components rely on. */
+export function renderUi(ui: ReactElement) {
+  const user = userEvent.setup();
+  const view = render(
+    <AppProviders>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </AppProviders>,
+  );
+  return { user, ...view };
+}
+
+export function makeOverlay(patch: Partial<Overlay> = {}): Overlay {
+  return {
+    id: "overlay-1",
+    name: "Tutorial video",
+    sourceKind: "window",
+    sourceLabel: "Browser",
+    state: "live",
+    opacity: 100,
+    clickThrough: false,
+    alwaysOnTop: true,
+    refreshRate: "fps30",
+    ...patch,
+  };
+}
+
+export function makeLayout(patch: Partial<Layout> = {}): Layout {
+  return {
+    id: "layout-1",
+    name: "Coding",
+    overlayCount: 2,
+    updatedAt: "2026-12-20T09:30:00Z",
+    ...patch,
+  };
+}

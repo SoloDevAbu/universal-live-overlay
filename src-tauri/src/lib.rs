@@ -16,11 +16,17 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
-            let storage = ulo_storage::Storage::open(&data_dir.join(DATABASE_FILE))?;
-            app.manage(AppState::new(storage));
+            app.manage(AppState::open(&data_dir.join(DATABASE_FILE))?);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![commands::app_info])
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::storage_status,
+            commands::storage_acknowledge_recovery,
+            commands::settings_get,
+            commands::settings_update,
+            commands::settings_reset,
+        ])
         .run(tauri::generate_context!())
         .expect("failed to start Universal Live Overlay");
 }

@@ -1,22 +1,59 @@
 @import "tailwindcss";
 
 /*
- * Design tokens. Components use these names (bg-surface, text-muted, ...)
- * and never raw colors, so light, dark and system appearance stay consistent.
+ * Design tokens. Components use the Tailwind names generated from these
+ * (bg-surface, text-muted, border-border, ...) and never raw colors, so light,
+ * dark and system appearance stay consistent.
+ *
+ * The values are plain custom properties switched by a media query and by the
+ * data-theme attribute, not light-dark(): the oldest supported macOS (14.0)
+ * ships a WebKit that does not know light-dark().
  */
-@theme {
-  --color-surface: light-dark(#ffffff, #16171a);
-  --color-surface-raised: light-dark(#f5f6f8, #1e2024);
-  --color-border: light-dark(#e3e5ea, #2c2f36);
-  --color-text: light-dark(#14161a, #f1f2f4);
-  --color-muted: light-dark(#5d6470, #9aa1ad);
-  --color-accent: light-dark(#3b5bfd, #7c93ff);
-  --color-danger: light-dark(#c62d3b, #ff7b86);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI Variable", "Segoe UI", sans-serif;
-}
-
 :root {
   color-scheme: light dark;
+
+  --ulo-surface: #ffffff;
+  --ulo-surface-raised: #f6f7f9;
+  --ulo-surface-sunken: #f0f1f4;
+  --ulo-surface-hover: #e9ebef;
+  --ulo-border: #e1e4e9;
+  --ulo-border-strong: #c5cad3;
+  --ulo-text: #14161a;
+  --ulo-muted: #5a616d;
+  --ulo-accent: #3451e6;
+  --ulo-accent-hover: #2940c4;
+  --ulo-accent-contrast: #ffffff;
+  --ulo-accent-soft: #e9edff;
+  --ulo-danger: #c02634;
+  --ulo-danger-contrast: #ffffff;
+  --ulo-success: #1f7a45;
+  --ulo-warning: #8a5a00;
+  --ulo-overlay: rgb(15 17 22 / 0.45);
+  --ulo-shadow: 0 1px 2px rgb(16 18 24 / 0.06), 0 8px 24px rgb(16 18 24 / 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  /* Keep in step with the [data-theme="dark"] block below. */
+  :root:not([data-theme="light"]) {
+    --ulo-surface: #17181b;
+    --ulo-surface-raised: #1f2125;
+    --ulo-surface-sunken: #121316;
+    --ulo-surface-hover: #2a2d33;
+    --ulo-border: #2d3037;
+    --ulo-border-strong: #454a54;
+    --ulo-text: #f1f2f4;
+    --ulo-muted: #a0a7b3;
+    --ulo-accent: #8a9dff;
+    --ulo-accent-hover: #a3b2ff;
+    --ulo-accent-contrast: #0c1026;
+    --ulo-accent-soft: #252b4d;
+    --ulo-danger: #ff7f8a;
+    --ulo-danger-contrast: #2a0508;
+    --ulo-success: #5fd08c;
+    --ulo-warning: #f0b84a;
+    --ulo-overlay: rgb(0 0 0 / 0.6);
+    --ulo-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.5);
+  }
 }
 
 /* An explicit choice in Settings overrides the system appearance. */
@@ -26,15 +63,101 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+
+  --ulo-surface: #17181b;
+  --ulo-surface-raised: #1f2125;
+  --ulo-surface-sunken: #121316;
+  --ulo-surface-hover: #2a2d33;
+  --ulo-border: #2d3037;
+  --ulo-border-strong: #454a54;
+  --ulo-text: #f1f2f4;
+  --ulo-muted: #a0a7b3;
+  --ulo-accent: #8a9dff;
+  --ulo-accent-hover: #a3b2ff;
+  --ulo-accent-contrast: #0c1026;
+  --ulo-accent-soft: #252b4d;
+  --ulo-danger: #ff7f8a;
+  --ulo-danger-contrast: #2a0508;
+  --ulo-success: #5fd08c;
+  --ulo-warning: #f0b84a;
+  --ulo-overlay: rgb(0 0 0 / 0.6);
+  --ulo-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.5);
+}
+
+@theme inline {
+  --color-surface: var(--ulo-surface);
+  --color-surface-raised: var(--ulo-surface-raised);
+  --color-surface-sunken: var(--ulo-surface-sunken);
+  --color-surface-hover: var(--ulo-surface-hover);
+  --color-border: var(--ulo-border);
+  --color-border-strong: var(--ulo-border-strong);
+  --color-text: var(--ulo-text);
+  --color-muted: var(--ulo-muted);
+  --color-accent: var(--ulo-accent);
+  --color-accent-hover: var(--ulo-accent-hover);
+  --color-accent-contrast: var(--ulo-accent-contrast);
+  --color-accent-soft: var(--ulo-accent-soft);
+  --color-danger: var(--ulo-danger);
+  --color-danger-contrast: var(--ulo-danger-contrast);
+  --color-success: var(--ulo-success);
+  --color-warning: var(--ulo-warning);
+  --color-scrim: var(--ulo-overlay);
+  --shadow-popover: var(--ulo-shadow);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI Variable", "Segoe UI", sans-serif;
+}
+
+@theme {
+  --animate-fade-in: ulo-fade-in 120ms ease-out;
+  --animate-pop-in: ulo-pop-in 140ms ease-out;
+
+  @keyframes ulo-fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes ulo-pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px) scale(0.98);
+    }
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
-  background: var(--color-surface);
-  color: var(--color-text);
+  background: var(--ulo-surface);
+  color: var(--ulo-text);
   font-family: var(--font-sans);
+  font-size: 0.875rem;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   user-select: none;
   cursor: default;
+  overflow: hidden;
+}
+
+/* Text people may want to copy, and everything they type. */
+input,
+textarea,
+[data-selectable] {
+  user-select: text;
+}
+
+/* One focus ring for every control, shown for keyboard use only. */
+:focus-visible {
+  outline: 2px solid var(--ulo-accent);
+  outline-offset: 2px;
+}
+
+/* Headings receive focus after navigation so screen readers announce the new screen. */
+h1:focus {
+  outline: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

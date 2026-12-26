@@ -38,6 +38,10 @@ needs a line here saying why it is safe to sell with.
 | libc | System calls on macOS | MIT OR Apache-2.0 |
 | react, react-dom | UI | MIT |
 | @tauri-apps/api | Frontend side of IPC | MIT OR Apache-2.0 |
+| react-router | Navigation between screens | MIT |
+| zustand | Frontend state stores | MIT |
+| radix-ui | Accessible, unstyled UI primitives (dialog, select, slider, ...) | MIT |
+| lucide-react | Icons | ISC |
 
 Transitive dependencies are covered by the automated checks. A full third-party notices file
 is generated for the installers in Phase 12.

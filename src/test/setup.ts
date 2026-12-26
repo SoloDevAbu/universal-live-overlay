@@ -2,8 +2,46 @@ import "@testing-library/jest-dom/vitest";
 import { clearMocks } from "@tauri-apps/api/mocks";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
+import { useAppInfoStore } from "@/stores/appInfo";
+import { useLayoutsStore } from "@/stores/layouts";
+import { useOverlaysStore } from "@/stores/overlays";
+import { useSettingsStore } from "@/stores/settings";
+import { useShortcutsStore } from "@/stores/shortcuts";
+import { useSourcesStore } from "@/stores/sources";
+import { useToastsStore } from "@/stores/toasts";
+
+// Browser APIs the UI primitives use and jsdom does not have.
+class ResizeObserverStub {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+globalThis.ResizeObserver ??= ResizeObserverStub;
+Element.prototype.scrollIntoView ??= () => {};
+Element.prototype.hasPointerCapture ??= () => false;
+Element.prototype.setPointerCapture ??= () => {};
+Element.prototype.releasePointerCapture ??= () => {};
+
+const STORES = [
+  useAppInfoStore,
+  useLayoutsStore,
+  useOverlaysStore,
+  useSettingsStore,
+  useShortcutsStore,
+  useSourcesStore,
+  useToastsStore,
+];
 
 afterEach(() => {
   cleanup();
   clearMocks();
+  // Stores are module singletons: put each back so tests cannot affect one another.
+  for (const store of STORES) {
+    (store as { setState: (state: unknown, replace: true) => void }).setState(
+      store.getInitialState(),
+      true,
+    );
+  }
+  localStorage.clear();
+  document.documentElement.removeAttribute("data-theme");
 });
