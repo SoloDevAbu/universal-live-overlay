@@ -35,10 +35,13 @@ pull request should be up to date with `main` when another merge touched the sam
 
 ## Benchmarks
 
-The desktop job ends with `cargo run -p ulo-bench -- run --check`. It runs the dev build the
-tests already compiled, so it costs run time (about half a minute) but no second compile. It
-fails when a metric is worse than the baseline in `crates/ulo-bench/baselines/` by more than
-that metric's tolerance, or when a benchmark in the baseline no longer runs.
+The desktop job builds the harness with `cargo build --workspace --bin ulo-bench` and runs
+`ulo-bench run --check`. Building with `--workspace` makes Cargo resolve features exactly as
+in the lint and test steps, so their build is reused and nothing is compiled a second time
+(`cargo run -p ulo-bench` would recompile the dependencies). The step costs about half a
+minute of run time. It fails when a metric is worse than the baseline in
+`crates/ulo-bench/baselines/` by more than that metric's tolerance, or when a benchmark in the
+baseline no longer runs.
 
 Hosted runners are shared virtual machines without a real GPU, so tolerances are wide: the
 check catches a cost that doubles, not one that grows by a few percent. To refresh a baseline,
