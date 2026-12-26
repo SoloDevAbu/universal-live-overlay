@@ -30,6 +30,15 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Not provable on hosted runners, listed for the real-device pass in Phase 13: frame rate and
   latency on a real GPU and display, video memory use, mixed-DPI monitors, DRM-protected
   content, behaviour when the GPU device is lost.
+## Phase 2: App shell and design system (done)
+
+- Sidebar navigation and routing for the six screens, each with empty states. `Ctrl` / `Cmd` + `1` to `6` switches screens.
+- Design tokens for light, dark and system appearance, and the reusable components in `src/components/ui`.
+- Zustand stores and the typed event pattern for Rust-to-frontend updates (see [ARCHITECTURE.md](ARCHITECTURE.md#frontend)).
+- Screens run on local state and draft types in `src/ipc/models.ts` until the native side exists. Settings are kept in the webview's local storage for now.
+- Component, navigation and screen tests, with accessibility assertions on every component.
+
+**For later phases:** Phase 6 replaces the draft types and local store actions with IPC, and moves settings to the storage commands. Phase 7 owns the final shortcut format and default key choices; the ones here are placeholders.
 
 ## Phase 0: Foundation (done)
 

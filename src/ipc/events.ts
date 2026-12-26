@@ -1,0 +1,55 @@
+/**
+ * Typed subscriptions to events the native side emits.
+ *
+ * Pattern: Rust owns the state and emits a small event when it changes. A
+ * store subscribes here once and replaces its copy with the payload.
+ * Components read the store and never listen to events themselves.
+ *
+ * Events carry state summaries only. Live video frames never pass through
+ * here: they stay in the native capture and rendering pipeline.
+ */
+import { listen } from "@tauri-apps/api/event";
+import type { Overlay } from "./models";
+
+/** Every event the frontend may receive, with its payload type. */
+export interface IpcEventMap {
+  /** The full list of overlays, sent after any overlay is created, changed or closed. */
+  "overlays:changed": Overlay[];
+}
+
+export type IpcEventName = keyof IpcEventMap;
+
+/** False in a plain browser (frontend development) and in tests without a mocked IPC. */
+function hasNativeSide(): boolean {
+  return "__TAURI_INTERNALS__" in window;
+}
+
+/**
+ * Calls `handler` with the payload of every `name` event. Returns a function
+ * that stops listening; it is safe to call before the subscription is ready.
+ */
+export function onIpcEvent<K extends IpcEventName>(
+  name: K,
+  handler: (payload: IpcEventMap[K]) => void,
+): () => void {
+  if (!hasNativeSide()) return () => {};
+
+  let stopped = false;
+  let unlisten: (() => void) | undefined;
+  listen<IpcEventMap[K]>(name, (event) => {
+    if (!stopped) handler(event.payload);
+  })
+    .then((fn) => {
+      if (stopped) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {
+      // Without a subscription the store keeps its last state, which is the
+      // safe outcome. Nothing useful can be shown to the user here.
+    });
+
+  return () => {
+    stopped = true;
+    unlisten?.();
+  };
+}
