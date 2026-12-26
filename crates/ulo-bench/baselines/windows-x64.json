@@ -14,7 +14,7 @@
       "duration_ms": 2000,
       "metrics": {
         "cpu_percent": {
-          "value": 0.0,
+          "value": 0.004,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -23,7 +23,7 @@
           }
         },
         "memory_mb": {
-          "value": 2.684,
+          "value": 2.672,
           "unit": "megabytes",
           "direction": "lower_is_better",
           "tolerance": {
@@ -40,10 +40,10 @@
       "height": 1080,
       "target_fps": 60,
       "overlays": 1,
-      "duration_ms": 5001,
+      "duration_ms": 5009,
       "metrics": {
         "cpu_percent": {
-          "value": 9.373,
+          "value": 12.03,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -52,7 +52,7 @@
           }
         },
         "dropped_percent": {
-          "value": 23.667,
+          "value": 18.0,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -61,7 +61,7 @@
           }
         },
         "fps": {
-          "value": 45.79,
+          "value": 49.111,
           "unit": "frames_per_second",
           "direction": "higher_is_better",
           "tolerance": {
@@ -70,7 +70,7 @@
           }
         },
         "frame_interval_p95_ms": {
-          "value": 31.69,
+          "value": 31.492,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -79,7 +79,7 @@
           }
         },
         "latency_p50_ms": {
-          "value": 7.792,
+          "value": 6.463,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -88,7 +88,7 @@
           }
         },
         "latency_p95_ms": {
-          "value": 15.881,
+          "value": 15.464,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -97,7 +97,7 @@
           }
         },
         "memory_mb": {
-          "value": 12.617,
+          "value": 12.609,
           "unit": "megabytes",
           "direction": "lower_is_better",
           "tolerance": {
@@ -114,10 +114,10 @@
       "height": 720,
       "target_fps": 60,
       "overlays": 1,
-      "duration_ms": 5000,
+      "duration_ms": 5009,
       "metrics": {
         "cpu_percent": {
-          "value": 13.124,
+          "value": 10.364,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -126,7 +126,7 @@
           }
         },
         "fps": {
-          "value": 35.196,
+          "value": 36.73,
           "unit": "frames_per_second",
           "direction": "higher_is_better",
           "tolerance": {
@@ -135,7 +135,7 @@
           }
         },
         "frame_interval_p95_ms": {
-          "value": 47.773,
+          "value": 47.374,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -144,7 +144,7 @@
           }
         },
         "latency_p50_ms": {
-          "value": 12.984,
+          "value": 10.356,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -153,7 +153,7 @@
           }
         },
         "latency_p95_ms": {
-          "value": 30.551,
+          "value": 28.663,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -162,7 +162,7 @@
           }
         },
         "memory_mb": {
-          "value": 5.34,
+          "value": 5.383,
           "unit": "megabytes",
           "direction": "lower_is_better",
           "tolerance": {
@@ -179,10 +179,10 @@
       "height": 720,
       "target_fps": 0,
       "overlays": 50,
-      "duration_ms": 2422,
+      "duration_ms": 1783,
       "metrics": {
         "memory_growth_mb": {
-          "value": 0.023,
+          "value": 0.094,
           "unit": "megabytes",
           "direction": "lower_is_better",
           "tolerance": {
@@ -195,6 +195,7 @@
   ],
   "notes": [],
   "baseline_notes": [
-    "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second and unevenly, and that, not the app, limits fps and causes the dropped frames. So fps has a relative tolerance of 0.35 instead of 0.15, and dropped_percent an absolute tolerance of 15 points instead of 5. Runs of the same code gave 45.8 to 50.8 fps for synthetic_1080p_60."
+    "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second and unevenly, and that, not the app, limits fps and causes the dropped frames. So fps has a relative tolerance of 0.35 instead of 0.15, and dropped_percent an absolute tolerance of 15 points instead of 5. Runs of the same code gave 45.8 to 50.8 fps for synthetic_1080p_60.",
+    "cpu_percent is computed from processor cycle counts. The first recording used the process times Windows samples at its clock tick, which gave 1, 9 and 20 percent for the same workload in three runs; cycle counts gave 14.3 and 12.0."
   ]
 }
