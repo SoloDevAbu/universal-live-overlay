@@ -1,0 +1,28 @@
+import {
+  Crosshair,
+  House,
+  Keyboard,
+  Layers,
+  LayoutGrid,
+  type LucideIcon,
+  Settings,
+} from "lucide-react";
+
+export interface AppRoute {
+  path: string;
+  /** Name in the sidebar and in the window title. */
+  label: string;
+  icon: LucideIcon;
+}
+
+/** The six screens, in sidebar order. Ctrl / Cmd + 1 to 6 opens them in this order. */
+export const APP_ROUTES: readonly AppRoute[] = [
+  { path: "/", label: "Home", icon: House },
+  { path: "/capture", label: "New capture", icon: Crosshair },
+  { path: "/overlays", label: "Overlays", icon: Layers },
+  { path: "/layouts", label: "Saved layouts", icon: LayoutGrid },
+  { path: "/shortcuts", label: "Keyboard shortcuts", icon: Keyboard },
+  { path: "/settings", label: "Settings", icon: Settings },
+];
+
+export const APP_NAME = "Universal Live Overlay";
