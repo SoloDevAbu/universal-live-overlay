@@ -10,10 +10,10 @@
       "**",
       "!**/*.md",
       "!**/*.yml",
-      "!src-tauri/icons",
-      "!src-tauri/capabilities",
+      "!src-tauri",
+
       "!src/ipc/bindings",
-      "!src-tauri/gen",
+
       "!pnpm-lock.yaml"
     ]
   },

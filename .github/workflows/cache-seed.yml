@@ -9,6 +9,8 @@ on:
     branches: [main]
     paths:
       - 'Cargo.lock'
+      - '**/Cargo.toml'
+      - '.cargo/**'
       - 'rust-toolchain.toml'
       - '.github/workflows/cache-seed.yml'
   workflow_dispatch:
@@ -20,7 +22,10 @@ concurrency:
 permissions:
   contents: read
 
+# rust-cache hashes CARGO_* variables into its key, so this block must stay
+# identical to the one in ci.yml.
 env:
+  CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
 
@@ -34,8 +39,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Must match the desktop job in ci.yml.
+          shared-key: desktop
       - name: Create placeholder frontend output
         shell: bash
         run: mkdir -p dist && echo '<!doctype html><title>placeholder</title>' > dist/index.html

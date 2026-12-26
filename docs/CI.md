@@ -8,7 +8,7 @@ minutes that still run every test that matters.
 | Workflow | Runs when | What it does |
 |---|---|---|
 | `ci.yml` | Pull requests | All validation. |
-| `cache-seed.yml` | Push to `main` that changes `Cargo.lock` or the toolchain | Compiles dependencies and saves the build cache. No tests, no lints. |
+| `cache-seed.yml` | Push to `main` that changes `Cargo.lock`, a `Cargo.toml` or the toolchain | Compiles dependencies and saves the build cache. No tests, no lints. |
 | `audit.yml` | Weekly | Known-vulnerability check of Rust and npm dependencies. |
 
 ## How minutes are kept low
@@ -37,3 +37,10 @@ pull request should be up to date with `main` when another merge touched the sam
 
 Put a new check into the existing job that already has the right build, instead of adding a
 job that repeats setup. Benchmarks and installer builds get their own path filters.
+
+## Rules that keep the cache working
+
+- The `env:` blocks and the `shared-key` of the Rust cache must be identical in `ci.yml` and
+  `cache-seed.yml`. The cache key is derived from them, and a mismatch silently means cold builds.
+- Third-party actions are pinned to a full commit, with the version in a comment. Update the
+  commit and the comment together.
