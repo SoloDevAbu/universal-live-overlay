@@ -3370,6 +3370,7 @@ dependencies = [
 name = "ulo-platform-windows"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.24",
  "windows 0.101.0",
 ]
 

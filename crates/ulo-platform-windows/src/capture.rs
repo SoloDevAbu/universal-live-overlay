@@ -1,0 +1,288 @@
+//! Live capture of a monitor or a window with Windows Graphics Capture.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::core::{IInspectable, Interface, factory};
+
+use crate::error::{Context, PlatformError, Result};
+use crate::event::WakeEvent;
+use crate::frame::{Frame, FrameSource, PixelSize};
+use crate::gpu::GpuDevice;
+use crate::time::QpcTime;
+
+/// Buffers in the frame pool. One is being drawn while the system fills the
+/// other. More would only add memory and latency.
+const POOL_BUFFERS: i32 = 2;
+
+/// Whether this Windows build offers Windows Graphics Capture.
+pub fn is_capture_supported() -> bool {
+    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
+/// The monitor that holds the taskbar.
+pub fn primary_monitor() -> HMONITOR {
+    // SAFETY: no pointers are passed. With this flag the call always returns a monitor.
+    unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// What to capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureTarget {
+    /// A whole monitor.
+    Monitor(HMONITOR),
+    /// One top-level window, also while other windows cover it.
+    Window(HWND),
+}
+
+impl CaptureTarget {
+    /// The window with the handle value that [`crate::OverlayWindow::raw_handle`]
+    /// or the system returned. A value that is not a window fails when the
+    /// capture starts.
+    pub fn from_raw_window(handle: isize) -> Self {
+        Self::Window(HWND(handle as *mut core::ffi::c_void))
+    }
+}
+
+/// Options of a capture session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureOptions {
+    /// Draw the mouse pointer into the frames.
+    pub cursor: bool,
+    /// Let the system draw its yellow border around the captured source. It
+    /// can only be switched off on Windows 11; Windows 10 always draws it.
+    pub border: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            cursor: true,
+            border: false,
+        }
+    }
+}
+
+/// A running capture of one monitor or window.
+///
+/// The system delivers frames into a small pool of GPU textures, and only
+/// when the source's content changes. A frame that is not fetched keeps its
+/// buffer, so a session nobody draws from stops costing anything once the pool
+/// is full. Dropping the session stops the capture and frees the pool.
+#[derive(Debug)]
+pub struct WgcSession {
+    device: IDirect3DDevice,
+    // Held so the source stays referenced for as long as it is captured.
+    item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    pool_size: SizeInt32,
+    frame_event: Arc<WakeEvent>,
+    closed: Arc<AtomicBool>,
+    frame_token: i64,
+    closed_token: i64,
+}
+
+impl WgcSession {
+    /// Starts capturing `target` into textures of `gpu`.
+    pub fn start(gpu: &GpuDevice, target: CaptureTarget, options: CaptureOptions) -> Result<Self> {
+        if !is_capture_supported() {
+            return Err(PlatformError::CaptureUnsupported);
+        }
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .context("get capture interop")?;
+        // SAFETY: plain COM calls. An invalid handle makes them fail, which is
+        // reported as a lost source.
+        let item: GraphicsCaptureItem = unsafe {
+            match target {
+                CaptureTarget::Monitor(monitor) => interop.CreateForMonitor(monitor),
+                CaptureTarget::Window(window) => interop.CreateForWindow(window),
+            }
+        }
+        .map_err(|_| PlatformError::SourceLost)?;
+
+        let device = gpu.winrt_device()?;
+        let pool_size = item.Size().context("read source size")?;
+        let pool_size = SizeInt32 {
+            Width: pool_size.Width.max(1),
+            Height: pool_size.Height.max(1),
+        };
+        // Free-threaded: frames arrive on a system thread, so no thread of
+        // ours needs a dispatcher queue.
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            POOL_BUFFERS,
+            pool_size,
+        )
+        .context("create frame pool")?;
+
+        let frame_event = Arc::new(WakeEvent::new()?);
+        let closed = Arc::new(AtomicBool::new(false));
+
+        // The handlers only wake the overlay thread. Frames are fetched there,
+        // so no GPU object crosses threads.
+        let wake = Arc::clone(&frame_event);
+        let frame_token = pool
+            .FrameArrived(
+                &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                    wake.set();
+                    Ok(())
+                }),
+            )
+            .context("subscribe to frames")?;
+        let wake = Arc::clone(&frame_event);
+        let closed_flag = Arc::clone(&closed);
+        let closed_token = item
+            .Closed(
+                &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                    closed_flag.store(true, Ordering::Release);
+                    wake.set();
+                    Ok(())
+                }),
+            )
+            .context("subscribe to source closing")?;
+
+        let session = pool
+            .CreateCaptureSession(&item)
+            .context("create capture session")?;
+        // Both settings are missing on older Windows 10 builds. Capture works
+        // without them, so a failure here is not an error.
+        let _ = session.SetIsCursorCaptureEnabled(options.cursor);
+        let _ = session.SetIsBorderRequired(options.border);
+        session.StartCapture().context("start capture")?;
+
+        Ok(Self {
+            device,
+            item,
+            pool,
+            session,
+            pool_size,
+            frame_event,
+            closed,
+            frame_token,
+            closed_token,
+        })
+    }
+
+    /// Whether the captured window was closed or the monitor disconnected.
+    pub fn is_source_lost(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Size of the source in physical pixels, as of the last frame.
+    pub fn source_size(&self) -> PixelSize {
+        size_of_pool(self.pool_size)
+    }
+
+    fn newest_capture_frame(&self) -> Option<Direct3D11CaptureFrame> {
+        let mut newest = None;
+        // The call fails when the pool holds no further frame.
+        while let Ok(frame) = self.pool.TryGetNextFrame() {
+            if let Some(stale) = newest.replace(frame) {
+                let stale: Direct3D11CaptureFrame = stale;
+                let _ = stale.Close();
+            }
+        }
+        newest
+    }
+}
+
+impl FrameSource for WgcSession {
+    fn wake_handle(&self) -> HANDLE {
+        self.frame_event.raw()
+    }
+
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
+        if self.is_source_lost() {
+            return Err(PlatformError::SourceLost);
+        }
+        let Some(capture_frame) = self.newest_capture_frame() else {
+            return Ok(None);
+        };
+
+        let content = capture_frame.ContentSize().context("read frame size")?;
+        let timestamp = capture_frame
+            .SystemRelativeTime()
+            .context("read frame time")?;
+        let surface = capture_frame.Surface().context("get frame surface")?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().context("get frame texture")?;
+        // SAFETY: plain COM call on a live interface.
+        let texture: ID3D11Texture2D =
+            unsafe { access.GetInterface() }.context("get frame texture")?;
+
+        let texture_size = size_of_pool(self.pool_size);
+        let frame = Frame {
+            texture,
+            texture_size,
+            // Right after the source grew, its content is larger than the
+            // buffer it was delivered in. What fits is shown.
+            content_size: PixelSize::new(
+                u32::try_from(content.Width)
+                    .unwrap_or(0)
+                    .min(texture_size.width),
+                u32::try_from(content.Height)
+                    .unwrap_or(0)
+                    .min(texture_size.height),
+            ),
+            timestamp: QpcTime::from_ticks(timestamp.duration),
+            lease: Some(capture_frame),
+        };
+
+        // The source was resized: later frames get buffers of the new size.
+        // Buffers already handed out, like this frame's, stay valid.
+        if content.Width > 0
+            && content.Height > 0
+            && (content.Width != self.pool_size.Width || content.Height != self.pool_size.Height)
+        {
+            self.pool
+                .Recreate(
+                    &self.device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    POOL_BUFFERS,
+                    content,
+                )
+                .context("resize frame pool")?;
+            self.pool_size = content;
+        }
+        Ok(Some(frame))
+    }
+}
+
+impl Drop for WgcSession {
+    fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.frame_token);
+        let _ = self.item.RemoveClosed(self.closed_token);
+        // Closing in this order stops delivery before the buffers are freed.
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+fn size_of_pool(size: SizeInt32) -> PixelSize {
+    PixelSize::new(
+        u32::try_from(size.Width).unwrap_or(0),
+        u32::try_from(size.Height).unwrap_or(0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn capture_support_can_be_queried() {
+        // The answer depends on the machine; the call itself must not fail.
+        let _ = super::is_capture_supported();
+    }
+}
