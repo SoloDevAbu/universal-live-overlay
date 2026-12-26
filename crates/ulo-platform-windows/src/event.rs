@@ -20,6 +20,11 @@ unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
+    /// Takes ownership of `handle`, which must be open and not owned elsewhere.
+    pub(crate) fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
     pub(crate) fn raw(&self) -> HANDLE {
         self.0
     }

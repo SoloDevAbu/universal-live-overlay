@@ -65,9 +65,11 @@ the macOS overlay window type (Phase 1M), the platform trait shapes (Phase 4).
   (premultiplied alpha) and shown in the window by a DirectComposition visual. Chosen over a
   swap chain bound to the window because the compositor then blends per-pixel alpha, which
   Phase 5 needs for opacity, rounded corners and shadows, without a layered window or a copy.
-- **Presenting never blocks.** Frames are presented with sync interval 0. With the flip model
-  the compositor shows the newest frame at its next refresh, without tearing, and the overlay
-  thread never waits for the screen, so many overlays can share one thread.
+- **Presenting never blocks.** The swap chain is created waitable with a frame latency of 1:
+  it signals a handle when it can take a frame. The overlay thread waits on that handle
+  together with the source's, draws only when the swap chain is ready, and meanwhile keeps
+  the newest frame and drops older ones. So the thread never sleeps inside `Present`, many
+  overlays can share it, no frame is drawn only to be queued, and latency stays under one refresh.
 - **One device for everything.** `GpuDevice` holds the Direct3D 11 device, the composition
   device, the shaders and the sampler. Capture sessions and overlays share it, so a captured
   texture is drawn directly. It prefers a real GPU and falls back to WARP, the software renderer.

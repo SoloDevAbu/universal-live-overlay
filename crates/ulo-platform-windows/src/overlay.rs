@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::{PlatformError, Result};
-use crate::frame::{FrameSource, PixelSize};
+use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::GpuDevice;
 use crate::surface::{OverlaySurface, SourceCrop};
 use crate::time::QpcTime;
@@ -23,24 +23,17 @@ pub struct OverlayConfig {
     pub rect: WindowRect,
     /// The part of the source to show. `None` shows all of it.
     pub crop: Option<SourceCrop>,
-    /// 0 hands a frame to the compositor at once and never blocks: the
-    /// compositor shows the newest one at its next refresh, without tearing.
-    /// 1 blocks the thread until a refresh, which stalls every other overlay
-    /// on the thread and adds up to a frame of latency.
-    pub sync_interval: u32,
     /// Keep the overlay out of screen captures, so an overlay of a monitor
     /// does not capture itself.
     pub exclude_from_capture: bool,
 }
 
 impl OverlayConfig {
-    /// An overlay at `rect` that shows the whole source, presents without
-    /// blocking and is hidden from captures.
+    /// An overlay at `rect` that shows the whole source and is hidden from captures.
     pub const fn new(rect: WindowRect) -> Self {
         Self {
             rect,
             crop: None,
-            sync_interval: 0,
             exclude_from_capture: true,
         }
     }
@@ -69,9 +62,11 @@ pub struct Overlay<'gpu, S: FrameSource> {
     // Declared before the window so the composition tree is released first.
     surface: OverlaySurface,
     window: OverlayWindow,
+    // A frame that was fetched while the swap chain was busy. Declared before
+    // the source so its buffer is returned before the source is closed.
+    pending: Option<Frame>,
     source: S,
     crop: Option<SourceCrop>,
-    sync_interval: u32,
 }
 
 impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
@@ -89,9 +84,9 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
             gpu,
             surface,
             window,
+            pending: None,
             source,
             crop: config.crop,
-            sync_interval: config.sync_interval,
         })
     }
 
@@ -119,34 +114,50 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
     /// it. Returns the time the source produced it, or `None` when the source
     /// had nothing new.
     pub fn draw_next(&mut self) -> Result<Option<QpcTime>> {
+        match self.source.next_frame()? {
+            Some(frame) => self.draw(&frame).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Draws and presents the source's newest frame, waiting for the swap
+    /// chain if it is still busy with the previous one. Returns `None` when
+    /// the source had nothing new, in which case nothing is presented.
+    pub fn render_next(&mut self) -> Result<Option<PresentedFrame>> {
         let Some(frame) = self.source.next_frame()? else {
             return Ok(None);
         };
-        let size: PixelSize = self.window.client_size()?;
-        self.surface.resize(self.gpu, size)?;
-        self.surface.draw(self.gpu, &frame, self.crop)?;
-        Ok(Some(frame.timestamp))
+        // Presenting works without the wait too, it then blocks instead.
+        self.surface.wait_until_ready(PRESENT_WAIT);
+        self.present_frame(&frame).map(Some)
     }
 
-    /// Draws and presents the source's newest frame. Returns `None` when the
-    /// source had nothing new, in which case nothing is presented.
-    pub fn render_next(&mut self) -> Result<Option<PresentedFrame>> {
-        let Some(source_time) = self.draw_next()? else {
-            return Ok(None);
-        };
-        self.surface.present(self.gpu, self.sync_interval)?;
-        Ok(Some(PresentedFrame {
+    fn draw(&mut self, frame: &Frame) -> Result<QpcTime> {
+        let size: PixelSize = self.window.client_size()?;
+        self.surface.resize(self.gpu, size)?;
+        self.surface.draw(self.gpu, frame, self.crop)?;
+        Ok(frame.timestamp)
+    }
+
+    fn present_frame(&mut self, frame: &Frame) -> Result<PresentedFrame> {
+        let source_time = self.draw(frame)?;
+        self.surface.present(self.gpu)?;
+        Ok(PresentedFrame {
             source_time,
             presented_at: QpcTime::now(),
-        }))
+        })
     }
 
     /// Runs the overlay for `duration`, or until the thread receives a quit
     /// message. `on_frame` is called for every presented frame.
     ///
-    /// The thread sleeps in one wait that ends when the source has a frame or
-    /// a window message arrives. Nothing polls, so an overlay whose source is
-    /// not changing uses no CPU.
+    /// The thread sleeps in one wait that ends when the source has a frame,
+    /// the swap chain can take one, or a window message arrives. Nothing
+    /// polls, so an overlay whose source is not changing uses no CPU.
+    ///
+    /// A frame is drawn only when the swap chain is ready for it. While it is
+    /// busy the newest frame is kept and older ones are dropped, so the
+    /// overlay shows the latest content and never falls behind the source.
     pub fn run_for(
         &mut self,
         duration: Duration,
@@ -161,35 +172,46 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
             // Rounded up, so the last fraction of a millisecond does not spin.
             let timeout =
                 u32::try_from(remaining.as_micros().div_ceil(1000)).unwrap_or(u32::MAX - 1);
-            let handles = [self.source.wake_handle()];
-            // SAFETY: the handle is owned by the source, which outlives the call.
-            let woken = unsafe {
-                MsgWaitForMultipleObjectsEx(
-                    Some(&handles),
-                    timeout,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                )
+            // The swap chain is ready most of the time, so it is only waited
+            // for while a frame is held back. Otherwise the wait would spin.
+            let handles = [self.source.wake_handle(), self.surface.ready_handle()];
+            let waited = if self.pending.is_some() {
+                &handles[..]
+            } else {
+                &handles[..1]
             };
-            if woken == WAIT_OBJECT_0 {
-                if let Some(presented) = self.render_next()? {
-                    on_frame(&presented);
-                }
-            } else if woken.0 == WAIT_OBJECT_0.0 + 1 {
-                if !pump_messages() {
-                    return Ok(());
-                }
-            } else if woken == WAIT_TIMEOUT {
+            // SAFETY: the handles are owned by the source and the surface,
+            // which outlive the call.
+            let woken = unsafe {
+                MsgWaitForMultipleObjectsEx(Some(waited), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+            let index = woken.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+            if woken == WAIT_TIMEOUT {
                 return Ok(());
             } else if woken == WAIT_FAILED {
                 return Err(PlatformError::Os {
                     context: "wait for a frame",
                     source: windows::core::Error::from_thread(),
                 });
+            } else if index == 0 {
+                // A newer frame replaces one that is still held back.
+                if let Some(frame) = self.source.next_frame()? {
+                    self.pending = Some(frame);
+                }
+            } else if index < waited.len() {
+                if let Some(frame) = self.pending.take() {
+                    on_frame(&self.present_frame(&frame)?);
+                }
+            } else if !pump_messages() {
+                return Ok(());
             }
         }
     }
 }
+
+/// How long the simple render path waits for a busy swap chain before it
+/// presents anyway. Far longer than any screen refresh.
+const PRESENT_WAIT: Duration = Duration::from_millis(500);
 
 /// Dispatches every queued message of the calling thread. Returns `false`
 /// when a quit message was among them.

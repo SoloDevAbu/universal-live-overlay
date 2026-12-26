@@ -10,8 +10,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ulo_bench::metrics::{
-    CPU_PERCENT, FPS, FRAME_INTERVAL_P95_MS, GPU_MEMORY_MB, LATENCY_P50_MS, LATENCY_P95_MS,
-    MEMORY_GROWTH_MB, MEMORY_MB,
+    CPU_PERCENT, DROPPED_PERCENT, FPS, FRAME_INTERVAL_P95_MS, GPU_MEMORY_MB, LATENCY_P50_MS,
+    LATENCY_P95_MS, MEMORY_GROWTH_MB, MEMORY_MB,
 };
 use ulo_bench::report::{Report, ScenarioResult, SourceKind};
 use ulo_bench::stats::{Samples, bytes_to_mb};
@@ -93,7 +93,9 @@ fn synthetic(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
     let mut scenario = ScenarioResult::new("synthetic_1080p_60", SourceKind::Synthetic);
     scenario.width = FULL_HD.width;
     scenario.height = FULL_HD.height;
-    measure(gpu, &mut overlay, &mut scenario)?;
+    measure(gpu, &mut overlay, &mut scenario, |source| {
+        Some(source.frames_generated())
+    })?;
     Ok(scenario)
 }
 
@@ -140,7 +142,8 @@ fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
         let mut scenario = ScenarioResult::new("window_capture_720p_60", SourceKind::Window);
         scenario.width = HD.width;
         scenario.height = HD.height;
-        measure(gpu, &mut overlay, &mut scenario)?;
+        // The system does not say how many frames a capture skipped.
+        measure(gpu, &mut overlay, &mut scenario, |_| None)?;
         if scenario.value(FPS.name).unwrap_or(0.0) < 1.0 {
             return Err("the capture delivered no frames".to_owned());
         }
@@ -190,13 +193,16 @@ fn lifecycle(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
 }
 
 /// Runs `overlay` for the warm-up and the measured time and records frame
-/// rate, pacing, latency, CPU and memory.
+/// rate, pacing, latency, CPU and memory. `frames_produced` reads how many
+/// frames the source has made so far, where the source knows.
 fn measure<S: FrameSource>(
     gpu: &GpuDevice,
     overlay: &mut Overlay<'_, S>,
     scenario: &mut ScenarioResult,
+    frames_produced: impl Fn(&S) -> Option<u64>,
 ) -> Result<(), String> {
     overlay.run_for(WARM_UP, |_| {}).map_err(describe)?;
+    let produced_before = frames_produced(overlay.source());
 
     let mut intervals = Samples::with_capacity(512);
     let mut latencies = Samples::with_capacity(512);
@@ -228,6 +234,11 @@ fn measure<S: FrameSource>(
     }
     if let Some(value) = latencies.percentile_ms(95.0) {
         scenario.set(&LATENCY_P95_MS, value);
+    }
+    if let (Some(before), Some(after)) = (produced_before, frames_produced(overlay.source())) {
+        let produced = after.saturating_sub(before).max(1) as f64;
+        let dropped = (produced - f64::from(frames)).max(0.0);
+        scenario.set(&DROPPED_PERCENT, dropped / produced * 100.0);
     }
     scenario.set(&CPU_PERCENT, after.cpu_percent_since(&before));
     scenario.set(&MEMORY_MB, bytes_to_mb(after.private_bytes));

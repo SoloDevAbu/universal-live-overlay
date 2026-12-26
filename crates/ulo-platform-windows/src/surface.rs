@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIEWPORT, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
@@ -15,12 +15,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain2,
 };
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
 use crate::error::{Context, PlatformError, Result};
+use crate::event::OwnedHandle;
 use crate::frame::{Frame, PixelSize};
 use crate::gpu::{GpuDevice, created};
 
@@ -47,9 +50,15 @@ const VIEW_CACHE_SIZE: usize = 4;
 /// The swap chain is not bound to the window the classic way. A composition
 /// visual holds it, which keeps the window free of a redirection bitmap and
 /// lets the compositor blend it with per-pixel alpha.
+///
+/// At most one frame is ever queued for the compositor. The swap chain
+/// signals [`OverlaySurface::ready_handle`] when it can take the next one, so
+/// the overlay thread waits for that instead of blocking inside `present`,
+/// and never draws a frame that would only be queued behind another.
 #[derive(Debug)]
 pub struct OverlaySurface {
-    swap_chain: IDXGISwapChain1,
+    swap_chain: IDXGISwapChain2,
+    ready: OwnedHandle,
     composition: IDCompositionDevice,
     target: IDCompositionTarget,
     // Only held to keep the composition tree alive.
@@ -81,13 +90,23 @@ impl OverlaySurface {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
         let factory = gpu.dxgi_factory()?;
         // SAFETY: `desc` outlives the call and the device is live.
-        let swap_chain =
+        let swap_chain: IDXGISwapChain2 =
             unsafe { factory.CreateSwapChainForComposition(gpu.device(), &desc, None) }
+                .and_then(|swap_chain| swap_chain.cast())
                 .context("create swap chain")?;
+        // SAFETY: plain COM calls. The handle belongs to the caller, who must
+        // close it; `OwnedHandle` does.
+        let ready = unsafe {
+            swap_chain
+                .SetMaximumFrameLatency(1)
+                .context("set frame latency")?;
+            OwnedHandle::new(swap_chain.GetFrameLatencyWaitableObject())
+        };
 
         let composition = gpu.composition();
         // SAFETY: plain COM calls on live interfaces; `hwnd` is a live window
@@ -107,6 +126,7 @@ impl OverlaySurface {
 
         Ok(Self {
             swap_chain,
+            ready,
             composition: composition.clone(),
             target,
             _visual: visual,
@@ -136,7 +156,8 @@ impl OverlaySurface {
                 size.width,
                 size.height,
                 DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
+                // Must repeat the flag the swap chain was created with.
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
             )
         }
         .map_err(|error| gpu.classify("resize swap chain", error))?;
@@ -187,11 +208,27 @@ impl OverlaySurface {
         Ok(())
     }
 
-    /// Shows what was drawn. `sync_interval` 1 waits for the next screen
-    /// refresh, 0 does not wait.
-    pub fn present(&mut self, gpu: &GpuDevice, sync_interval: u32) -> Result<()> {
+    /// Signalled when the swap chain can take a frame without queueing it
+    /// behind another. Each signal allows one [`OverlaySurface::present`].
+    pub fn ready_handle(&self) -> HANDLE {
+        self.ready.raw()
+    }
+
+    /// Waits up to `timeout` for the swap chain to be ready for a frame.
+    /// Returns `false` when it is still busy. For callers without their own
+    /// wait on [`OverlaySurface::ready_handle`].
+    pub fn wait_until_ready(&self, timeout: std::time::Duration) -> bool {
+        let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: the handle is owned by this surface.
+        unsafe { WaitForSingleObject(self.ready.raw(), milliseconds) == WAIT_OBJECT_0 }
+    }
+
+    /// Hands what was drawn to the compositor, which shows it at its next
+    /// refresh. Returns at once when the ready handle was waited for first;
+    /// otherwise it may block until the frame before it has been shown.
+    pub fn present(&mut self, gpu: &GpuDevice) -> Result<()> {
         // SAFETY: plain COM call on a live swap chain.
-        unsafe { self.swap_chain.Present(sync_interval, DXGI_PRESENT(0)) }
+        unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }
             .ok()
             .map_err(|error| gpu.classify("present", error))
     }
