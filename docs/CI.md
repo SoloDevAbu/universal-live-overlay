@@ -29,9 +29,22 @@ minutes that still run every test that matters.
 
 ## Merge rule
 
-`CI result` is the single check to wait for. It fails when any job failed and passes when
-jobs were skipped because their files did not change. Because CI does not run on `main`, a
-pull request should be up to date with `main` when another merge touched the same area.
+`CI result` is the single check to wait for. It is decided by `scripts/ci-gate.sh`:
+
+- It passes only when every job that had to run succeeded, each matrix leg included.
+- A job skipped because its files did not change is fine.
+- A job that failed, was cancelled, timed out or never got a runner fails it. So does a job
+  that had to run but was skipped.
+
+The script reads each job's own conclusion from the GitHub API, because the workflow's
+`needs.*.result` can report success for a matrix when one leg was cancelled before it started.
+`scripts/ci-gate.test.sh` tests the script and runs first in the same job.
+
+A new job must be added to `needs` of `ci-ok` and to `EXPECTATIONS` in the script.
+
+When a job was cancelled for lack of a runner, re-run the failed jobs once. Because CI does
+not run on `main`, a pull request should be up to date with `main` when another merge touched
+the same area.
 
 ## Adding to CI
 

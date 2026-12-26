@@ -138,15 +138,39 @@ jobs:
           git add --intent-to-add src/ipc/bindings
           git diff --exit-code -- src/ipc/bindings
 
-  # The single check to wait for before merging.
+  # The single check to wait for before merging. The decision is made by
+  # scripts/ci-gate.sh, which explains why `needs.*.result` alone is not enough.
   ci-ok:
     name: CI result
     if: always()
     needs: [changes, frontend, rust-lint, desktop]
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: Fail if any job failed or was cancelled
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
-      - run: echo "All required jobs passed or were not needed."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts
+      - name: Test the gate itself
+        run: scripts/ci-gate.test.sh
+      - name: Check every job of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          GATE_JOB: CI result
+          JOBS_FILE: ${{ runner.temp }}/jobs.json
+          JOBS_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+        run: |
+          # A job that has just ended can still show as running for a moment,
+          # so wait briefly for every other job to have its conclusion.
+          for attempt in 1 2 3 4 5 6; do
+            if gh api "$JOBS_URL" > "$JOBS_FILE" &&
+               jq -e --arg gate "$GATE_JOB" \
+                 'all(.jobs[] | select(.name != $gate); .conclusion != null)' "$JOBS_FILE" > /dev/null; then
+              break
+            fi
+            sleep 5
+          done
+          scripts/ci-gate.sh
