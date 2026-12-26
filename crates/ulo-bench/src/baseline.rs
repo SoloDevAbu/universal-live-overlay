@@ -169,10 +169,34 @@ pub fn compare(baseline: &Report, current: &Report) -> Vec<Finding> {
     findings
 }
 
-/// Turns a fresh report into a baseline. Tolerances and `optional` flags that
-/// were tuned by hand in the previous baseline are kept; a baseline scenario
-/// this machine could not run is carried over unchanged if it is optional.
-pub fn record(previous: Option<&Report>, current: &Report) -> Report {
+/// Turns a fresh report into a baseline. Tolerances, `optional` flags and
+/// `baseline_notes` written by hand in the previous baseline are kept, and an
+/// optional scenario this machine could not run is carried over unchanged.
+///
+/// Fails when the run lacks a scenario or metric the previous baseline
+/// requires. Recording would otherwise drop it silently, and the check would
+/// pass from then on without it. To retire a benchmark on purpose, remove it
+/// from the baseline file by hand first.
+pub fn record(previous: Option<&Report>, current: &Report) -> Result<Report, Vec<String>> {
+    let mut missing = Vec::new();
+    for old in previous.map_or(&[][..], |p| &p.scenarios) {
+        if old.optional {
+            continue;
+        }
+        match current.scenario(&old.name) {
+            None => missing.push(format!("scenario {}", old.name)),
+            Some(new) => missing.extend(
+                old.metrics
+                    .keys()
+                    .filter(|name| !new.metrics.contains_key(*name))
+                    .map(|name| format!("metric {name} of scenario {}", old.name)),
+            ),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+
     let mut next = current.clone();
     for scenario in &mut next.scenarios {
         let old = previous.and_then(|p| p.scenario(&scenario.name));
@@ -185,13 +209,14 @@ pub fn record(previous: Option<&Report>, current: &Report) -> Report {
         }
     }
     if let Some(previous) = previous {
+        next.baseline_notes.clone_from(&previous.baseline_notes);
         for old in &previous.scenarios {
             if old.optional && next.scenario(&old.name).is_none() {
                 next.scenarios.push(old.clone());
             }
         }
     }
-    next
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -210,7 +235,7 @@ mod tests {
     }
 
     fn baseline(fps: f64, cpu: f64) -> Report {
-        record(None, &report(fps, cpu))
+        record(None, &report(fps, cpu)).expect("nothing can be missing without a previous baseline")
     }
 
     #[test]
@@ -330,7 +355,11 @@ mod tests {
         optional.optional = true;
         old.scenarios.push(optional);
 
-        let next = record(Some(&old), &report(58.0, 11.0));
+        old.baseline_notes
+            .push("fps tolerance tuned by hand".to_owned());
+
+        let next = record(Some(&old), &report(58.0, 11.0)).expect("nothing is missing");
+        assert_eq!(next.baseline_notes, old.baseline_notes);
         let fps = next.scenarios[0].metrics[FPS.name];
         assert_eq!(fps.value, 58.0);
         assert_eq!(fps.tolerance, Some(tuned));
@@ -339,6 +368,21 @@ mod tests {
             Some(CPU_PERCENT.tolerance)
         );
         assert!(next.scenario("display_60").is_some_and(|s| s.optional));
+    }
+
+    #[test]
+    fn recording_refuses_to_drop_a_required_scenario_or_metric() {
+        let old = baseline(60.0, 10.0);
+
+        let mut without_metric = report(60.0, 10.0);
+        without_metric.scenarios[0].metrics.remove(CPU_PERCENT.name);
+        let missing = record(Some(&old), &without_metric).expect_err("a metric is missing");
+        assert_eq!(missing, ["metric cpu_percent of scenario synthetic_60"]);
+
+        let mut without_scenario = report(60.0, 10.0);
+        without_scenario.scenarios.clear();
+        let missing = record(Some(&old), &without_scenario).expect_err("a scenario is missing");
+        assert_eq!(missing, ["scenario synthetic_60"]);
     }
 
     #[test]

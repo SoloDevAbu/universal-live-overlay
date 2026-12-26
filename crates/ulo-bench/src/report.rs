@@ -26,6 +26,10 @@ pub struct Report {
     /// capture was not permitted on this machine".
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Written by hand in a baseline, for example why a tolerance was
+    /// widened. Kept when the baseline is recorded again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline_notes: Vec<String>,
 }
 
 impl Report {
@@ -37,6 +41,7 @@ impl Report {
             renderer: renderer.into(),
             scenarios: Vec::new(),
             notes: Vec::new(),
+            baseline_notes: Vec::new(),
         }
     }
 

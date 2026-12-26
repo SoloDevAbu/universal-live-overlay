@@ -110,7 +110,14 @@ fn run(args: &RunArgs) -> Result<bool, String> {
     };
 
     if args.update {
-        let next = record(baseline.as_ref(), &report);
+        let next = record(baseline.as_ref(), &report).map_err(|missing| {
+            format!(
+                "not recorded: this run lacks what the current baseline requires ({}). \
+                 Remove it from {} by hand if it is retired on purpose.",
+                missing.join(", "),
+                baseline_path.display()
+            )
+        })?;
         write(&baseline_path, &to_json(&next)?)?;
         eprintln!("baseline written to {}", baseline_path.display());
         return Ok(true);
