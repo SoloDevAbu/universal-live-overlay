@@ -560,7 +560,7 @@ mod macos {
         };
         let start = settled();
         let mut total = 0;
-        for step in [50, 50, 100, 100] {
+        for step in [50, 50] {
             cycles(step, true);
             total += step;
             println!(
@@ -571,7 +571,7 @@ mod macos {
         ulo_platform_macos::DIAG_DETACH.store(true, std::sync::atomic::Ordering::Relaxed);
         cycles(100, true);
         println!(
-            "    DIAG after 100 detached sessions: {:.1} MB above the start",
+            "    DIAG after 100 sessions without presented handlers: {:.1} MB above the start",
             settled() - start
         );
         ulo_platform_macos::DIAG_DETACH.store(false, std::sync::atomic::Ordering::Relaxed);

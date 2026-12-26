@@ -285,16 +285,8 @@ impl Drop for OverlayPanel {
         }
         autoreleasepool(|_| {
             self.panel.orderOut(None);
-            if DIAG_DETACH.load(Ordering::Relaxed) {
-                self.layer.removeFromSuperlayer();
-                self.layer.setDrawableSize(CGSize::new(1.0, 1.0));
-                self.layer.setDevice(None);
-            }
             self.panel.setContentView(None);
             self.panel.close();
-            if DIAG_DETACH.load(Ordering::Relaxed) {
-                objc2_quartz_core::CATransaction::flush();
-            }
         });
     }
 }
@@ -435,8 +427,10 @@ impl OverlayPresenter {
             }
         });
         let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(drawable);
-        // SAFETY: Metal copies the block; it captures only thread-safe data.
-        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&on_screen)) };
+        if !DIAG_DETACH.load(Ordering::Relaxed) {
+            // SAFETY: Metal copies the block; it captures only thread-safe data.
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&on_screen)) };
+        }
         commands.presentDrawable(drawable);
 
         let stats = self.stats.clone();
