@@ -165,8 +165,15 @@ fn a_resized_window_is_filled_before_the_next_frame() {
     // No new frame yet: the buffers keep their size and the picture is stretched.
     overlay.follow_window_size().expect("stretch");
     assert_eq!(overlay.surface().size(), PixelSize::new(100, 100));
-    // The next frame is drawn at the new size.
-    assert_eq!(drawn(&gpu, &mut overlay).size(), PixelSize::new(300, 150));
+    assert_eq!(overlay.surface().stretch(), [3.0, 1.5]);
+    // The next frame is drawn at the new size, and the stretch is gone.
+    let image = drawn(&gpu, &mut overlay);
+    assert_eq!(image.size(), PixelSize::new(300, 150));
+    assert_eq!(overlay.surface().stretch(), [1.0, 1.0]);
+    assert_quadrants(&image, [RED, GREEN, BLUE, YELLOW]);
+    // Following the window again changes nothing.
+    overlay.follow_window_size().expect("stretch");
+    assert_eq!(overlay.surface().stretch(), [1.0, 1.0]);
 }
 
 #[test]

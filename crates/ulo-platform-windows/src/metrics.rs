@@ -43,6 +43,9 @@ pub struct ProcessSnapshot {
 impl ProcessSnapshot {
     /// Measures the current process.
     pub fn take() -> Result<Self> {
+        // Measuring the cycle rate keeps the thread busy for a moment, once.
+        // Done before anything is read, so it falls into no measured interval.
+        let _ = cycles_per_second();
         // SAFETY: the pseudo handle of the current process is always valid,
         // and every out pointer refers to a local that outlives its call.
         unsafe {

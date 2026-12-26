@@ -114,7 +114,7 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
     /// it. Returns the time the source produced it, or `None` when the source
     /// had nothing new.
     pub fn draw_next(&mut self) -> Result<Option<QpcTime>> {
-        match self.source.next_frame()? {
+        match self.next_frame_with_content()? {
             Some(frame) => self.draw(&frame),
             None => Ok(None),
         }
@@ -124,12 +124,22 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
     /// chain if it is still busy with the previous one. Returns `None` when
     /// the source had nothing new, in which case nothing is presented.
     pub fn render_next(&mut self) -> Result<Option<PresentedFrame>> {
-        let Some(frame) = self.source.next_frame()? else {
+        let Some(frame) = self.next_frame_with_content()? else {
             return Ok(None);
         };
         // Presenting works without the wait too, it then blocks instead.
         self.surface.wait_until_ready(PRESENT_WAIT);
         self.present_frame(&frame)
+    }
+
+    /// The source's newest frame, unless it has no content. Such a frame is
+    /// dropped here, before anything waits for the swap chain on its behalf:
+    /// a wait that is not followed by a present would never be signalled again.
+    fn next_frame_with_content(&mut self) -> Result<Option<Frame>> {
+        Ok(self
+            .source
+            .next_frame()?
+            .filter(|frame| !frame.content_size.is_empty()))
     }
 
     /// Draws `frame` at the window's current size. `None` when the frame
@@ -207,7 +217,7 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
                 });
             } else if index == 0 {
                 // A newer frame replaces one that is still held back.
-                if let Some(frame) = self.source.next_frame()? {
+                if let Some(frame) = self.next_frame_with_content()? {
                     self.pending = Some(frame);
                 }
             } else if index < waited.len() {

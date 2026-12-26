@@ -65,8 +65,8 @@ pub struct OverlaySurface {
     visual: IDCompositionVisual,
     render_target: Option<ID3D11RenderTargetView>,
     size: PixelSize,
-    /// The size the picture is stretched to while the buffers still have `size`.
-    shown_size: PixelSize,
+    /// The scale the visual currently shows the buffers with.
+    applied_scale: [f32; 2],
     /// Texture size of the frames the cached views belong to.
     source_size: Option<PixelSize>,
     views: Vec<(usize, ID3D11ShaderResourceView)>,
@@ -136,7 +136,7 @@ impl OverlaySurface {
             visual,
             render_target: None,
             size,
-            shown_size: size,
+            applied_scale: [1.0, 1.0],
             source_size: None,
             views: Vec::with_capacity(VIEW_CACHE_SIZE),
         })
@@ -177,24 +177,40 @@ impl OverlaySurface {
     /// frames when its source changes. The next [`OverlaySurface::resize`]
     /// replaces the stretch with real pixels.
     pub fn stretch_to(&mut self, size: PixelSize) -> Result<()> {
-        if size == self.shown_size || size.is_empty() {
+        if size.is_empty() {
             return Ok(());
         }
-        let scale = Matrix3x2 {
-            m11: size.width as f32 / self.size.width as f32,
+        // Compared with the scale that is applied, not with a remembered
+        // size: after the buffers were resized the same window size needs a
+        // different scale, namely none.
+        let scale = [
+            size.width as f32 / self.size.width as f32,
+            size.height as f32 / self.size.height as f32,
+        ];
+        if scale == self.applied_scale {
+            return Ok(());
+        }
+        let matrix = Matrix3x2 {
+            m11: scale[0],
             m12: 0.0,
             m21: 0.0,
-            m22: size.height as f32 / self.size.height as f32,
+            m22: scale[1],
             m31: 0.0,
             m32: 0.0,
         };
         // SAFETY: plain COM calls; the matrix outlives the call.
         unsafe {
-            self.visual.SetTransform2(&scale).context("scale visual")?;
+            self.visual.SetTransform2(&matrix).context("scale visual")?;
             self.composition.Commit().context("commit composition")?;
         }
-        self.shown_size = size;
+        self.applied_scale = scale;
         Ok(())
+    }
+
+    /// How much the picture on screen is stretched, horizontally and
+    /// vertically. `[1.0, 1.0]` when the buffers have the size they are shown at.
+    pub fn stretch(&self) -> [f32; 2] {
+        self.applied_scale
     }
 
     /// Draws `frame`, scaled to fill the surface. `crop` picks a part of the
