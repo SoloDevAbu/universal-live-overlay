@@ -40,6 +40,39 @@ costs one swap chain rather than a browser process.
 - Every command returns `Result<T, CommandError>`. `code` is stable for the frontend to match
   on. `message` is for people and never contains window titles or screen content.
 
+## Frontend
+
+```
+src/
+  app/            shell (sidebar, routing, error boundary) and providers
+  components/ui/  the design system: reusable, accessible components
+  features/<x>/   one folder per screen
+  stores/         Zustand stores, one per kind of data
+  ipc/            the only place that talks to Rust: commands, events, bindings
+  lib/            small pure helpers
+  styles.css      design tokens for light and dark
+```
+
+- **Design tokens.** Colors are custom properties in `styles.css`, exposed as Tailwind names
+  (`bg-surface`, `text-muted`, `border-border`). Components never use raw colors. The
+  appearance is switched by the `data-theme` attribute on the root element; without it the
+  system setting applies. `light-dark()` is not used, because macOS 14.0's WebKit lacks it.
+- **Components.** Built on Radix UI primitives for keyboard and screen-reader behaviour, styled
+  with Tailwind. Every control has an accessible name: icon-only buttons require a `label`.
+- **State.** A store owns its data and is the only caller of IPC for it. Components read with
+  a selector and call the store's actions; they hold only view state (which row is selected,
+  whether a dialog is open).
+- **Rust to frontend.** Rust owns the truth and emits a small event when it changes.
+  `ipc/events.ts` lists every event with its payload type; a store subscribes once (in
+  `app/AppProviders.tsx`) and replaces its copy. Components never listen to events.
+- **Before the engine exists.** `ipc/models.ts` holds draft types for overlays, layouts and
+  settings, and the stores change local state. Each draft type is replaced by its generated
+  binding, and each local action by an IPC command, in the phase that provides the Rust side.
+  Opening the dev server with `?demo` fills the stores with sample data; that code is not
+  part of a release build.
+- **Focus.** After navigation, focus moves to the screen's heading. A dialog returns focus to
+  the control that opened it. `Ctrl` / `Cmd` + `1` to `6` opens the screens.
+
 ## Storage
 
 One SQLite file in the app data directory, opened in WAL mode. Migrations are numbered SQL
