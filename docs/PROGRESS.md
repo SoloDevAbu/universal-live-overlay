@@ -19,9 +19,12 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Opacity, click-through, always on top and exclusion from other captures are applied by the
   backend. Device loss rebuilds the device and every swap chain and ends all sessions with
   `DeviceLost`.
+- An overlay of a monitor would redraw a still screen for ever, because its own frames make
+  the system report the monitor as changed. On Windows 11 24H2 and later the backend sees
+  that and stops; older Windows cannot tell, see below.
 - Tests on the CI runner with real capture: sharing and release, an empty reused window, hidden
   and frozen overlays, the 15 FPS limit, a closed source, a refused source, simulated device
-  loss, 40 create and close cycles without growth, and a separate screen capture that sees an
+  loss (also with a frozen overlay), a monitor overlay on a still desktop, 40 create and close cycles without growth, and a separate screen capture that sees an
   overlay when allowed and not while the app captures a monitor.
 - Benchmarks `engine_window_720p_60_x1`, `x4` and `x8` (overlays of one 720p window at 60 FPS
   on one session; CI runner, debug build, software rendering, FPS per overlay, medians of
@@ -53,6 +56,10 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Phase 7: every backend call waits for the overlay thread. Shortcut and tray handlers run on
   the main thread, so they must hand over to a worker before calling the engine (the commands
   already do, as `#[tauri::command(async)]`).
+- Phase 12: before Windows 11 24H2 (this includes all of Windows 10) an overlay of a whole
+  monitor never goes idle: it draws at its refresh rate even when the screen stands still.
+  Window overlays are not affected. A fix needs a way to tell the overlay's own frames apart
+  without the system's help, and a real Windows 10 machine to check it on.
 - Phases 12 and 13: all numbers above are from software rendering. Open on real hardware: GPU
   memory, whether `MinUpdateInterval` lowers capture cost for slow overlays, more than about
   60 overlays drawing at once (past that the loop falls back to polling), and a real device

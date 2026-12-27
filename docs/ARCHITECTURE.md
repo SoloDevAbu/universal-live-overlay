@@ -396,6 +396,17 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   not the desktop shell, and never a window of this process. `app_key` is the executable's
   path. A window that exists but cannot be captured gives `SourceRefused`, a handle that is
   no window or monitor `SourceNotFound`.
+- **An overlay of a monitor does not feed itself.** An overlay sits on the monitor it shows, so
+  every frame it presents makes the system compose that monitor again, and the capture reports
+  a new frame although overlays are not in it. On Windows 11 24H2 and later the capture says
+  what changed in a frame; a frame of a monitor in which only places changed where an overlay
+  presented within the last 250 ms is not handed on (`frames_ignored`). On the CI runner a 60
+  FPS overlay of a still desktop fetched 68 frames in two seconds before this and 8 after.
+  Older Windows does not say what changed, so there such an overlay keeps drawing at its
+  refresh rate, as if the screen were moving. The price of the rule: something that changes
+  only underneath an overlay that is itself drawing can reach a monitor overlay late.
+- **After a device loss on a GPU**, a replacement on the software renderer is a stand-in: when
+  the next capture starts, a GPU is looked for again, at most every five seconds.
 - **Device loss.** The device's removed event is one of the handles the thread waits on, and any
   draw, present or frame fetch can report a removed device too. Either way the device and every
   overlay's swap chain are rebuilt on the same window, and every session ends with
