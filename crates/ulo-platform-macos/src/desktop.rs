@@ -20,7 +20,7 @@
 
 use objc2_core_foundation::{CFDictionary, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsActive, CGDisplayMode,
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsOnline, CGDisplayMode,
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGGetActiveDisplayList,
     CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
     CGWindowListOption, kCGWindowBounds,
@@ -257,20 +257,21 @@ fn read_display(id: u32) -> Option<Display> {
     if !(points.width >= 1.0 && points.height >= 1.0) {
         return None;
     }
-    // The display mode knows the real pixel width; without one (a display
+    // The display mode knows the real pixel size; without one (a display
     // that is just going away) the display counts as unscaled.
-    let pixel_width = CGDisplayCopyDisplayMode(id)
-        .map(|mode| CGDisplayMode::pixel_width(Some(&mode)))
-        .filter(|width| *width > 0);
-    let scale = pixel_width.map_or(1.0, |width| width as f64 / points.width);
+    let scale = CGDisplayCopyDisplayMode(id).map_or(1.0, |mode| {
+        scale_of(
+            (
+                CGDisplayMode::pixel_width(Some(&mode)),
+                CGDisplayMode::pixel_height(Some(&mode)),
+            ),
+            (points.width, points.height),
+        )
+    });
     Some(Display {
         id,
         points,
-        scale: if scale.is_finite() && scale >= 0.5 {
-            scale
-        } else {
-            1.0
-        },
+        scale,
         primary: false,
         vendor: CGDisplayVendorNumber(id),
         model: CGDisplayModelNumber(id),
@@ -278,9 +279,24 @@ fn read_display(id: u32) -> Option<Display> {
     })
 }
 
-/// Whether a display is still connected and in use.
-pub(crate) fn display_is_active(id: u32) -> bool {
-    CGDisplayIsActive(id)
+/// Pixels per point of a display, from the pixel size of its mode and its
+/// size in points. A rotated display reports its points turned and its mode
+/// unturned, so the longer sides are compared, never width with width.
+fn scale_of(mode_pixels: (usize, usize), points: (f64, f64)) -> f64 {
+    let pixels = mode_pixels.0.max(mode_pixels.1) as f64;
+    let points = points.0.max(points.1);
+    let scale = pixels / points;
+    if scale.is_finite() && scale >= 0.5 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Whether a display is still connected. A display that sleeps, or mirrors
+/// another, is connected: its capture pauses and comes back.
+pub(crate) fn display_is_connected(id: u32) -> bool {
+    CGDisplayIsOnline(id)
 }
 
 /// Where a window is right now, in global points. `None` when the window no
@@ -384,6 +400,17 @@ mod tests {
             desktop.to_appkit(Rect::new(0, 0, 10, 10)).0,
             points(0.0, -10.0, 10.0, 10.0)
         );
+    }
+
+    #[test]
+    fn the_scale_survives_rotation_and_missing_modes() {
+        assert_eq!(scale_of((1920, 1080), (1920.0, 1080.0)), 1.0);
+        assert_eq!(scale_of((3024, 1964), (1512.0, 982.0)), 2.0);
+        // Turned to portrait: the points are turned, the mode is not.
+        assert_eq!(scale_of((1920, 1080), (1080.0, 1920.0)), 1.0);
+        assert_eq!(scale_of((3840, 2160), (1080.0, 1920.0)), 2.0);
+        // No usable mode.
+        assert_eq!(scale_of((0, 0), (1920.0, 1080.0)), 1.0);
     }
 
     #[test]

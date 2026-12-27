@@ -1,19 +1,22 @@
 //! The meeting point of one capture and the overlays that show it.
 //!
 //! A [`Hub`] belongs to one capture session. Frames arrive on the capture's
-//! own thread and are drawn from there into every connected overlay that
-//! wants them; the engine's worker threads connect and disconnect overlays
-//! and change what they want. One lock guards both sides, and it is never
-//! held while waiting for another thread.
+//! own thread, which decides for every connected overlay whether it wants
+//! this frame and hands it to the overlay's own queue to be drawn. The
+//! engine's worker threads connect and disconnect overlays and change what
+//! they want. One lock guards both sides. It is never held while a frame is
+//! drawn or while waiting for another thread, so an overlay the system is
+//! slow to give a drawable (a covered window, a sleeping display) holds up
+//! neither the capture nor the other overlays of its source.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{
-    _dispatch_source_type_timer, DispatchObject, DispatchQoS, DispatchQueue, DispatchRetained,
-    DispatchSource, DispatchTime, GlobalQueueIdentifier,
+    _dispatch_source_type_timer, DispatchObject, DispatchQoS, DispatchQueue, DispatchQueueAttr,
+    DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
 };
 use ulo_core::engine::{
     AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, SessionEndReason, SessionId,
@@ -27,6 +30,7 @@ use crate::desktop::{self, Desktop};
 use crate::frame::{Frame, host_time_now};
 use crate::overlay::OverlayPresenter;
 use crate::renderer::DrawParams;
+use crate::stats::PresenterStats;
 
 /// How often a session looks, while samples arrive, whether its source
 /// still exists and how large it is.
@@ -117,7 +121,6 @@ impl Drop for Watch {
 }
 
 pub(crate) type SharedView = Arc<Mutex<View>>;
-pub(crate) type SharedPresenter = Arc<Mutex<OverlayPresenter>>;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // Everything behind these locks is plain state that stays usable after
@@ -125,10 +128,79 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The way into one overlay: its presenter and the queue it draws on.
+///
+/// Every overlay draws on a serial queue of its own. A frame is handed over
+/// without waiting, and a frame that arrives while the overlay is still busy
+/// with the one before is dropped, never queued.
+#[derive(Clone)]
+pub(crate) struct Outlet {
+    presenter: Arc<Mutex<OverlayPresenter>>,
+    stats: Arc<PresenterStats>,
+    queue: DispatchRetained<DispatchQueue>,
+    busy: Arc<AtomicBool>,
+}
+
+impl Outlet {
+    pub(crate) fn new(presenter: OverlayPresenter) -> Self {
+        // Drawing is work the user is watching.
+        let interactive = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInteractive,
+        ));
+        Self {
+            stats: presenter.stats().clone(),
+            presenter: Arc::new(Mutex::new(presenter)),
+            queue: DispatchQueue::new_with_target(
+                "app.ulo.overlay",
+                DispatchQueueAttr::SERIAL,
+                Some(&interactive),
+            ),
+            busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn stats(&self) -> &Arc<PresenterStats> {
+        &self.stats
+    }
+
+    /// Hands a frame to the overlay's queue. Never waits. A frame that is
+    /// not `forced` is dropped while an earlier one is still being drawn; a
+    /// forced one always gets its turn, because nothing may follow it.
+    fn submit(&self, frame: Frame, params: DrawParams, forced: bool) {
+        if self.busy.swap(true, Ordering::AcqRel) && !forced {
+            self.stats.frame_received();
+            self.stats.frame_dropped();
+            return;
+        }
+        let (presenter, busy) = (self.presenter.clone(), self.busy.clone());
+        self.queue.exec_async(move || {
+            {
+                let mut presenter = lock(&presenter);
+                presenter.set_params(params);
+                presenter.present(&frame);
+            }
+            busy.store(false, Ordering::Release);
+        });
+    }
+
+    /// Waits until every frame handed over so far has been dealt with. Call
+    /// it after disconnecting, before the overlay is given something else to
+    /// show or is put away. Not while holding a hub's lock.
+    pub(crate) fn drain(&self) {
+        self.queue.exec_sync(|| {});
+    }
+
+    /// Drains, then lets go of the source surfaces the overlay remembers.
+    pub(crate) fn forget_source(&self) {
+        self.drain();
+        lock(&self.presenter).forget_source();
+    }
+}
+
 struct Connection {
     /// Names the surface among the connections of this hub.
     key: u64,
-    presenter: SharedPresenter,
+    outlet: Outlet,
     view: SharedView,
     pacer: FramePacer,
 }
@@ -149,22 +221,24 @@ impl Connection {
         if !self.pacer.admit(now) {
             return;
         }
-        let mut presenter = lock(&self.presenter);
-        presenter.set_params(DrawParams {
+        let params = DrawParams {
             crop: view
                 .crop
-                .map(|crop| crop_in_frame(crop, source_size, frame.size())),
-        });
-        presenter.present(frame);
+                .and_then(|crop| crop_in_frame(crop, source_size, frame.size())),
+        };
+        self.outlet.submit(frame.clone(), params, forced);
     }
 }
 
-/// A crop in source pixels as pixels of a frame that shows the whole source
-/// at another size (a capture at reduced resolution, or a source that has
-/// just changed size).
-pub(crate) fn crop_in_frame(crop: Rect, source: Size, frame: Size) -> Rect {
+/// A crop in source pixels as pixels of a frame that shows the whole source,
+/// possibly at another size (a capture at reduced resolution, or a source
+/// that has just changed size). `None` when no part of the crop is inside
+/// the frame, which happens when a source shrinks to less than where the
+/// crop began: the whole frame is then shown instead of nothing.
+pub(crate) fn crop_in_frame(crop: Rect, source: Size, frame: Size) -> Option<Rect> {
+    let whole = Rect::new(0, 0, frame.width, frame.height);
     if source == frame || source.is_empty() {
-        return crop;
+        return crop.clamped_to(whole);
     }
     let scale = |value: i64, from: u32, to: u32| value * i64::from(to) / i64::from(from);
     let left = scale(i64::from(crop.x.max(0)), source.width, frame.width);
@@ -172,11 +246,12 @@ pub(crate) fn crop_in_frame(crop: Rect, source: Size, frame: Size) -> Rect {
     let right = scale(crop.right().max(0), source.width, frame.width);
     let bottom = scale(crop.bottom().max(0), source.height, frame.height);
     Rect::new(
-        left as i32,
-        top as i32,
-        (right - left).max(1) as u32,
-        (bottom - top).max(1) as u32,
+        left.min(i64::from(i32::MAX)) as i32,
+        top.min(i64::from(i32::MAX)) as i32,
+        (right - left).clamp(1, i64::from(u32::MAX)) as u32,
+        (bottom - top).clamp(1, i64::from(u32::MAX)) as u32,
     )
+    .clamped_to(whole)
 }
 
 /// A size reduced to `percent` of itself, never to nothing.
@@ -433,7 +508,7 @@ impl Hub {
     /// The system ended the capture, with ScreenCaptureKit's error code.
     pub(crate) fn stopped(&self, code: isize) {
         let gone = match self.source {
-            SourceRef::Display(id) => !desktop::display_is_active(id),
+            SourceRef::Display(id) => !desktop::display_is_connected(id),
             SourceRef::Window(id) => desktop::window_bounds(id).is_none(),
             SourceRef::Synthetic => false,
         };
@@ -463,7 +538,7 @@ impl Hub {
         let size = match self.source {
             SourceRef::Synthetic => return,
             SourceRef::Display(id) => {
-                if !desktop::display_is_active(id) {
+                if !desktop::display_is_connected(id) {
                     return self.end(state, SessionEndReason::SourceClosed);
                 }
                 Desktop::current().display(id).map(|d| d.pixel_size())
@@ -515,7 +590,7 @@ impl Hub {
     }
 
     /// Starts showing this session in an overlay, with the newest frame at once.
-    pub(crate) fn attach(&self, key: u64, presenter: SharedPresenter, view: SharedView) {
+    pub(crate) fn attach(&self, key: u64, outlet: Outlet, view: SharedView) {
         let mut state = lock(&self.state);
         if state.closed {
             return;
@@ -524,7 +599,7 @@ impl Hub {
         let rate = lock(&view).rate;
         let mut connection = Connection {
             key,
-            presenter,
+            outlet,
             view,
             pacer: FramePacer::new(rate),
         };
@@ -535,6 +610,8 @@ impl Hub {
     }
 
     /// Stops showing this session in an overlay. It keeps its last frame.
+    /// A frame already handed to the overlay may still be drawn; the caller
+    /// drains the overlay's [`Outlet`] before using it for something else.
     pub(crate) fn detach(&self, key: u64) {
         lock(&self.state)
             .connections
@@ -625,16 +702,32 @@ mod tests {
     fn a_crop_follows_the_frame_size() {
         let source = Size::new(1920, 1080);
         let crop = Rect::new(960, 540, 960, 540);
-        assert_eq!(crop_in_frame(crop, source, source), crop);
+        assert_eq!(crop_in_frame(crop, source, source), Some(crop));
         assert_eq!(
             crop_in_frame(crop, source, Size::new(960, 540)),
-            Rect::new(480, 270, 480, 270)
+            Some(Rect::new(480, 270, 480, 270))
         );
         // Never empty, whatever the rounding.
         assert_eq!(
             crop_in_frame(Rect::new(0, 0, 1, 1), source, Size::new(480, 270)),
-            Rect::new(0, 0, 1, 1)
+            Some(Rect::new(0, 0, 1, 1))
         );
+    }
+
+    #[test]
+    fn a_crop_the_source_no_longer_reaches_shows_the_whole_frame() {
+        // The window was 2000 wide when the crop was chosen and is 1000 now.
+        // The engine still names the old size until it has heard of the new one.
+        let narrow = Size::new(1000, 800);
+        let crop = Rect::new(1500, 100, 400, 300);
+        assert_eq!(crop_in_frame(crop, narrow, narrow), None);
+        // A crop that still reaches into the frame is cut to it.
+        assert_eq!(
+            crop_in_frame(Rect::new(900, 700, 400, 300), narrow, narrow),
+            Some(Rect::new(900, 700, 100, 100))
+        );
+        // The same at another capture resolution.
+        assert_eq!(crop_in_frame(crop, narrow, Size::new(500, 400)), None);
     }
 
     #[test]

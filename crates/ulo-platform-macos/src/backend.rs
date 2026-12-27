@@ -33,7 +33,7 @@ use crate::activity::ActivityGauge;
 use crate::capture::{self, ShareableContent, StreamEvents, WindowDetails};
 use crate::desktop::{self, Desktop, Display, PointRect};
 use crate::gpu::GpuContext;
-use crate::hub::{Hub, SharedPresenter, SharedView, SourceRef, View, lock};
+use crate::hub::{Hub, Outlet, SharedView, SourceRef, View, lock};
 use crate::main_thread::{MainBound, on_main};
 use crate::overlay::{OverlayOptions, OverlayPanel};
 use crate::stats::PresenterStats;
@@ -106,12 +106,11 @@ struct Counters {
 /// The statistics of every overlay that exists, by overlay.
 type StatsRegistry = Arc<Mutex<HashMap<u64, (OverlayId, Arc<PresenterStats>)>>>;
 
-/// One native overlay window with the object that draws into it. Outlives
-/// the overlay it was created for when it goes through the pool.
+/// One native overlay window with the way frames get into it. Outlives the
+/// overlay it was created for when it goes through the pool.
 struct Panel {
     native: Arc<MainBound<OverlayPanel>>,
-    presenter: SharedPresenter,
-    stats: Arc<PresenterStats>,
+    outlet: Outlet,
     counters: Arc<Counters>,
 }
 
@@ -392,10 +391,15 @@ impl MacBackend {
 
     fn find_window(&mut self, id: u64) -> Result<WindowDetails, BackendError> {
         let id = u32::try_from(id).map_err(|_| BackendError::SourceNotFound)?;
-        self.windows(false)?
+        let mut window = self
+            .windows(false)?
             .into_iter()
             .find(|window| window.id == id)
-            .ok_or(BackendError::SourceNotFound)
+            .ok_or(BackendError::SourceNotFound)?;
+        // ScreenCaptureKit's list can be a moment old, and it goes on naming
+        // a window for a while after it was closed. The window server knows.
+        window.frame = desktop::window_bounds(id).ok_or(BackendError::SourceNotFound)?;
+        Ok(window)
     }
 
     fn start_feed(
@@ -549,12 +553,10 @@ impl CaptureBackend for MacBackend {
                 }
                 CaptureTarget::Window { id } => {
                     let window = self.find_window(id)?;
-                    // The newest geometry: the list can be a moment old.
-                    let frame = desktop::window_bounds(window.id).unwrap_or(window.frame);
-                    let scale = desktop.scale_at(frame);
+                    let scale = desktop.scale_at(window.frame);
                     let size = Size::new(
-                        (frame.width * scale).round().max(0.0) as u32,
-                        (frame.height * scale).round().max(0.0) as u32,
+                        (window.frame.width * scale).round().max(0.0) as u32,
+                        (window.frame.height * scale).round().max(0.0) as u32,
                     );
                     (
                         SourceRef::Window(window.id),
@@ -631,10 +633,8 @@ impl CaptureBackend for MacBackend {
                             },
                         )?;
                         counters.panels_created.fetch_add(1, Ordering::Relaxed);
-                        let presenter = native.presenter();
                         Panel {
-                            stats: native.stats().clone(),
-                            presenter: Arc::new(Mutex::new(presenter)),
+                            outlet: Outlet::new(native.presenter()),
                             native: Arc::new(MainBound::new(mtm, native)),
                             counters,
                         }
@@ -650,7 +650,7 @@ impl CaptureBackend for MacBackend {
 
             self.next_surface_key += 1;
             let key = self.next_surface_key;
-            lock(&self.stats).insert(key, (overlay, panel.stats.clone()));
+            lock(&self.stats).insert(key, (overlay, panel.outlet.stats().clone()));
             Ok(MacSurface {
                 key,
                 panel: Some(panel),
@@ -675,6 +675,8 @@ impl CaptureBackend for MacBackend {
             let Some(panel) = surface.panel.take() else {
                 return;
             };
+            // Nothing more is drawn into the window from here on.
+            panel.outlet.drain();
             let native = panel.native.clone();
             // Out of sight first, then emptied, so the next overlay that
             // gets this window starts without a trace of this one. The
@@ -689,8 +691,8 @@ impl CaptureBackend for MacBackend {
                 emptied
             })
             .unwrap_or(false);
-            lock(&panel.presenter).forget_source();
-            panel.stats.reset();
+            panel.outlet.forget_source();
+            panel.outlet.stats().reset();
             if emptied {
                 // A full pool hands the window back, and it is destroyed.
                 drop(self.pool.put(panel));
@@ -703,21 +705,20 @@ impl CaptureBackend for MacBackend {
         session: &mut MacSession,
         surface: &mut MacSurface,
     ) -> Result<(), BackendError> {
+        let Some(panel) = &surface.panel else {
+            return Err(BackendError::Failed("the overlay was released".to_owned()));
+        };
         if let Some(previous) = surface.hub.upgrade() {
             previous.detach(surface.key);
+            panel.outlet.drain();
         }
         surface.hub = Weak::new();
         if session.hub.ended().is_some() {
             return Err(BackendError::Failed("the capture has ended".to_owned()));
         }
-        let Some(panel) = &surface.panel else {
-            return Err(BackendError::Failed("the overlay was released".to_owned()));
-        };
-        autoreleasepool(|_| {
-            session
-                .hub
-                .attach(surface.key, panel.presenter.clone(), surface.view.clone());
-        });
+        session
+            .hub
+            .attach(surface.key, panel.outlet.clone(), surface.view.clone());
         surface.hub = Arc::downgrade(&session.hub);
         Ok(())
     }
@@ -730,8 +731,10 @@ impl CaptureBackend for MacBackend {
         if connected_here {
             session.hub.detach(surface.key);
             surface.hub = Weak::new();
+            // The last frame stays on screen; the frames it was drawn from
+            // are let go once the overlay has finished with them.
             if let Some(panel) = &surface.panel {
-                lock(&panel.presenter).forget_source();
+                panel.outlet.forget_source();
             }
         }
     }
@@ -892,7 +895,7 @@ impl OverlaySurface for MacSurface {
         let redraw = is_showing
             && (!was_showing || spec.crop != old.crop || spec.frame.size() != old.frame.size());
         if redraw && let Some(hub) = self.hub.upgrade() {
-            autoreleasepool(|_| hub.refresh(self.key));
+            hub.refresh(self.key);
         }
         Ok(())
     }

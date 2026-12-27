@@ -175,10 +175,13 @@ engine worker thread            capture thread, one per session
     └─ MacSurface ── panel (main thread) + presenter (drawn from the hub)
 ```
 
-- **The hub.** Every session has one. A frame arrives on the capture's thread and is drawn
-  from there into each connected overlay that is visible, not frozen and due by its own
-  `FramePacer`. One lock guards the list of overlays, and it is never held while waiting for
-  another thread.
+- **The hub.** Every session has one. A frame arrives on the capture's thread, which decides
+  for each connected overlay whether it is visible, not frozen and due by its own `FramePacer`,
+  and hands the frame to that overlay's own serial queue to be drawn. An overlay still busy
+  with the frame before drops the new one. One lock guards the list of overlays; it is never
+  held while a frame is drawn or while waiting for another thread, so an overlay the system is
+  slow to give a drawable (a covered window, a sleeping display) holds up neither the capture
+  nor the other overlays of its source. This replaces Phase 1M's drawing on the capture thread.
 - **The newest frame is kept.** ScreenCaptureKit sends nothing while a source stands still, so
   an overlay that joins such a source, comes back from hidden or frozen, or gets another crop
   or size is drawn from the kept frame at once. The cost is one more surface per session.
@@ -207,7 +210,8 @@ engine worker thread            capture thread, one per session
   geometry only: four times a second while samples arrive, and once a second from a timer the
   system may coalesce, which runs only while some overlay wants the session's frames. A
   missing source ends the session with `SourceClosed`; a new size is reported and the stream
-  is told to deliver it. A stop reported by ScreenCaptureKit ends the session too. A session
+  is told to deliver it. A display that sleeps is still connected and ends nothing. A crop
+  that a shrunken source no longer reaches shows the whole frame instead of nothing. A stop reported by ScreenCaptureKit ends the session too. A session
   nobody watches has no timer and looks the moment a demand returns.
 - **Coordinates.** A position in points becomes desktop pixels by the scale of the display it
   is on. That is exact with displays of one scale; mixed scales are Phase 5.
