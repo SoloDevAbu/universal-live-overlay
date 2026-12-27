@@ -202,7 +202,7 @@
       "duration_ms": 5000,
       "metrics": {
         "cpu_percent": {
-          "value": 5.337,
+          "value": 5.86,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -211,7 +211,7 @@
           }
         },
         "fps": {
-          "value": 49.995,
+          "value": 48.395,
           "unit": "frames_per_second",
           "direction": "higher_is_better",
           "tolerance": {
@@ -220,7 +220,7 @@
           }
         },
         "frame_interval_p95_ms": {
-          "value": 31.324,
+          "value": 31.752,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -229,7 +229,7 @@
           }
         },
         "latency_p50_ms": {
-          "value": 9.725,
+          "value": 11.675,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -238,7 +238,7 @@
           }
         },
         "latency_p95_ms": {
-          "value": 25.353,
+          "value": 28.943,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -247,7 +247,7 @@
           }
         },
         "memory_mb": {
-          "value": 5.785,
+          "value": 5.813,
           "unit": "megabytes",
           "direction": "lower_is_better",
           "tolerance": {
@@ -267,7 +267,7 @@
       "duration_ms": 5000,
       "metrics": {
         "cpu_percent": {
-          "value": 12.106,
+          "value": 14.016,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -285,7 +285,7 @@
           }
         },
         "frame_interval_p95_ms": {
-          "value": 46.407,
+          "value": 45.693,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -294,7 +294,7 @@
           }
         },
         "latency_p50_ms": {
-          "value": 11.716,
+          "value": 13.094,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -303,7 +303,7 @@
           }
         },
         "latency_p95_ms": {
-          "value": 39.248,
+          "value": 32.599,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -332,7 +332,7 @@
       "duration_ms": 5000,
       "metrics": {
         "cpu_percent": {
-          "value": 22.849,
+          "value": 24.489,
           "unit": "percent",
           "direction": "lower_is_better",
           "tolerance": {
@@ -341,7 +341,7 @@
           }
         },
         "fps": {
-          "value": 45.822,
+          "value": 44.647,
           "unit": "frames_per_second",
           "direction": "higher_is_better",
           "tolerance": {
@@ -350,7 +350,7 @@
           }
         },
         "frame_interval_p95_ms": {
-          "value": 31.879,
+          "value": 32.145,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -359,7 +359,7 @@
           }
         },
         "latency_p50_ms": {
-          "value": 6.625,
+          "value": 12.845,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -368,7 +368,7 @@
           }
         },
         "latency_p95_ms": {
-          "value": 30.801,
+          "value": 32.012,
           "unit": "milliseconds",
           "direction": "lower_is_better",
           "tolerance": {
@@ -392,6 +392,6 @@
   "baseline_notes": [
     "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second and unevenly, and that, not the app, limits fps and causes the dropped frames. So fps has a relative tolerance of 0.35 instead of 0.15, and dropped_percent an absolute tolerance of 15 points instead of 5. Runs of the same code gave 45.8 to 50.8 fps for synthetic_1080p_60.",
     "cpu_percent is computed from processor cycle counts. The first recording used the process times Windows samples at its clock tick, which gave 1, 9 and 20 percent for the same workload in three runs; cycle counts gave 14.3 and 12.0.",
-    "The engine_window_720p_60_x1, x4 and x8 scenarios (Phase 4W) run the whole engine on the real backend: that many 240x135 overlays of one animated 720p window on one shared capture session. fps is the mean per overlay. Their tolerances are those of window_capture_720p_60. One run was recorded; frame_interval_p95_ms moved between 31 and 46 ms across the three counts in that run, which is the runner's compositor, so its tolerance stays wide."
+    "The engine_window_720p_60_x1, x4 and x8 scenarios (Phase 4W) run the whole engine on the real backend: that many 240x135 overlays of one animated 720p window on one shared capture session. fps is the mean per overlay. Their tolerances are those of window_capture_720p_60. The values are the medians of three runs. The first run alone was not enough: it gave a latency_p50_ms of 6.6 for x8 where the next two gave 13.1 and 12.8, and frame_interval_p95_ms of x4 was 46, 32 and 46, which is the runner's compositor."
   ]
 }

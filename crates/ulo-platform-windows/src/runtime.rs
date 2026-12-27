@@ -67,6 +67,9 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(50);
 /// How long to wait before asking again after the source could not be made
 /// to deliver a current frame.
 const FRESH_FRAME_RETRY: Duration = Duration::from_secs(1);
+/// How long a pooled window may take to finish showing its last frame
+/// before it is given up for a new one. A few refreshes.
+const REUSE_WAIT: Duration = Duration::from_millis(100);
 /// How often at most a real GPU is looked for while the overlays run on the
 /// software renderer after a device loss.
 const HARDWARE_PROBE_EVERY: Duration = Duration::from_secs(5);
@@ -931,10 +934,12 @@ impl Runtime {
             // Anything that goes wrong with a used window is answered with
             // a new one.
             let swap = native.swap.as_mut()?;
-            // Clearing presents, and a present without the swap chain's
-            // ready signal can wait for a refresh. A window that is still
-            // showing its last frame is not reused.
-            if !native.owed && !swap.take_ready() {
+            // Clearing presents, and each present must follow one ready
+            // signal of the swap chain, or the overlay's first frame would
+            // find a signal too many and wait inside `Present`. The signal
+            // is missing only when the window was released within a refresh
+            // of its last frame; then it is waited for here, once.
+            if !native.owed && !swap.wait_until_ready(REUSE_WAIT) {
                 return None;
             }
             native.window.set_rect(rect).ok()?;

@@ -24,13 +24,14 @@ One short entry per phase, newest first. Details are in the pull requests.
   loss, 40 create and close cycles without growth, and a separate screen capture that sees an
   overlay when allowed and not while the app captures a monitor.
 - Benchmarks `engine_window_720p_60_x1`, `x4` and `x8` (overlays of one 720p window at 60 FPS
-  on one session; CI runner, debug build, software rendering, FPS per overlay):
+  on one session; CI runner, debug build, software rendering, FPS per overlay, medians of
+  three runs):
 
   | Overlays | CPU | FPS | Latency p50 | Latency p95 | Memory |
   |---|---|---|---|---|---|
-  | 1 | 5.3 % | 50.0 | 9.7 ms | 25.4 ms | 5.8 MB |
-  | 4 | 12.1 % | 43.8 | 11.7 ms | 39.2 ms | 6.1 MB |
-  | 8 | 22.8 % | 45.8 | 6.6 ms | 30.8 ms | 6.5 MB |
+  | 1 | 5.9 % | 48.4 | 11.7 ms | 28.9 ms | 5.8 MB |
+  | 4 | 14.0 % | 43.8 | 13.1 ms | 32.6 ms | 6.1 MB |
+  | 8 | 24.5 % | 44.6 | 12.8 ms | 32.0 ms | 6.5 MB |
 
   The runner has no GPU and its compositor shows about 46 to 51 FPS for any 60 FPS source, so
   these say that eight overlays cost about four times one, not what a real PC will show.
