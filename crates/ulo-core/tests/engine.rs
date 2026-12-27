@@ -1,0 +1,1067 @@
+//! The engine against the fake backend: sharing, lifecycle, pacing, pooling
+//! and every error path, without an operating system.
+
+use std::time::Duration;
+
+use ulo_core::engine::fake::{FakeBackend, FakeCall, FakeHandle, FakeStats, sample_sources};
+use ulo_core::engine::{
+    BackendError, BackendEvent, CaptureTarget, ConfigError, CreateOverlay, Engine, EngineError,
+    EngineSettings, EngineStats, OverlayId, OverlayInfo, OverlayPatch, OverlayState,
+    PermissionState, SessionEndReason, SessionId,
+};
+use ulo_core::{Rect, RefreshRate, Size};
+
+const MONITOR: CaptureTarget = CaptureTarget::monitor(1);
+const OTHER_MONITOR: CaptureTarget = CaptureTarget::monitor(2);
+const WINDOW: CaptureTarget = CaptureTarget::window(101);
+const SECOND: Duration = Duration::from_secs(1);
+/// Time between two frames of a source that changes 60 times a second.
+const SOURCE_60: Duration = Duration::from_micros(16_667);
+
+fn setup() -> (Engine<FakeBackend>, FakeHandle) {
+    let backend = FakeBackend::new();
+    let fake = backend.handle();
+    fake.set_sources(sample_sources());
+    (Engine::new(backend, EngineSettings::default()), fake)
+}
+
+fn create(engine: &mut Engine<FakeBackend>, target: CaptureTarget) -> OverlayInfo {
+    engine
+        .create_overlay(&CreateOverlay::of(target))
+        .expect("create overlay")
+}
+
+fn patch(engine: &mut Engine<FakeBackend>, id: OverlayId, patch: OverlayPatch) -> OverlayInfo {
+    engine.update_overlay(id, &patch).expect("update overlay")
+}
+
+fn hide() -> OverlayPatch {
+    OverlayPatch {
+        visible: Some(false),
+        ..Default::default()
+    }
+}
+
+fn show() -> OverlayPatch {
+    OverlayPatch {
+        visible: Some(true),
+        ..Default::default()
+    }
+}
+
+fn freeze(frozen: bool) -> OverlayPatch {
+    OverlayPatch {
+        frozen: Some(frozen),
+        ..Default::default()
+    }
+}
+
+fn rate(rate: RefreshRate) -> OverlayPatch {
+    OverlayPatch {
+        refresh_rate: Some(rate),
+        ..Default::default()
+    }
+}
+
+fn retarget(target: CaptureTarget) -> OverlayPatch {
+    OverlayPatch {
+        target: Some(target),
+        ..Default::default()
+    }
+}
+
+fn session_of(fake: &FakeHandle, target: CaptureTarget) -> SessionId {
+    fake.session_for(target).expect("one session").id
+}
+
+fn demand(fake: &FakeHandle, target: CaptureTarget) -> Option<RefreshRate> {
+    fake.session_for(target).expect("one session").tuning.demand
+}
+
+fn presented(fake: &FakeHandle, id: OverlayId) -> u64 {
+    fake.surface(id).expect("surface").frames_presented
+}
+
+fn nothing_left(engine: &Engine<FakeBackend>, fake: &FakeHandle) {
+    assert_eq!(
+        engine.stats(),
+        EngineStats {
+            overlays: 0,
+            sessions: 0
+        }
+    );
+    let stats = fake.stats();
+    assert_eq!(stats.live_sessions, 0, "a capture session was left running");
+    assert_eq!(stats.live_surfaces, 0, "an overlay window was left open");
+}
+
+// ---------------------------------------------------------------- creating
+
+#[test]
+fn a_new_overlay_is_live_and_shows_its_source() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+
+    assert_eq!(overlay.state, OverlayState::Live);
+    assert!(!overlay.frozen);
+    assert_eq!(overlay.source_size, Some(Size::new(1920, 1080)));
+    assert_eq!(overlay.lost_reason, None);
+    assert_eq!(overlay.config.source.target, MONITOR);
+    assert_eq!(overlay.config.refresh_rate, RefreshRate::Fps30);
+
+    let session = fake.session_for(MONITOR).expect("session");
+    assert_eq!(session.connected, vec![overlay.id]);
+    assert_eq!(session.tuning.demand, Some(RefreshRate::Fps30));
+    assert!(session.tuning.adaptive);
+    assert_eq!(session.tuning.resolution_scale_percent, 100);
+
+    let surface = fake.surface(overlay.id).expect("surface");
+    assert_eq!(surface.spec, overlay.config.surface_spec(false));
+    assert_eq!(surface.session, Some(session.id));
+    assert_eq!(engine.overlays(), vec![overlay.clone()]);
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay));
+}
+
+#[test]
+fn the_users_settings_are_the_defaults_of_a_new_overlay() {
+    let backend = FakeBackend::new();
+    let fake = backend.handle();
+    fake.set_sources(sample_sources());
+    let settings = EngineSettings {
+        default_refresh_rate: RefreshRate::Fps60,
+        default_opacity_percent: 55,
+        adaptive_refresh: false,
+        resolution_scale_percent: 50,
+        exclude_overlays_from_capture: true,
+    };
+    let mut engine = Engine::new(backend, settings);
+    let overlay = create(&mut engine, WINDOW);
+    assert_eq!(overlay.config.refresh_rate, RefreshRate::Fps60);
+    assert_eq!(overlay.config.opacity_percent, 55);
+    assert!(overlay.config.exclude_from_capture);
+    let tuning = fake.session_for(WINDOW).expect("session").tuning;
+    assert!(!tuning.adaptive);
+    assert_eq!(tuning.resolution_scale_percent, 50);
+}
+
+#[test]
+fn an_overlay_can_be_created_hidden_and_then_costs_no_capture() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        visible: Some(false),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let overlay = engine.create_overlay(&request).expect("create");
+    assert_eq!(overlay.state, OverlayState::Hidden);
+    assert_eq!(demand(&fake, MONITOR), None);
+    assert_eq!(
+        fake.deliver_frame(session_of(&fake, MONITOR), Duration::ZERO),
+        0
+    );
+}
+
+#[test]
+fn ids_are_never_given_out_twice() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, MONITOR);
+    engine.close_overlay(first.id).expect("close");
+    fake.fail_next(FakeCall::CreateSurface, BackendError::DeviceLost);
+    engine
+        .create_overlay(&CreateOverlay::of(MONITOR))
+        .expect_err("fails");
+    let second = create(&mut engine, MONITOR);
+    assert!(second.id > OverlayId(first.id.0 + 1));
+}
+
+// ----------------------------------------------------------------- sharing
+
+#[test]
+fn overlays_of_one_source_share_exactly_one_session() {
+    let (mut engine, fake) = setup();
+    let ids: Vec<OverlayId> = (0..8).map(|_| create(&mut engine, WINDOW).id).collect();
+
+    assert_eq!(
+        engine.stats(),
+        EngineStats {
+            overlays: 8,
+            sessions: 1
+        }
+    );
+    assert_eq!(fake.stats().sessions_started, 1);
+    assert_eq!(fake.session_for(WINDOW).expect("session").connected, ids);
+
+    for (closed, id) in ids.iter().enumerate() {
+        assert_eq!(
+            fake.stats().live_sessions,
+            1,
+            "still used by {} overlays",
+            8 - closed
+        );
+        engine.close_overlay(*id).expect("close");
+    }
+    nothing_left(&engine, &fake);
+    assert_eq!(fake.stats().sessions_started, 1);
+}
+
+#[test]
+fn regions_of_one_monitor_share_its_session() {
+    let (mut engine, fake) = setup();
+    for x in [0, 500, 1000] {
+        let request = CreateOverlay {
+            crop: Some(Rect::new(x, 0, 400, 300)),
+            ..CreateOverlay::of(MONITOR)
+        };
+        let overlay = engine.create_overlay(&request).expect("create");
+        assert_eq!(overlay.config.crop, Some(Rect::new(x, 0, 400, 300)));
+    }
+    create(&mut engine, MONITOR);
+    assert_eq!(
+        engine.stats(),
+        EngineStats {
+            overlays: 4,
+            sessions: 1
+        }
+    );
+    assert_eq!(fake.stats().sessions_started, 1);
+}
+
+#[test]
+fn different_sources_and_cursor_choices_get_their_own_sessions() {
+    let (mut engine, fake) = setup();
+    create(&mut engine, MONITOR);
+    create(&mut engine, OTHER_MONITOR);
+    create(&mut engine, WINDOW);
+    assert_eq!(engine.stats().sessions, 3);
+
+    let request = CreateOverlay {
+        show_cursor: Some(false),
+        ..CreateOverlay::of(WINDOW)
+    };
+    engine.create_overlay(&request).expect("create");
+    assert_eq!(engine.stats().sessions, 4);
+    assert!(
+        fake.session_for(WINDOW).is_none(),
+        "two sessions capture the window"
+    );
+    assert_eq!(engine.close_all(), 4);
+    nothing_left(&engine, &fake);
+}
+
+#[test]
+fn closing_one_overlay_leaves_the_others_running() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, MONITOR);
+    let second = create(&mut engine, MONITOR);
+    engine.close_overlay(first.id).expect("close");
+
+    assert_eq!(
+        engine.overlay(first.id),
+        Err(EngineError::NotFound(first.id))
+    );
+    assert_eq!(
+        engine.close_overlay(first.id),
+        Err(EngineError::NotFound(first.id))
+    );
+    assert_eq!(
+        fake.session_for(MONITOR).expect("session").connected,
+        vec![second.id]
+    );
+    assert_eq!(
+        engine.overlay(second.id).expect("second").state,
+        OverlayState::Live
+    );
+    assert!(fake.surface(first.id).is_none());
+}
+
+#[test]
+fn dropping_the_engine_closes_everything() {
+    let (mut engine, fake) = setup();
+    create(&mut engine, MONITOR);
+    create(&mut engine, WINDOW);
+    drop(engine);
+    let stats = fake.stats();
+    assert_eq!((stats.live_sessions, stats.live_surfaces), (0, 0));
+}
+
+// --------------------------------------------------- demand and frame pacing
+
+#[test]
+fn a_session_works_for_its_fastest_overlay_only() {
+    let (mut engine, fake) = setup();
+    let slow = create(&mut engine, MONITOR);
+    let fast = create(&mut engine, MONITOR);
+    patch(&mut engine, slow.id, rate(RefreshRate::Fps15));
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps30));
+    patch(&mut engine, fast.id, rate(RefreshRate::Fps60));
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps60));
+
+    patch(&mut engine, fast.id, hide());
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps15));
+    patch(&mut engine, fast.id, show());
+    patch(&mut engine, fast.id, freeze(true));
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps15));
+    engine.close_overlay(slow.id).expect("close");
+    assert_eq!(
+        demand(&fake, MONITOR),
+        None,
+        "only a frozen overlay is left"
+    );
+    patch(&mut engine, fast.id, freeze(false));
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps60));
+}
+
+#[test]
+fn hidden_and_frozen_overlays_draw_nothing_and_stop_the_capture() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    let other = create(&mut engine, MONITOR);
+    let session = session_of(&fake, MONITOR);
+    patch(&mut engine, overlay.id, rate(RefreshRate::Fps60));
+    patch(&mut engine, other.id, rate(RefreshRate::Fps60));
+
+    fake.deliver_frames(session, Duration::ZERO, SECOND, SOURCE_60);
+    assert_eq!(presented(&fake, overlay.id), 60);
+
+    // Hidden: the other overlay keeps the capture running, this one draws nothing.
+    let info = patch(&mut engine, overlay.id, hide());
+    assert_eq!(info.state, OverlayState::Hidden);
+    fake.deliver_frames(session, SECOND, SECOND * 2, SOURCE_60);
+    assert_eq!(presented(&fake, overlay.id), 60);
+    assert_eq!(presented(&fake, other.id), 120);
+
+    // Frozen and shown again: still nothing new.
+    patch(&mut engine, overlay.id, freeze(true));
+    let info = patch(&mut engine, overlay.id, show());
+    assert_eq!(info.state, OverlayState::Frozen);
+    assert!(info.frozen);
+    fake.deliver_frames(session, SECOND * 2, SECOND * 3, SOURCE_60);
+    assert_eq!(presented(&fake, overlay.id), 60);
+
+    // With the other one hidden too, the session captures nothing at all.
+    patch(&mut engine, other.id, hide());
+    assert_eq!(demand(&fake, MONITOR), None);
+    let captured = fake.session_for(MONITOR).expect("session").frames_captured;
+    fake.deliver_frames(session, SECOND * 3, SECOND * 4, SOURCE_60);
+    assert_eq!(
+        fake.session_for(MONITOR).expect("session").frames_captured,
+        captured
+    );
+    assert_eq!(
+        fake.stats().sessions_started,
+        1,
+        "pausing must not restart the capture"
+    );
+
+    // Unfreezing draws the very next frame.
+    let info = patch(&mut engine, overlay.id, freeze(false));
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(fake.deliver_frame(session, SECOND * 4), 1);
+    assert_eq!(presented(&fake, overlay.id), 61);
+}
+
+#[test]
+fn each_overlay_keeps_its_own_refresh_rate_on_a_shared_session() {
+    let (mut engine, fake) = setup();
+    let rates = [RefreshRate::Fps60, RefreshRate::Fps30, RefreshRate::Fps15];
+    let ids: Vec<OverlayId> = rates
+        .iter()
+        .map(|rate| {
+            let request = CreateOverlay {
+                refresh_rate: Some(*rate),
+                ..CreateOverlay::of(WINDOW)
+            };
+            engine.create_overlay(&request).expect("create").id
+        })
+        .collect();
+    let session = session_of(&fake, WINDOW);
+    fake.deliver_frames(session, Duration::ZERO, SECOND * 2, SOURCE_60);
+
+    assert_eq!(
+        fake.session_for(WINDOW).expect("session").frames_captured,
+        120
+    );
+    assert_eq!(presented(&fake, ids[0]), 120);
+    assert_eq!(presented(&fake, ids[1]), 60);
+    assert_eq!(presented(&fake, ids[2]), 30);
+}
+
+#[test]
+fn changed_settings_retune_running_sessions() {
+    let (mut engine, fake) = setup();
+    create(&mut engine, MONITOR);
+    create(&mut engine, WINDOW);
+    engine.apply_settings(EngineSettings {
+        adaptive_refresh: false,
+        resolution_scale_percent: 25,
+        ..EngineSettings::default()
+    });
+    for session in fake.sessions() {
+        assert!(!session.tuning.adaptive);
+        assert_eq!(session.tuning.resolution_scale_percent, 25);
+        assert_eq!(session.tuning.demand, Some(RefreshRate::Fps30));
+    }
+    assert_eq!(fake.stats().sessions_started, 2);
+}
+
+#[test]
+fn a_failed_retune_does_not_fail_the_change_and_is_tried_again() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    fake.fail_next(FakeCall::Tune, BackendError::Failed("busy".into()));
+    let info = patch(&mut engine, overlay.id, hide());
+    assert_eq!(info.state, OverlayState::Hidden);
+    assert_eq!(
+        demand(&fake, MONITOR),
+        Some(RefreshRate::Fps30),
+        "the retune failed"
+    );
+
+    // The next change of any kind brings the session in line.
+    patch(
+        &mut engine,
+        overlay.id,
+        OverlayPatch {
+            opacity_percent: Some(50),
+            ..Default::default()
+        },
+    );
+    assert_eq!(demand(&fake, MONITOR), None);
+}
+
+// ---------------------------------------------------------------- updating
+
+#[test]
+fn a_patch_reaches_the_window() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    let changes = OverlayPatch {
+        name: Some("  Chart  ".into()),
+        crop: Some(Some(Rect::new(100, 100, 300, 200))),
+        frame: Some(Rect::new(10, 20, 300, 200)),
+        opacity_percent: Some(60),
+        click_through: Some(true),
+        always_on_top: Some(false),
+        exclude_from_capture: Some(true),
+        ..Default::default()
+    };
+    let info = patch(&mut engine, overlay.id, changes);
+    assert_eq!(info.config.name, "Chart");
+    let spec = fake.surface(overlay.id).expect("surface").spec;
+    assert_eq!(spec, info.config.surface_spec(false));
+    assert_eq!(spec.crop, Some(Rect::new(100, 100, 300, 200)));
+    assert_eq!(spec.frame, Rect::new(10, 20, 300, 200));
+    assert_eq!(spec.opacity_percent, 60);
+    assert!(spec.click_through && spec.exclude_from_capture && !spec.always_on_top);
+    assert_eq!(
+        fake.stats().sessions_started,
+        1,
+        "none of this restarts the capture"
+    );
+
+    let info = patch(
+        &mut engine,
+        overlay.id,
+        OverlayPatch {
+            crop: Some(None),
+            ..Default::default()
+        },
+    );
+    assert_eq!(info.config.crop, None);
+    assert_eq!(fake.surface(overlay.id).expect("surface").spec.crop, None);
+}
+
+#[test]
+fn a_crop_in_a_patch_is_limited_to_the_running_source() {
+    let (mut engine, _fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let info = patch(
+        &mut engine,
+        overlay.id,
+        OverlayPatch {
+            crop: Some(Some(Rect::new(1000, 600, 800, 800))),
+            ..Default::default()
+        },
+    );
+    assert_eq!(info.config.crop, Some(Rect::new(1000, 600, 280, 120)));
+    let outside = OverlayPatch {
+        crop: Some(Some(Rect::new(1280, 0, 10, 10))),
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.update_overlay(overlay.id, &outside),
+        Err(EngineError::Invalid(ConfigError::CropOutsideSource))
+    );
+}
+
+#[test]
+fn a_rejected_patch_changes_nothing() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    let before = fake.surface(overlay.id).expect("surface");
+    let bad = OverlayPatch {
+        opacity_percent: Some(5),
+        visible: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.update_overlay(overlay.id, &bad),
+        Err(EngineError::Invalid(ConfigError::OpacityOutOfRange))
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    assert_eq!(fake.surface(overlay.id).expect("surface"), before);
+    assert_eq!(
+        engine.update_overlay(OverlayId(999), &hide()),
+        Err(EngineError::NotFound(OverlayId(999)))
+    );
+}
+
+#[test]
+fn a_window_that_cannot_take_the_change_is_put_back() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    fake.fail_next(
+        FakeCall::Apply,
+        BackendError::Failed("resize failed".into()),
+    );
+    let change = OverlayPatch {
+        frame: Some(Rect::new(0, 0, 640, 360)),
+        visible: Some(false),
+        frozen: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        engine.update_overlay(overlay.id, &change),
+        Err(EngineError::Backend(BackendError::Failed(
+            "resize failed".into()
+        )))
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    assert_eq!(
+        fake.surface(overlay.id).expect("surface").spec,
+        overlay.config.surface_spec(false)
+    );
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps30));
+}
+
+#[test]
+fn moving_an_overlay_to_another_source_swaps_sessions() {
+    let (mut engine, fake) = setup();
+    let stays = create(&mut engine, MONITOR);
+    let request = CreateOverlay {
+        crop: Some(Rect::new(0, 0, 100, 100)),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let moves = engine.create_overlay(&request).expect("create");
+
+    let info = patch(&mut engine, moves.id, retarget(WINDOW));
+    assert_eq!(info.config.source.target, WINDOW);
+    assert_eq!(info.config.source.label.reveal(), "Sample video");
+    assert_eq!(
+        info.config.crop, None,
+        "the old crop does not fit the new source"
+    );
+    assert_eq!(info.source_size, Some(Size::new(1280, 720)));
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(
+        fake.session_for(MONITOR).expect("monitor").connected,
+        vec![stays.id]
+    );
+    assert_eq!(
+        fake.session_for(WINDOW).expect("window").connected,
+        vec![moves.id]
+    );
+
+    // Moving the last user away stops the session it leaves.
+    patch(&mut engine, stays.id, retarget(WINDOW));
+    assert!(fake.session_for(MONITOR).is_none());
+    assert_eq!(engine.stats().sessions, 1);
+    assert_eq!(fake.stats().sessions_started, 2);
+
+    // Naming the source an overlay already shows changes nothing.
+    patch(&mut engine, stays.id, retarget(WINDOW));
+    assert_eq!(fake.stats().sessions_started, 2);
+}
+
+#[test]
+fn a_failed_move_keeps_the_overlay_on_its_old_source() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    fake.refuse(WINDOW);
+    let change = OverlayPatch {
+        opacity_percent: Some(40),
+        ..retarget(WINDOW)
+    };
+    assert_eq!(
+        engine.update_overlay(overlay.id, &change),
+        Err(EngineError::Backend(BackendError::SourceRefused))
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    assert_eq!(
+        fake.session_for(MONITOR).expect("session").connected,
+        vec![overlay.id]
+    );
+    assert_eq!(
+        fake.surface(overlay.id)
+            .expect("surface")
+            .spec
+            .opacity_percent,
+        100
+    );
+    assert_eq!(
+        fake.stats().sessions_started,
+        1,
+        "the old capture was never stopped"
+    );
+
+    assert_eq!(
+        engine.update_overlay(overlay.id, &retarget(CaptureTarget::window(404))),
+        Err(EngineError::Backend(BackendError::SourceNotFound))
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay));
+}
+
+#[test]
+fn a_move_that_fails_while_connecting_returns_to_the_old_session() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    fake.fail_next(FakeCall::Connect, BackendError::Failed("no".into()));
+    engine
+        .update_overlay(overlay.id, &retarget(WINDOW))
+        .expect_err("connect fails");
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    assert_eq!(
+        fake.session_for(MONITOR).expect("session").connected,
+        vec![overlay.id]
+    );
+    assert!(
+        fake.session_for(WINDOW).is_none(),
+        "the unused session was stopped"
+    );
+    assert_eq!(engine.stats().sessions, 1);
+}
+
+#[test]
+fn a_move_that_cannot_return_leaves_the_overlay_marked_as_lost() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    fake.fail_next(FakeCall::Connect, BackendError::Failed("new".into()));
+    fake.fail_next(FakeCall::Connect, BackendError::Failed("old".into()));
+    assert_eq!(
+        engine.update_overlay(overlay.id, &retarget(WINDOW)),
+        Err(EngineError::Backend(BackendError::Failed("new".into())))
+    );
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.state, OverlayState::SourceLost);
+    assert_eq!(info.lost_reason, Some(SessionEndReason::Failed));
+    assert_eq!(info.config, overlay.config);
+    assert_eq!(engine.stats().sessions, 0);
+    assert_eq!(fake.stats().live_sessions, 0);
+
+    let info = engine.reconnect_overlay(overlay.id).expect("reconnect");
+    assert_eq!(info.state, OverlayState::Live);
+}
+
+#[test]
+fn changing_the_cursor_choice_moves_only_that_overlay() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, MONITOR);
+    let second = create(&mut engine, MONITOR);
+    patch(
+        &mut engine,
+        second.id,
+        OverlayPatch {
+            show_cursor: Some(false),
+            ..Default::default()
+        },
+    );
+    let sessions = fake.sessions();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].connected, vec![first.id]);
+    assert!(sessions[0].key.show_cursor);
+    assert_eq!(sessions[1].connected, vec![second.id]);
+    assert!(!sessions[1].key.show_cursor);
+
+    patch(
+        &mut engine,
+        second.id,
+        OverlayPatch {
+            show_cursor: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        fake.session_for(MONITOR).expect("shared").connected,
+        vec![first.id, second.id]
+    );
+}
+
+// ------------------------------------------------------- errors on creation
+
+#[test]
+fn a_source_that_does_not_exist_or_is_refused_creates_nothing() {
+    let (mut engine, fake) = setup();
+    assert_eq!(
+        engine.create_overlay(&CreateOverlay::of(CaptureTarget::window(404))),
+        Err(EngineError::Backend(BackendError::SourceNotFound))
+    );
+    fake.refuse(WINDOW);
+    assert_eq!(
+        engine.create_overlay(&CreateOverlay::of(WINDOW)),
+        Err(EngineError::Backend(BackendError::SourceRefused))
+    );
+    nothing_left(&engine, &fake);
+    assert_eq!(fake.stats().sessions_started, 0);
+
+    // A refused source does not get in the way of the others.
+    assert_eq!(create(&mut engine, MONITOR).state, OverlayState::Live);
+}
+
+#[test]
+fn without_permission_nothing_is_listed_or_created() {
+    let (mut engine, fake) = setup();
+    fake.set_permission(PermissionState::Denied);
+    assert_eq!(engine.permission(), PermissionState::Denied);
+    assert_eq!(
+        engine.list_sources(),
+        Err(EngineError::Backend(BackendError::PermissionDenied))
+    );
+    assert_eq!(
+        engine.create_overlay(&CreateOverlay::of(MONITOR)),
+        Err(EngineError::Backend(BackendError::PermissionDenied))
+    );
+    nothing_left(&engine, &fake);
+
+    fake.set_permission(PermissionState::Granted);
+    assert_eq!(engine.request_permission(), PermissionState::Granted);
+    assert_eq!(engine.list_sources(), Ok(sample_sources()));
+}
+
+#[test]
+fn an_invalid_request_creates_nothing() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        frame: Some(Rect::new(0, 0, 4, 4)),
+        ..CreateOverlay::of(MONITOR)
+    };
+    assert_eq!(
+        engine.create_overlay(&request),
+        Err(EngineError::Invalid(ConfigError::FrameSizeOutOfRange))
+    );
+    nothing_left(&engine, &fake);
+    assert_eq!(fake.stats().surfaces_built, 0);
+}
+
+#[test]
+fn a_failure_at_any_step_of_creation_leaves_nothing_behind() {
+    for call in [
+        FakeCall::CreateSurface,
+        FakeCall::StartSession,
+        FakeCall::Connect,
+    ] {
+        let (mut engine, fake) = setup();
+        fake.fail_next(call, BackendError::Failed("injected".into()));
+        assert_eq!(
+            engine.create_overlay(&CreateOverlay::of(MONITOR)),
+            Err(EngineError::Backend(BackendError::Failed(
+                "injected".into()
+            ))),
+            "{call:?}"
+        );
+        nothing_left(&engine, &fake);
+        assert!(engine.overlays().is_empty());
+
+        // And the next attempt works.
+        assert_eq!(
+            create(&mut engine, MONITOR).state,
+            OverlayState::Live,
+            "{call:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_overlay_does_not_disturb_a_session_others_use() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, MONITOR);
+    fake.fail_next(FakeCall::Connect, BackendError::Failed("injected".into()));
+    engine
+        .create_overlay(&CreateOverlay::of(MONITOR))
+        .expect_err("connect fails");
+    assert_eq!(
+        fake.session_for(MONITOR).expect("session").connected,
+        vec![first.id]
+    );
+    assert_eq!(
+        engine.stats(),
+        EngineStats {
+            overlays: 1,
+            sessions: 1
+        }
+    );
+    assert_eq!(fake.stats().live_surfaces, 1);
+}
+
+// ------------------------------------------------------------- losing things
+
+#[test]
+fn a_closed_source_marks_every_overlay_on_it_as_lost() {
+    let (mut engine, fake) = setup();
+    let a = create(&mut engine, WINDOW);
+    let b = create(&mut engine, WINDOW);
+    let other = create(&mut engine, MONITOR);
+    patch(&mut engine, b.id, hide());
+
+    let event = fake.end_session(session_of(&fake, WINDOW), SessionEndReason::SourceClosed);
+    assert!(engine.handle_event(event));
+
+    for id in [a.id, b.id] {
+        let info = engine.overlay(id).expect("overlay");
+        assert_eq!(info.state, OverlayState::SourceLost, "also when hidden");
+        assert_eq!(info.lost_reason, Some(SessionEndReason::SourceClosed));
+        assert_eq!(info.source_size, None);
+        assert_eq!(fake.surface(id).expect("window stays").session, None);
+    }
+    assert_eq!(
+        engine.overlay(other.id).expect("other").state,
+        OverlayState::Live
+    );
+    assert_eq!(
+        engine.stats(),
+        EngineStats {
+            overlays: 3,
+            sessions: 1
+        }
+    );
+    assert_eq!(
+        fake.stats().live_sessions,
+        1,
+        "the ended session was cleaned up"
+    );
+
+    // The same news twice, or news about a session that never was, changes nothing.
+    assert!(!engine.handle_event(event));
+    assert!(!engine.handle_event(BackendEvent::SessionEnded {
+        session: SessionId(999),
+        reason: SessionEndReason::Failed,
+    }));
+}
+
+#[test]
+fn a_lost_overlay_can_still_be_changed_and_closed() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let event = fake.end_session(session_of(&fake, WINDOW), SessionEndReason::StoppedBySystem);
+    engine.handle_event(event);
+
+    let info = patch(
+        &mut engine,
+        overlay.id,
+        OverlayPatch {
+            opacity_percent: Some(30),
+            ..hide()
+        },
+    );
+    assert_eq!(info.state, OverlayState::SourceLost);
+    assert_eq!(info.config.opacity_percent, 30);
+    assert_eq!(
+        engine.stats().sessions,
+        0,
+        "changing a lost overlay starts no capture"
+    );
+
+    engine.close_overlay(overlay.id).expect("close");
+    nothing_left(&engine, &fake);
+}
+
+#[test]
+fn a_lost_overlay_reconnects_to_its_source_or_moves_to_another() {
+    let (mut engine, fake) = setup();
+    let a = create(&mut engine, WINDOW);
+    let b = create(&mut engine, WINDOW);
+    let event = fake.end_session(session_of(&fake, WINDOW), SessionEndReason::Failed);
+    engine.handle_event(event);
+
+    // Naming the same source again is the request to try once more.
+    let info = patch(&mut engine, a.id, retarget(WINDOW));
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(info.lost_reason, None);
+    assert_eq!(info.source_size, Some(Size::new(1280, 720)));
+
+    let info = engine.reconnect_overlay(b.id).expect("reconnect");
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(
+        fake.session_for(WINDOW).expect("shared again").connected,
+        vec![a.id, b.id]
+    );
+    assert_eq!(fake.stats().sessions_started, 2);
+
+    // Reconnecting an overlay that has its source does nothing.
+    engine.reconnect_overlay(b.id).expect("no-op");
+    assert_eq!(fake.stats().sessions_started, 2);
+}
+
+#[test]
+fn a_reconnect_that_fails_leaves_the_overlay_lost() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let event = fake.end_session(session_of(&fake, WINDOW), SessionEndReason::SourceClosed);
+    engine.handle_event(event);
+    let mut sources = sample_sources();
+    sources.windows.retain(|window| window.id != 101);
+    fake.set_sources(sources);
+
+    assert_eq!(
+        engine.reconnect_overlay(overlay.id),
+        Err(EngineError::Backend(BackendError::SourceNotFound))
+    );
+    assert_eq!(
+        engine.update_overlay(overlay.id, &retarget(WINDOW)),
+        Err(EngineError::Backend(BackendError::SourceNotFound))
+    );
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.state, OverlayState::SourceLost);
+    assert_eq!(info.lost_reason, Some(SessionEndReason::SourceClosed));
+
+    // It can be pointed at something that exists instead.
+    let info = patch(&mut engine, overlay.id, retarget(MONITOR));
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(info.config.source.target, MONITOR);
+}
+
+#[test]
+fn captures_restart_by_themselves_after_the_graphics_device_was_lost() {
+    let (mut engine, fake) = setup();
+    let a = create(&mut engine, MONITOR);
+    let b = create(&mut engine, MONITOR);
+    patch(&mut engine, b.id, freeze(true));
+    let old = session_of(&fake, MONITOR);
+
+    assert!(engine.handle_event(fake.end_session(old, SessionEndReason::DeviceLost)));
+
+    let session = fake.session_for(MONITOR).expect("restarted");
+    assert_ne!(session.id, old);
+    assert_eq!(session.connected, vec![a.id, b.id]);
+    assert_eq!(session.tuning.demand, Some(RefreshRate::Fps30));
+    assert_eq!(engine.overlay(a.id).expect("a").state, OverlayState::Live);
+    let frozen = engine.overlay(b.id).expect("b");
+    assert_eq!(
+        frozen.state,
+        OverlayState::Frozen,
+        "what the user chose survives"
+    );
+    assert_eq!(frozen.lost_reason, None);
+    assert_eq!(fake.stats().sessions_started, 2);
+}
+
+#[test]
+fn a_restart_after_device_loss_that_fails_leaves_the_overlays_lost() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    fake.fail_next(FakeCall::StartSession, BackendError::DeviceLost);
+    let event = fake.end_session(session_of(&fake, MONITOR), SessionEndReason::DeviceLost);
+    assert!(engine.handle_event(event));
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.state, OverlayState::SourceLost);
+    assert_eq!(info.lost_reason, Some(SessionEndReason::DeviceLost));
+    assert_eq!(fake.stats().live_sessions, 0);
+}
+
+#[test]
+fn a_resized_source_and_a_moved_window_update_the_record() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let session = session_of(&fake, WINDOW);
+
+    let resized = BackendEvent::SourceResized {
+        session,
+        size: Size::new(640, 480),
+    };
+    assert!(engine.handle_event(resized));
+    assert!(!engine.handle_event(resized), "nothing new the second time");
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").source_size,
+        Some(Size::new(640, 480))
+    );
+
+    let frame = Rect::new(-300, 40, 200, 100);
+    let moved = BackendEvent::SurfaceMoved {
+        overlay: overlay.id,
+        frame,
+    };
+    assert!(engine.handle_event(moved));
+    assert!(!engine.handle_event(moved));
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").config.frame,
+        frame
+    );
+
+    assert!(!engine.handle_event(BackendEvent::SurfaceMoved {
+        overlay: OverlayId(999),
+        frame
+    }));
+    assert!(!engine.handle_event(BackendEvent::SourceResized {
+        session: SessionId(999),
+        size: Size::new(1, 1),
+    }));
+}
+
+// ----------------------------------------------------------------- pooling
+
+#[test]
+fn a_closed_overlays_window_is_reused_by_the_next_overlay() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, MONITOR);
+    let window = fake.surface(first.id).expect("surface").native_window;
+    let session = session_of(&fake, MONITOR);
+    fake.deliver_frame(session, Duration::ZERO);
+    engine.close_overlay(first.id).expect("close");
+    assert_eq!(fake.stats().pooled_surfaces, 1);
+
+    let second = create(&mut engine, WINDOW);
+    let reused = fake.surface(second.id).expect("surface");
+    assert_eq!(reused.native_window, window);
+    assert_eq!(
+        reused.frames_presented, 0,
+        "nothing of the earlier overlay is carried over"
+    );
+    assert_eq!(reused.spec, second.config.surface_spec(false));
+    assert_eq!(
+        fake.stats(),
+        FakeStats {
+            live_sessions: 1,
+            sessions_started: 2,
+            live_surfaces: 1,
+            surfaces_built: 1,
+            pooled_surfaces: 0,
+            surfaces_destroyed: 0,
+        }
+    );
+}
+
+#[test]
+fn opening_and_closing_overlays_many_times_builds_one_window() {
+    let (mut engine, fake) = setup();
+    for _ in 0..100 {
+        let overlay = create(&mut engine, MONITOR);
+        engine.close_overlay(overlay.id).expect("close");
+    }
+    nothing_left(&engine, &fake);
+    let stats = fake.stats();
+    assert_eq!(stats.surfaces_built, 1);
+    assert_eq!(stats.surfaces_destroyed, 0);
+    assert_eq!(stats.sessions_started, 100);
+}
+
+#[test]
+fn the_pool_is_bounded() {
+    let (mut engine, fake) = setup();
+    fake.set_pool_capacity(2);
+    let ids: Vec<OverlayId> = (0..5).map(|_| create(&mut engine, MONITOR).id).collect();
+    assert_eq!(fake.stats().surfaces_built, 5);
+    for id in ids {
+        engine.close_overlay(id).expect("close");
+    }
+    let stats = fake.stats();
+    assert_eq!(stats.pooled_surfaces, 2);
+    assert_eq!(stats.surfaces_destroyed, 3);
+}
