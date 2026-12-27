@@ -5,6 +5,7 @@
  * overlays in Phase 4, layouts in Phase 8) each one is replaced by its
  * generated binding in ./bindings, and this file shrinks until it is gone.
  */
+import type { OverlayInfo } from "./bindings/OverlayInfo";
 import type { RefreshRate } from "./bindings/RefreshRate";
 
 export type { RefreshRate };
@@ -25,6 +26,29 @@ export interface Overlay {
   clickThrough: boolean;
   alwaysOnTop: boolean;
   refreshRate: RefreshRate;
+}
+
+/**
+ * The draft shape of an overlay the engine reports, so the screens built in
+ * Phase 2 show real overlays already. Phase 6 makes the screens use
+ * `OverlayInfo` directly and removes this.
+ */
+export function overlayFromInfo(info: OverlayInfo): Overlay {
+  const { config } = info;
+  const isRegion = config.source.target.kind === "monitor" && config.crop !== null;
+  return {
+    id: String(info.id),
+    name: config.name,
+    sourceKind: isRegion ? "region" : config.source.target.kind,
+    sourceLabel: config.source.label,
+    // "created" lasts only while an overlay is being set up, and a closed
+    // overlay is never reported, so the drafts' four states cover the rest.
+    state: info.state === "created" || info.state === "closed" ? "live" : info.state,
+    opacity: config.opacityPercent,
+    clickThrough: config.clickThrough,
+    alwaysOnTop: config.alwaysOnTop,
+    refreshRate: config.refreshRate,
+  };
 }
 
 export interface Layout {

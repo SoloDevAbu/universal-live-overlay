@@ -27,6 +27,8 @@ ulo-storage.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
+# The mock runtime, to drive the real commands in tests without a window system.
+tauri = { workspace = true, features = ["test"] }
 
 [target.'cfg(windows)'.dependencies]
 ulo-platform-windows.workspace = true

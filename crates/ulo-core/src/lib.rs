@@ -4,6 +4,7 @@
 //! the database. Platform crates and the app crate depend on it, never the
 //! other way round.
 
+pub mod engine;
 pub mod geometry;
 pub mod ipc;
 pub mod refresh;

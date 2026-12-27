@@ -5,7 +5,7 @@ import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router";
 import { AppProviders } from "@/app/AppProviders";
 import { AppRoutes } from "@/app/AppRoutes";
-import type { AppInfo } from "@/ipc/commands";
+import type { AppInfo, OverlayInfo } from "@/ipc/commands";
 import type { Layout, Overlay } from "@/ipc/models";
 
 export const APP_INFO: AppInfo = {
@@ -63,6 +63,35 @@ export function makeOverlay(patch: Partial<Overlay> = {}): Overlay {
     alwaysOnTop: true,
     refreshRate: "fps30",
     ...patch,
+  };
+}
+
+/** An overlay in the shape the engine reports it, for events and commands. */
+export function makeOverlayInfo(name = "Tutorial video"): OverlayInfo {
+  return {
+    id: 1,
+    config: {
+      name,
+      source: {
+        target: { kind: "window", id: 101 },
+        label: "Browser",
+        appName: "Browser",
+        stableKey: "",
+      },
+      crop: null,
+      frame: { x: 48, y: 48, width: 480, height: 270 },
+      opacityPercent: 100,
+      clickThrough: false,
+      alwaysOnTop: true,
+      refreshRate: "fps30",
+      showCursor: true,
+      excludeFromCapture: false,
+      visible: true,
+    },
+    state: "live",
+    frozen: false,
+    sourceSize: { width: 1280, height: 720 },
+    lostReason: null,
   };
 }
 

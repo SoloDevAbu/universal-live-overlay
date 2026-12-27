@@ -37,8 +37,12 @@ costs one swap chain rather than a browser process.
 - `cargo test -p ulo-core` writes their TypeScript to `src/ipc/bindings/`. The files are
   committed, and CI fails when they differ from the Rust types.
 - `src/ipc/commands.ts` has one typed wrapper per command. Components never call `invoke` directly.
-- Every command returns `Result<T, CommandError>`. `code` is stable for the frontend to match
-  on. `message` is for people and never contains window titles or screen content.
+- Every command that can fail returns `Result<T, CommandError>`. `code` is stable for the
+  frontend to match on. `message` is for people and never contains window titles or screen content.
+- Commands: `app_info`; `storage_status`, `storage_acknowledge_recovery`; `settings_get`,
+  `settings_update`, `settings_reset`; `capture_status`, `capture_request_permission`,
+  `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`.
+- Events: `overlays:changed` carries every overlay after any of them changed.
 
 ## Frontend
 
@@ -160,9 +164,82 @@ the detail with `tracing`. Logs must not contain window titles, screen content o
   only reads the state, every capture call fails with `PermissionDenied` instead of prompting,
   and `capture::request_permission` is the single explicit request, for the onboarding flow.
 
-## Decisions still open
+## Capture engine (Phase 4C)
 
-The platform trait shapes (Phase 4).
+`ulo_core::engine` is the platform-independent half of every overlay. Its module documentation
+is the contract; this is the summary.
+
+```
+Tauri commands            src-tauri/src/commands.rs      worker threads
+   │
+EngineHost                src-tauri/src/overlays.rs      one lock, event thread, IPC event
+   │
+Engine                    overlay list, lifecycle, validation, rollback
+   ├── SessionManager     one capture session per source, counted, shared
+   └── CaptureBackend     the platform (trait)
+         ├── CaptureSession   one running capture (trait)
+         └── OverlaySurface   one native overlay window (trait)
+```
+
+- **The engine never sees a frame.** It tells a backend which surface shows which session and
+  how each overlay should look (`SurfaceSpec`). Frames go from session to surface inside the
+  backend, on the GPU, on the backend's own threads.
+- **One session per source.** The key is the target (a monitor or a window) plus the cursor
+  choice. A screen region is a monitor with a crop, and the crop is applied when a frame is
+  drawn, so any number of regions of one monitor cost one capture. The session stops when its
+  last overlay closes or moves away.
+- **No demand, no work.** The engine tells each session the fastest refresh rate any of its
+  visible, unfrozen overlays needs (`SessionTuning::demand`). With none, the session must cost
+  nothing without being ended: ending and restarting would leave a system handle behind on
+  Windows each time.
+- **Pacing is shared arithmetic.** `FramePacer` limits one overlay to its refresh rate and
+  `AdaptiveRate` slows a capture whose source stands still (30, 15, then 5 FPS after 1, 3 and
+  10 seconds; full speed again on the first change). Backends own the timers and call these.
+- **Lifecycle.** Created, then running until closed. While running, three independent facts
+  (hidden, frozen, source lost) give the state the interface shows: source lost wins over
+  hidden, hidden over frozen. Freezing is not saved, because the frozen picture is not kept.
+- **Changes are all or nothing.** A patch is validated first, then applied to the window, then
+  the session is switched if the source or cursor choice changed. The old session keeps running
+  until the new one is connected, so a failure puts the overlay back exactly as it was.
+- **Losing a source.** A backend reports `SessionEnded` once. The overlays on that session keep
+  their window and last frame and become "source lost" with the reason. After a lost graphics
+  device the engine restarts the captures by itself; anything else waits for the user or for
+  Phase 8's matching. `overlay_update` with a `target` reconnects, and keeps the crop when
+  the target is the same source. A session that has ended but whose event is still queued is
+  never joined: the engine asks `CaptureSession::ended` first. Systems reuse ids, so a
+  reconnect to the saved id is refused with "not found" when the source now behind that id has
+  a different stable key than the saved one.
+- **Crops follow the source.** A crop is fitted into the source size the session reports, when
+  an overlay is attached and when the source changes size, so a backend never gets a crop
+  outside the picture.
+- **Settings reach the engine in saved order.** A command holds `AppState::settings_order` from
+  saving to `apply_settings`, and never holds the database lock while it waits for the engine.
+- **Windows are pooled.** `release_surface` returns the native window to a `SurfacePool` and
+  `create_surface` reuses it, because macOS leaves memory behind for every destroyed overlay window.
+- **Refusals.** A source list leaves out what is known not to be capturable, and starting a
+  capture can still fail with `SourceRefused`; nothing is left running when it does.
+- **Threads.** The engine sits behind one lock in `EngineHost` and is only called from worker
+  threads, never from the main thread: a backend may wait for the main thread (AppKit) or for
+  its own overlay thread (Win32). Every command that reaches the engine is declared
+  `#[tauri::command(async)]` for that reason, and tray or shortcut handlers must hand over to a
+  worker thread too. Backend events arrive through an `EventSink`, are queued, and are handled
+  on the `ulo-engine-events` thread, which sleeps until one arrives.
+- **Telling the frontend.** After every successful change, every failed one that still left an
+  overlay different, and every backend event that changed something, `EngineHost` emits `overlays:changed` with all overlays (`OverlayInfo[]`), while
+  still holding the lock, so the frontend sees changes in the order they happened.
+- **Coordinates.** Overlay frames and source bounds are desktop pixels: physical pixels, origin
+  at the top-left of the primary monitor. Crops are source pixels. Backends convert.
+- **Personal data.** Window titles, application names and paths travel only as
+  `SensitiveText`, which prints as `<hidden>` in debug output. `BackendError` carries none.
+- **Choosing the backend.** `src-tauri/src/platform/` has one file per system with the same
+  one function, `create_backend`; whether capture works is the backend's own answer in
+  `BackendCapabilities`, which `app_info` also reports. Commands reach the engine through
+  the `OverlayService` trait and never name a backend, so tests run them on the fake one. Debug builds on other
+  systems use `engine::fake::FakeBackend` with made-up sources, so the interface can be
+  developed against real commands on a cloud machine.
+- **Testing.** Everything above is tested against the fake backend (`crates/ulo-core/tests/engine.rs`).
+  `src-tauri/src/ipc_tests.rs` calls the real commands by name with JSON through Tauri's mock
+  runtime, which catches a renamed command or argument.
 
 ## Windows decisions (Phase 1W)
 

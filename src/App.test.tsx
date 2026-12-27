@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -6,7 +7,7 @@ import { APP_ROUTES } from "./app/routes";
 import { useLayoutsStore } from "./stores/layouts";
 import { useOverlaysStore } from "./stores/overlays";
 import { useShortcutsStore } from "./stores/shortcuts";
-import { makeLayout, makeOverlay, mockAppInfo, renderApp } from "./test/render";
+import { makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "./test/render";
 
 const HEADINGS = [
   "Home",
@@ -148,10 +149,47 @@ describe("native events", () => {
     const { emit } = await import("@tauri-apps/api/event");
     await screen.findByText("Version 0.1.0");
 
-    await emit("overlays:changed", [makeOverlay({ name: "From the engine" })]);
+    // The payload is what the engine sends, not the screens' own shape.
+    await emit("overlays:changed", [makeOverlayInfo("From the engine")]);
     expect(useOverlaysStore.getState().overlays).toHaveLength(1);
 
     expect(await screen.findByText("From the engine")).toBeInTheDocument();
+  });
+
+  it("asks for the overlays that already exist when it starts", async () => {
+    mockIPC(
+      (command) => {
+        if (command === "overlay_list") return [makeOverlayInfo("Already open")];
+        throw new Error(`unexpected command: ${command}`);
+      },
+      { shouldMockEvents: true },
+    );
+    renderApp();
+
+    expect(await screen.findByText("Already open")).toBeInTheDocument();
+  });
+
+  it("keeps a reported change over an older answer to its first question", async () => {
+    let answer: (overlays: unknown) => void = () => {};
+    mockIPC(
+      (command) => {
+        if (command === "overlay_list") return new Promise((resolve) => (answer = resolve));
+        throw new Error(`unexpected command: ${command}`);
+      },
+      { shouldMockEvents: true },
+    );
+    renderApp();
+    const { emit } = await import("@tauri-apps/api/event");
+    // Listening starts asynchronously: wait until the event is heard.
+    await waitFor(async () => {
+      await emit("overlays:changed", [makeOverlayInfo("Newer")]);
+      expect(useOverlaysStore.getState().overlays).toHaveLength(1);
+    });
+
+    answer([makeOverlayInfo("Older"), makeOverlayInfo("Older too")]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(useOverlaysStore.getState().overlays.map((overlay) => overlay.name)).toEqual(["Newer"]);
   });
 });
 

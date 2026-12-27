@@ -2,13 +2,21 @@
 //! in `ulo_core`, and the matching TypeScript wrapper is in
 //! `src/ipc/commands.ts`.
 
+use std::sync::Arc;
+
 use tauri::State;
-use ulo_core::ipc::{AppInfo, CommandError, ErrorCode, Platform, StorageStatus};
+use ulo_core::engine::{
+    CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState, SourceList,
+};
+use ulo_core::ipc::{AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, StorageStatus};
 use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Storage, StorageError};
 
-use crate::platform;
+use crate::overlays::OverlayService;
 use crate::state::AppState;
+
+/// The engine as commands receive it.
+type Host<'a> = State<'a, Arc<dyn OverlayService>>;
 
 type CommandResult<T> = Result<T, CommandError>;
 
@@ -41,9 +49,12 @@ fn build_app_info(storage: &Storage, capture_supported: bool) -> CommandResult<A
     })
 }
 
-#[tauri::command]
-pub fn app_info(state: State<'_, AppState>) -> CommandResult<AppInfo> {
-    build_app_info(&state.storage(), platform::is_capture_supported())
+/// Asks the engine first and the database second, never one while holding
+/// the other: see `AppState::settings_order`.
+#[tauri::command(async)]
+pub fn app_info(state: State<'_, AppState>, host: Host<'_>) -> CommandResult<AppInfo> {
+    let capture_supported = host.status().capabilities.capture_supported;
+    build_app_info(&state.storage(), capture_supported)
 }
 
 /// How the settings database came up at startup. The frontend asks once and
@@ -66,22 +77,78 @@ pub fn settings_get(state: State<'_, AppState>) -> CommandResult<Settings> {
 }
 
 /// Changes the settings named in `patch` and returns all settings.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn settings_update(
     state: State<'_, AppState>,
+    host: Host<'_>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
-    state
+    let _in_order = state.settings_order();
+    let settings = state
         .storage()
         .settings()
         .update(&patch)
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+    host.apply_settings(&settings);
+    Ok(settings)
 }
 
 /// Puts every setting back to its default and returns the defaults.
-#[tauri::command]
-pub fn settings_reset(state: State<'_, AppState>) -> CommandResult<Settings> {
-    state.storage().settings().reset().map_err(storage_error)
+#[tauri::command(async)]
+pub fn settings_reset(state: State<'_, AppState>, host: Host<'_>) -> CommandResult<Settings> {
+    let _in_order = state.settings_order();
+    let settings = state.storage().settings().reset().map_err(storage_error)?;
+    host.apply_settings(&settings);
+    Ok(settings)
+}
+
+// Everything below reaches the capture engine. These commands are `async` so
+// that Tauri runs them on a worker thread: a backend may wait for the main
+// thread, which must therefore never be the one calling it.
+
+/// What the system can capture and whether the app is allowed to.
+#[tauri::command(async)]
+pub fn capture_status(host: Host<'_>) -> CaptureStatus {
+    host.status()
+}
+
+/// Asks the user for the permission to capture the screen. Only call this
+/// when the user pressed a button for it.
+#[tauri::command(async)]
+pub fn capture_request_permission(host: Host<'_>) -> PermissionState {
+    host.request_permission()
+}
+
+/// The monitors and windows that can be captured right now.
+#[tauri::command(async)]
+pub fn sources_list(host: Host<'_>) -> CommandResult<SourceList> {
+    host.sources()
+}
+
+#[tauri::command(async)]
+pub fn overlay_list(host: Host<'_>) -> Vec<OverlayInfo> {
+    host.overlays()
+}
+
+/// Creates an overlay. Everything the request leaves out comes from the settings.
+#[tauri::command(async)]
+pub fn overlay_create(host: Host<'_>, request: CreateOverlay) -> CommandResult<OverlayInfo> {
+    host.create(&request)
+}
+
+/// Changes the fields named in `patch`. All of them take effect or none.
+#[tauri::command(async)]
+pub fn overlay_update(
+    host: Host<'_>,
+    id: OverlayId,
+    patch: OverlayPatch,
+) -> CommandResult<OverlayInfo> {
+    host.update(id, &patch)
+}
+
+#[tauri::command(async)]
+pub fn overlay_close(host: Host<'_>, id: OverlayId) -> CommandResult<()> {
+    host.close(id)
 }
 
 #[cfg(test)]

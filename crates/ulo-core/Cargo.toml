@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 ts-rs.workspace = true
 
 [dev-dependencies]
