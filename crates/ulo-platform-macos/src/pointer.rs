@@ -30,7 +30,7 @@ use objc2_foundation::{NSNumber, NSObject, NSString};
 use objc2_quartz_core::{CALayer, CAMetalLayer, CATransaction};
 use ulo_core::controls::{ControlImage, ControlLayout, OverlayControl, paint};
 use ulo_core::engine::{BackendEvent, EventSink, OverlayId, SurfaceSpec};
-use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, grip_at, scaled};
+use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, ReportedFrames, grip_at, scaled};
 use ulo_core::{Point, Rect};
 
 use crate::desktop::{Desktop, PointRect};
@@ -158,9 +158,10 @@ struct Hands {
     hover: bool,
     hot: Option<OverlayControl>,
     shown: Option<ShownControls>,
-    /// The frame last reported with `SurfaceMoved`. The engine answers such
-    /// a report with a description that has this frame.
-    reported: Option<Rect>,
+    /// The frames reported with `SurfaceMoved` whose answer is still to
+    /// come. The engine answers each report with a description that has
+    /// the reported frame.
+    reported: ReportedFrames,
     desktop: Option<(Instant, Desktop)>,
 }
 
@@ -301,7 +302,13 @@ impl OverlayView {
         let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
             return true;
         };
-        hands.reported.take() != Some(frame)
+        if hands.reported.answers(frame) {
+            return false;
+        }
+        // A frame from elsewhere; what is still on its way answers
+        // reports that no longer count.
+        hands.reported.clear();
+        true
     }
 
     /// Takes over an overlay's description. `placed` is the window's frame
@@ -325,7 +332,7 @@ impl OverlayView {
                 && hands.placed != dragging.drag.start_frame()
                 && let Some(binding) = &hands.binding
             {
-                hands.reported = Some(hands.placed);
+                hands.reported.report(hands.placed);
                 binding.events.send(BackendEvent::SurfaceMoved {
                     overlay: binding.overlay,
                     frame: hands.placed,
@@ -365,18 +372,31 @@ impl OverlayView {
             no_snap: flags.contains(NSEventModifierFlags::Option),
             flip_aspect_lock: flags.contains(NSEventModifierFlags::Shift),
         };
-        let Some(at) = self.pointer() else {
+        // A press and a release happened where the event says, which is
+        // not where the pointer is by the time a busy main thread gets to
+        // them. Moves follow the pointer as it is now.
+        let happened_at = match action {
+            PointerAction::Down | PointerAction::Up => self
+                .window()
+                .map(|window| window.convertPointToScreen(event.locationInWindow())),
+            PointerAction::Move | PointerAction::Leave => None,
+        };
+        let Some(at) = self.pointer(happened_at) else {
             return;
         };
         self.act(action, at, keys);
     }
 
-    /// Where the pointer is, in desktop pixels.
-    fn pointer(&self) -> Option<Point> {
+    /// Where the pointer is, in desktop pixels, or where the event
+    /// happened if `happened_at` (in AppKit's screen points) says so.
+    fn pointer(&self, happened_at: Option<CGPoint>) -> Option<Point> {
         let mut hands = self.ivars().hands.try_borrow_mut().ok()?;
         let hands = &mut *hands;
-        let location = NSEvent::mouseLocation();
         if let Some(dragging) = &hands.dragging {
+            // The window moves under the pointer while it is dragged, so
+            // an event's place in the window says nothing. The pointer
+            // itself does.
+            let location = NSEvent::mouseLocation();
             return Some(
                 dragging
                     .desktop
@@ -390,6 +410,7 @@ impl OverlayView {
         if stale {
             hands.desktop = Some((Instant::now(), Desktop::current()));
         }
+        let location = happened_at.unwrap_or_else(NSEvent::mouseLocation);
         let (_, desktop) = hands.desktop.as_ref()?;
         let at = desktop.appkit_point_to_pixels(location.x, location.y);
         // The system moves windows without asking when a display goes away
@@ -410,7 +431,7 @@ impl OverlayView {
             hands.placed = real;
             if let Some(binding) = &hands.binding {
                 binding.places.set(binding.key, real, hands.manner.visible);
-                hands.reported = Some(real);
+                hands.reported.report(real);
                 binding.events.send(BackendEvent::SurfaceMoved {
                     overlay: binding.overlay,
                     frame: real,
@@ -559,7 +580,7 @@ impl OverlayView {
         {
             // The engine's record follows. Its next description has this
             // frame, and the window is already there.
-            hands.reported = Some(hands.placed);
+            hands.reported.report(hands.placed);
             binding.events.send(BackendEvent::SurfaceMoved {
                 overlay: binding.overlay,
                 frame: hands.placed,

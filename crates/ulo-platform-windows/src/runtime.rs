@@ -34,7 +34,7 @@ use ulo_core::engine::{
     FramePacer, OverlayId, SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo,
     SourceList, SurfacePool, SurfaceSpec,
 };
-use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, grip_at, scaled};
+use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, ReportedFrames, grip_at, scaled};
 use ulo_core::shadow::ShadowLayout;
 use ulo_core::{Point, Rect, RefreshRate, Size};
 use windows::Foundation::Metadata::ApiInformation;
@@ -323,6 +323,8 @@ struct SurfaceState {
     /// Where the window really is. Differs from the description's frame
     /// only while the user drags the overlay.
     placed: Rect,
+    /// Frames reported with `SurfaceMoved` whose answer is still to come.
+    reported: ReportedFrames,
     /// The move or resize the user is in the middle of.
     drag: Option<Drag>,
     /// The control the button went down on and has not come up from.
@@ -552,10 +554,13 @@ impl Runtime {
     }
 
     fn next_fresh_due(&self) -> Option<Duration> {
+        // A session nobody watches is still asked when an overlay is owed
+        // a picture from it: one that was just frozen, on a source that
+        // stands still and sends nothing by itself.
         self.sessions
-            .values()
-            .filter(|session| session.demand.is_some())
-            .filter_map(|session| session.fresh_due)
+            .iter()
+            .filter(|(id, session)| session.demand.is_some() || has_blank(&self.surfaces, **id))
+            .filter_map(|(_, session)| session.fresh_due)
             .min()
     }
 
@@ -1144,6 +1149,7 @@ impl Runtime {
                 overlay,
                 spec: *spec,
                 placed: spec.frame,
+                reported: ReportedFrames::default(),
                 drag: None,
                 pressed: None,
                 hover: false,
@@ -1215,7 +1221,14 @@ impl Runtime {
 
         // Each field is recorded as soon as the window has it, so that after
         // a failure the next description is compared with what is really there.
-        if spec.frame != old.frame {
+        // The engine answers every report of a move with the reported frame.
+        // By then the user may have put the overlay elsewhere or hold it
+        // again: an answer moves nothing.
+        let answer = state.reported.answers(spec.frame);
+        if spec.frame != old.frame && !answer {
+            // A frame from elsewhere; what is still on its way answers
+            // reports that no longer count.
+            state.reported.clear();
             // The description wins over the user's hand.
             if state.drag.take().is_some() {
                 window.release_pointer();
@@ -1304,6 +1317,12 @@ impl Runtime {
         }
         // Anything a later version of the description adds is at least recorded.
         state.spec = *spec;
+        if answer {
+            // An answer may be older than the user's last move. The frame
+            // on record stays the last one reported, which the engine
+            // will name once it has caught up.
+            state.spec.frame = old.frame;
+        }
         if spec.click_through || !spec.visible {
             // The pointer no longer reaches the window, and nothing says so.
             state.hover = false;
@@ -1317,6 +1336,7 @@ impl Runtime {
             // the user lets go of: the engine learns the new frame.
             if drag.is_some() && state.placed != state.spec.frame {
                 state.spec.frame = state.placed;
+                state.reported.report(state.placed);
                 self.events.send(BackendEvent::SurfaceMoved {
                     overlay: state.overlay,
                     frame: state.placed,
@@ -1563,6 +1583,7 @@ impl Runtime {
             // The engine's record follows; its next description has this
             // frame, and the window is already there.
             state.spec.frame = state.placed;
+            state.reported.report(state.placed);
             self.events.send(BackendEvent::SurfaceMoved {
                 overlay: state.overlay,
                 frame: state.placed,
@@ -1924,6 +1945,7 @@ fn settle_place(state: &mut SurfaceState, events: &EventSink) -> bool {
     }
     state.placed = real;
     state.spec.frame = real;
+    state.reported.report(real);
     events.send(BackendEvent::SurfaceMoved {
         overlay: state.overlay,
         frame: real,

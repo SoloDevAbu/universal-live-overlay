@@ -175,8 +175,12 @@ impl CaptureBackend for WindowsBackend {
     }
 
     fn desktop_layout(&mut self) -> Option<DesktopLayout> {
-        // Plain questions to the system; no window is read.
-        Some(crate::sources::desktop_layout())
+        // Asked on the overlay thread, which sees every monitor in its own
+        // pixels whatever the process is set to. No window is read.
+        self.link()
+            .ok()?
+            .call(|_| crate::sources::desktop_layout())
+            .ok()
     }
 
     fn list_sources(&mut self) -> Result<SourceList, BackendError> {

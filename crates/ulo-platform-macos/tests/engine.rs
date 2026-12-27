@@ -1223,6 +1223,31 @@ mod macos {
             "a drag that was ended reports nothing"
         );
 
+        // Let go twice before the engine hears of the first time: its
+        // answer to the first report does not take the overlay back.
+        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, PointerAction::Move, (480, 310));
+        rig.pointer(id, PointerAction::Up, (480, 310));
+        rig.pointer(id, PointerAction::Down, (480, 310));
+        rig.pointer(id, PointerAction::Move, (520, 350));
+        rig.pointer(id, PointerAction::Up, (520, 350));
+        let second = Rect::new(360, 260, 320, 180);
+        let at_second = rig.probe(id);
+        assert_eq!(at_second.frame, second);
+        assert_eq!(rig.deliver_events().len(), 2);
+        assert_eq!(rig.recorded_frame(id), second);
+        let probe = rig.probe(id);
+        assert_eq!(probe.frame, second);
+        assert_eq!(probe.points, at_second.points, "the answers move nothing");
+        rig.update(
+            id,
+            OverlayPatch {
+                frame: Some(START),
+                ..OverlayPatch::default()
+            },
+        );
+        assert_eq!(rig.probe(id).frame, START);
+
         // A drag that ends because the overlay stops taking the pointer
         // ends where the window is, and the engine learns it.
         rig.pointer(id, PointerAction::Down, (460, 290));

@@ -12,6 +12,8 @@
 //! step before, so rounding cannot add up and letting go of a snap returns
 //! the overlay to exactly where the pointer has it.
 
+use std::collections::VecDeque;
+
 use crate::desktop::DesktopLayout;
 use crate::engine::{FRAME_MAX_SIDE, FRAME_MIN_SIDE};
 use crate::geometry::{Point, Rect, Size};
@@ -134,25 +136,28 @@ impl Drag {
 
     /// Where the overlay's frame is while the pointer is at `pointer`.
     pub fn frame_at(&self, pointer: Point, layout: &DesktopLayout, options: DragOptions) -> Rect {
-        // A press without a move changes nothing, also not for an overlay
-        // held by a part that hangs over onto a monitor of another scale.
-        if pointer == self.pointer {
-            return self.frame;
-        }
         let scale_percent = if layout.displays().is_empty() {
             self.scale_percent
         } else {
             layout.scale_percent_at(pointer)
         };
-        let distance = if options.snap {
-            scaled(SNAP_DISTANCE, scale_percent)
-        } else {
-            0
+        let distance = |scale_percent: u32| {
+            if options.snap {
+                scaled(SNAP_DISTANCE, scale_percent)
+            } else {
+                0
+            }
         };
         match self.grip {
             Grip::Move => {
-                let frame = self.moved(pointer, scale_percent);
-                snap_move(frame, &self.targets, distance)
+                let (frame, sized_for) = self.moved_onto(pointer, layout);
+                let snapped = snap_move(frame, &self.targets, distance(sized_for));
+                // Snapping must not pull the overlay's centre onto a
+                // monitor it is not sized for.
+                let stays = layout
+                    .display_for(snapped)
+                    .is_none_or(|display| display.scale_percent() == sized_for);
+                if stays { snapped } else { frame }
             }
             Grip::Resize(edges) => {
                 let dx = i64::from(pointer.x) - i64::from(self.pointer.x);
@@ -164,15 +169,55 @@ impl Drag {
                     // at all. The pointer decides.
                     lock_aspect(self.frame, edges, free)
                 } else {
-                    snap_resize(free, edges, &self.targets, distance, FRAME_MIN_SIDE)
+                    snap_resize(
+                        free,
+                        edges,
+                        &self.targets,
+                        distance(scale_percent),
+                        FRAME_MIN_SIDE,
+                    )
                 }
             }
         }
     }
 
-    /// The frame of a move, before snapping. On a monitor with another
-    /// scale the overlay keeps its logical size, and the pointer keeps
-    /// holding the same spot of it.
+    /// The frame of a move before snapping, and the scale it is sized for.
+    ///
+    /// An overlay is sized for the monitor under its centre, here and
+    /// wherever a frame is turned into a window. So the size changes when
+    /// the centre goes over to a monitor of another scale, not when the
+    /// pointer does: an overlay held by a part that hangs over onto
+    /// another monitor keeps its size while it is only nudged, and every
+    /// frame a move ends on can begin the next move.
+    fn moved_onto(&self, pointer: Point, layout: &DesktopLayout) -> (Rect, u32) {
+        let own = self.scale_percent;
+        let plain = self.moved(pointer, own);
+        let Some(under) = layout.display_for(plain) else {
+            return (plain, own);
+        };
+        let wanted = under.scale_percent();
+        if wanted == own {
+            return (plain, own);
+        }
+        let resized = self.moved(pointer, wanted);
+        let Some(lands) = layout.display_for(resized) else {
+            return (resized, wanted);
+        };
+        if lands.scale_percent() == wanted {
+            return (resized, wanted);
+        }
+        // Right at the seam: at the size for the far side the centre is
+        // still on the near side, and at the size for the near side it is
+        // already across. The overlay waits on the near side, its centre at
+        // the seam, until the pointer has taken it far enough.
+        let near = lands.scale_percent();
+        let held = self.moved(pointer, near);
+        (center_into(held, lands.pixels), near)
+    }
+
+    /// The frame of a move at the size for a monitor of `scale_percent`.
+    /// The overlay keeps its logical size, and the pointer keeps holding
+    /// the same spot of it.
     fn moved(&self, pointer: Point, scale_percent: u32) -> Rect {
         let from = u64::from(self.scale_percent.max(1));
         let to = u64::from(scale_percent.max(1));
@@ -240,6 +285,63 @@ fn resize_edges(frame: Rect, edges: Edges, dx: i64, dy: i64) -> Rect {
         (right - left).clamp(min, max) as u32,
         (bottom - top).clamp(min, max) as u32,
     )
+}
+
+/// `frame`, moved as little as it takes to have its centre inside `area`.
+fn center_into(frame: Rect, area: Rect) -> Rect {
+    let shift = |origin: i32, extent: u32, low: i32, span: u32| -> i32 {
+        let center = i64::from(origin) + i64::from(extent / 2);
+        let (first, last) = (i64::from(low), i64::from(low) + i64::from(span.max(1)) - 1);
+        clamp_i32(i64::from(origin) + center.clamp(first, last) - center)
+    };
+    Rect::new(
+        shift(frame.x, frame.width, area.x, area.width),
+        shift(frame.y, frame.height, area.y, area.height),
+        frame.width,
+        frame.height,
+    )
+}
+
+/// The frames a backend has reported with `SurfaceMoved` and not yet seen
+/// come back. The engine answers every report with a description that has
+/// the reported frame; by then the user may have let go of the overlay
+/// somewhere else, or hold it again. Such an answer must not be taken for
+/// a frame from elsewhere and move the window back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReportedFrames {
+    frames: VecDeque<Rect>,
+}
+
+impl ReportedFrames {
+    /// Answers that never came (a failed call, a closed overlay) must not
+    /// pile up.
+    const LIMIT: usize = 8;
+
+    /// Notes a frame as it is reported.
+    pub fn report(&mut self, frame: Rect) {
+        if self.frames.len() == Self::LIMIT {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(frame);
+    }
+
+    /// Whether a description's `frame` is the answer to a report. The
+    /// report and every older one are then settled.
+    pub fn answers(&mut self, frame: Rect) -> bool {
+        match self.frames.iter().position(|reported| *reported == frame) {
+            Some(index) => {
+                self.frames.drain(..=index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forgets all reports: a frame from elsewhere has been applied, and
+    /// the answers still on their way are frames from elsewhere too.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
 }
 
 /// `free`, the frame the pointer asks for, brought to the proportions of
@@ -490,12 +592,12 @@ mod tests {
         let start = Rect::new(1400, 300, 400, 200);
         // Held a quarter in from the left and half way down.
         let drag = Drag::begin(Grip::Move, start, point(1500, 400), &layout, Vec::new());
-        // Still on the first monitor.
+        // Its centre is still on the first monitor.
         assert_eq!(
-            drag.frame_at(point(1900, 400), &layout, FREE),
-            Rect::new(1800, 300, 400, 200)
+            drag.frame_at(point(1800, 400), &layout, FREE),
+            Rect::new(1700, 300, 400, 200)
         );
-        // The pointer is on the 200 % monitor: twice the pixels, and the
+        // Its centre is on the 200 % monitor: twice the pixels, and the
         // pointer still holds the spot a quarter in and half way down.
         let moved = drag.frame_at(point(2000, 400), &layout, FREE);
         assert_eq!(moved, Rect::new(1800, 200, 800, 400));
@@ -609,15 +711,67 @@ mod tests {
         // and grabbed by that end.
         let start = Rect::new(1500, 100, 500, 300);
         let drag = Drag::begin(Grip::Move, start, point(1960, 200), &layout, Vec::new());
-        // Pressed and not moved: nothing changes.
+        // Pressed and not moved, or only nudged: nothing but the place
+        // changes, although the pointer is on the other monitor.
         assert_eq!(drag.frame_at(point(1960, 200), &layout, FREE), start);
-        // Moved over to the monitor the pointer is on: twice the pixels,
-        // the same logical size.
+        assert_eq!(
+            drag.frame_at(point(1961, 201), &layout, FREE),
+            Rect::new(1501, 101, 500, 300)
+        );
+        // Its centre goes over: twice the pixels, the same logical size,
+        // and the pointer holds the same spot.
         let over = drag.frame_at(point(2960, 200), &layout, FREE);
-        assert_eq!((over.width, over.height), (1000, 600));
+        assert_eq!(over, Rect::new(2040, 0, 1000, 600));
         // Pulled back onto the first monitor: the size it had there.
         let back = drag.frame_at(point(1000, 200), &layout, FREE);
-        assert_eq!((back.width, back.height), (500, 300));
+        assert_eq!(back, Rect::new(540, 100, 500, 300));
+        // Right at the seam the overlay waits with its centre on the near
+        // side: grown around the pointer its centre would fall back.
+        let seam = drag.frame_at(point(2140, 200), &layout, FREE);
+        assert_eq!(seam, Rect::new(1669, 100, 500, 300));
+        // Every frame a move gives can begin the next move unchanged.
+        for x in (1900..2400).step_by(7) {
+            let frame = drag.frame_at(point(x, 200), &layout, FREE);
+            let next = Drag::begin(Grip::Move, frame, point(x, 200), &layout, Vec::new());
+            assert_eq!(
+                next.frame_at(point(x + 1, 200), &layout, FREE).size(),
+                frame.size()
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_to_a_report_is_told_from_a_frame_from_elsewhere() {
+        let (a, b, c) = (
+            Rect::new(10, 10, 100, 100),
+            Rect::new(20, 20, 100, 100),
+            Rect::new(30, 30, 100, 100),
+        );
+        let mut reported = ReportedFrames::default();
+        assert!(!reported.answers(a));
+        // Dropped at a, taken again and dropped at b before any answer.
+        reported.report(a);
+        reported.report(b);
+        assert!(reported.answers(a), "the late answer to the first drop");
+        assert!(reported.answers(b));
+        assert!(!reported.answers(b), "an answer settles its report");
+        // An answer settles the older reports with it.
+        reported.report(a);
+        reported.report(b);
+        assert!(reported.answers(b));
+        assert!(!reported.answers(a));
+        // A frame from elsewhere makes the answers on their way frames
+        // from elsewhere too.
+        reported.report(a);
+        assert!(!reported.answers(c));
+        reported.clear();
+        assert!(!reported.answers(a));
+        // Answers that never come do not pile up.
+        for x in 0..20 {
+            reported.report(Rect::new(x, 0, 50, 50));
+        }
+        assert!(!reported.answers(Rect::new(11, 0, 50, 50)));
+        assert!(reported.answers(Rect::new(12, 0, 50, 50)));
     }
 
     #[test]
@@ -773,8 +927,26 @@ mod tests {
             let drag = Drag::begin(Grip::Move, start, pointer, &layout, Vec::new());
             let to = point(2500, to_y);
             let frame = drag.frame_at(to, &layout, FREE);
-            prop_assert_eq!(frame.width, (width * 2).min(FRAME_MAX_SIDE));
-            prop_assert!(frame.contains(to), "{frame:?} does not hold {to:?}");
+            // Sized for the monitor its centre is on.
+            let scale = layout.display_for(frame).expect("a monitor").scale_percent();
+            let sized = if scale == 200 { (width * 2).min(FRAME_MAX_SIDE) } else { width };
+            prop_assert_eq!(frame.width, sized, "{:?} at {} %", frame, scale);
+            // The pointer holds it, unless it waits at a seam with its
+            // centre on the last pixel of the monitor it is on.
+            let home = layout.display_for(frame).expect("a monitor").pixels;
+            let (center_x, center_y) = (
+                i64::from(frame.x) + i64::from(frame.width / 2),
+                i64::from(frame.y) + i64::from(frame.height / 2),
+            );
+            let waits = center_x == i64::from(home.x)
+                || center_x == home.right() - 1
+                || center_y == i64::from(home.y)
+                || center_y == home.bottom() - 1;
+            prop_assert!(frame.contains(to) || waits, "{frame:?} does not hold {to:?}");
+            // Where it is let go, the next move begins with the same size.
+            let next = Drag::begin(Grip::Move, frame, to, &layout, Vec::new());
+            let nudged = next.frame_at(point(to.x, to.y + 1), &layout, FREE);
+            prop_assert_eq!(nudged.size(), frame.size());
         }
     }
 }
