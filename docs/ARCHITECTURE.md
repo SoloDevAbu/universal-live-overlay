@@ -374,7 +374,11 @@ and carried out by each backend.
 - **Freeze keeps a frame.** A frozen overlay must be able to draw its picture again when its
   size or look changes. Windows takes one more frame when the overlay freezes, draws it and
   copies it, because the capture has only two buffers and a frame held back halves its rate.
-  The copy is dropped when the overlay leaves its source. macOS keeps a reference to the
+  The copy is dropped when the overlay leaves its source. A source that stands still sends
+  no frame to take (seen on CI: six requests, none answered), so after 250 ms the overlay
+  stays on the picture it shows, without a copy. If its size or look changes later, it draws
+  the source's current picture, which is newer than the freeze if the source has changed
+  since. macOS keeps a reference to the
   newest frame at the moment the overlay stops, for at most two frozen overlays per source,
   because each one holds a buffer of the capture. A frame that arrived after the overlay
   stopped is never shown in it.

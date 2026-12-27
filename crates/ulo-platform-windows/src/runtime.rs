@@ -366,6 +366,9 @@ struct SurfaceState {
     /// with a lost device and it would stay an empty window, or it has
     /// just been frozen and has no copy yet of the picture to stop on.
     blank: bool,
+    /// The frame owed is the one a freeze stops on. It is only waited for
+    /// briefly: a frame that comes later is newer than the freeze.
+    stopping: bool,
 }
 
 #[derive(Debug)]
@@ -686,7 +689,21 @@ impl Runtime {
             let Some(capture) = session.capture.as_mut() else {
                 continue;
             };
+            if session.fresh_asked > 0 {
+                // The source was asked and sent nothing: it stands still,
+                // and the system only answers when frames were waiting. An
+                // overlay that froze just now stays on the picture it
+                // shows, without a copy of it. A frame that comes later
+                // is not the one it stopped on.
+                for state in surfaces.values_mut() {
+                    if state.session == Some(*id) && state.stopping {
+                        state.stopping = false;
+                        state.blank = false;
+                    }
+                }
+            }
             if session.demand.is_none() && !has_blank(surfaces, *id) {
+                session.fresh_asked = 0;
                 continue;
             }
             match capture.request_fresh_frame() {
@@ -802,6 +819,7 @@ impl Runtime {
                     state.ready = false;
                     state.failing = false;
                     state.blank = false;
+                    state.stopping = false;
                     state.last_present = Some(now);
                     state.frames_presented += 1;
                     state.drawn_scale = look.scale_percent;
@@ -1192,6 +1210,7 @@ impl Runtime {
                 failing: false,
                 last_present: None,
                 blank: false,
+                stopping: false,
             },
         );
         if let Some(state) = self.surfaces.get_mut(&key) {
@@ -1321,16 +1340,25 @@ impl Runtime {
                 // The overlay stops on the source as it is now: it takes
                 // one more frame and keeps a copy of it, so it can draw the
                 // picture again at another size or with another look after
-                // the source has taken its buffer back.
+                // the source has taken its buffer back. A source that
+                // stands still may send none; `renew_stale_sources` then
+                // leaves the overlay on the picture it shows.
                 // An overlay that is not on screen or has no source keeps
                 // what it had: there is no "now" to stop on, and a frame
                 // taken when it comes back would be newer than the freeze.
                 state.still = None;
                 if old.visible && spec.visible && state.session.is_some() {
+                    // One that shows nothing yet goes on waiting for its
+                    // first picture instead.
+                    state.stopping = !state.blank;
                     state.blank = true;
                 }
             } else {
                 state.still = None;
+                if state.stopping {
+                    state.stopping = false;
+                    state.blank = false;
+                }
                 state.pacer.reset();
             }
             wants_frame = true;
@@ -1403,8 +1431,13 @@ impl Runtime {
                     retry_at: Duration::ZERO,
                     replay: true,
                 });
+                return;
             }
-            return;
+            // It froze on a source that stood still and sent no frame to
+            // keep. The only picture to draw again is the source's
+            // current one, which is the same unless the source has
+            // changed since.
+            state.blank = true;
         }
         let session = state.session;
         self.want_fresh_frame(session);

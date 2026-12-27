@@ -339,13 +339,14 @@ fn the_controls_show_under_the_pointer_and_do_what_they_stand_for() {
         |rig| rig.engine.overlay(id).is_ok_and(|info| info.frozen),
     );
     assert!(frozen, "the first control freezes the overlay");
-    let kept = rig.wait_until(PATIENCE, || {}, |rig| rig.probe(id).holds_still);
+    let settled = rig.wait_until(PATIENCE, || {}, |rig| !rig.probe(id).owed_picture);
     assert!(
-        kept,
-        "and the overlay keeps the picture it stopped on: {:?}, {:?}",
+        settled,
+        "and the overlay stays on the picture it shows: {:?}, {:?}",
         rig.probe(id),
         rig.stats()
     );
+    assert!(rig.shows(id, SOURCE_COLOR));
     assert_eq!(rig.probe(id).frame, FRAME, "a control does not move it");
 
     // The controls go while the overlay is dragged and come back after.
