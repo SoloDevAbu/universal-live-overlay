@@ -10,3 +10,26 @@ pub type Backend = ulo_platform_macos::MacBackend;
 pub fn create_backend(events: EventSink) -> Backend {
     Backend::new(events)
 }
+
+/// Where the pointer is.
+///
+/// Tauri reports it as global points multiplied by the primary display's
+/// scale, so the points are recovered. The answer is given in points, not
+/// in desktop pixels: with displays of different scaling the pixel
+/// rectangles of two displays can overlap, and a pixel position would then
+/// also be inside an overlay frame on the other display.
+pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::actions::Pointer> {
+    let position = app.cursor_position().ok()?;
+    let scale = app.primary_monitor().ok()??.scale_factor();
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    Some(crate::actions::Pointer::new(
+        ulo_platform_macos::frames_under_global_point(position.x / scale, position.y / scale),
+    ))
+}
+
+/// Hotkeys are registered by physical key on macOS; the layout plays no part.
+pub fn layout_virtual_key(_scan_code: u32) -> Option<u32> {
+    None
+}

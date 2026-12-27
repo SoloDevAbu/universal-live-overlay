@@ -17,6 +17,8 @@ import type { OverlayPatch } from "./bindings/OverlayPatch";
 import type { PermissionState } from "./bindings/PermissionState";
 import type { Settings } from "./bindings/Settings";
 import type { SettingsPatch } from "./bindings/SettingsPatch";
+import type { ShortcutInfo } from "./bindings/ShortcutInfo";
+import type { ShortcutStatus } from "./bindings/ShortcutStatus";
 import type { SourceList } from "./bindings/SourceList";
 import type { StorageStatus } from "./bindings/StorageStatus";
 
@@ -155,4 +157,68 @@ export function getPrivacyMode(): Promise<boolean> {
 /** Switches privacy mode. Resolves to what it is then. */
 export function setPrivacyMode(on: boolean): Promise<boolean> {
   return invoke<boolean>("privacy_mode_set", { on });
+}
+
+// Keyboard shortcuts and emergency recovery (Phase 7).
+
+export type { ShortcutInfo, ShortcutStatus };
+
+/**
+ * Every action with its shortcut, the global ones first, and whether the
+ * system accepted it. Later changes arrive as "shortcuts:changed".
+ */
+export function listShortcuts(): Promise<ShortcutInfo[]> {
+  return invoke<ShortcutInfo[]>("shortcuts_list");
+}
+
+/**
+ * Gives `action` the combination `accelerator` (spelled like
+ * "Ctrl+Alt+Shift+H", see lib/shortcut.ts), or no shortcut with `null`.
+ * Resolves with every shortcut. Rejects, changing nothing, with
+ * `shortcutTaken` when another action has the combination and `takeOver` is
+ * not set (always when that action is emergency recovery),
+ * `shortcutUnavailable` when the system refuses it, usually because another
+ * program has it, `invalidInput` for a combination that cannot be a global
+ * shortcut or an attempt to remove the emergency shortcut, and `notFound`
+ * for an overlay that is gone.
+ */
+export function setShortcut(
+  action: string,
+  accelerator: string | null,
+  takeOver = false,
+): Promise<ShortcutInfo[]> {
+  return invoke<ShortcutInfo[]>("shortcut_set", { action, accelerator, takeOver });
+}
+
+/**
+ * Puts one action back to its default shortcut; an overlay then has none.
+ * Rejects with `shortcutTaken` when another action uses that default now.
+ */
+export function resetShortcut(action: string): Promise<ShortcutInfo[]> {
+  return invoke<ShortcutInfo[]>("shortcut_reset", { action });
+}
+
+/** Puts every action back to its default and removes the shortcuts of single overlays. */
+export function resetAllShortcuts(): Promise<ShortcutInfo[]> {
+  return invoke<ShortcutInfo[]>("shortcuts_reset_all");
+}
+
+/**
+ * Emergency recovery from a button: turns click-through off everywhere and
+ * hides every overlay. Resolves at once; the result arrives as
+ * "overlays:changed". The emergency shortcut and the tray menu do the same
+ * without this window.
+ */
+export function emergencyRecover(): Promise<void> {
+  return invoke<void>("overlays_emergency_recover");
+}
+
+/**
+ * Tells the native side that the shortcut editor waits for keys (or stopped
+ * waiting). A combination the app has registered never reaches this window,
+ * so while recording it arrives as "shortcuts:recorded" and its action does
+ * not run. Recording ends by itself after a minute; ask again to keep it.
+ */
+export function setShortcutRecording(active: boolean): Promise<void> {
+  return invoke<void>("shortcuts_set_recording", { active });
 }

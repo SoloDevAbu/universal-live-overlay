@@ -14,6 +14,7 @@ pub mod look;
 pub mod refresh;
 pub mod settings;
 pub mod shadow;
+pub mod shortcuts;
 pub mod snap;
 pub mod view;
 

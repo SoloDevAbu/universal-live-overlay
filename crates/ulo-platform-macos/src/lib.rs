@@ -38,6 +38,7 @@ pub use activity::LiveActivity;
 pub use backend::{
     BackendDiagnostics, MacBackend, MacBackendOptions, MacSession, MacSurface, SurfaceProbe,
 };
+pub use desktop::frames_under_global_point;
 pub use error::MacError;
 pub use frame::{Frame, Surface, host_time_now};
 pub use gpu::GpuContext;

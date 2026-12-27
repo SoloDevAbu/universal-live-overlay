@@ -280,6 +280,20 @@ impl Desktop {
             })
     }
 
+    /// Whether a position in global points is inside `frame`, which is in
+    /// desktop pixels. Compared in points, where the frame is put the way
+    /// [`Self::to_appkit`] puts its window.
+    pub(crate) fn frame_contains_point(&self, frame: Rect, point: (f64, f64)) -> bool {
+        let (logical, _) = self.layout.to_logical(frame);
+        PointRect {
+            x: logical.x,
+            y: logical.y,
+            width: logical.width,
+            height: logical.height,
+        }
+        .contains(point)
+    }
+
     /// Scale of the display a rectangle in global points is on.
     pub(crate) fn scale_at(&self, rect: PointRect) -> f64 {
         self.display_at_point(rect.center())
@@ -350,6 +364,15 @@ fn scale_of(mode_pixels: (usize, usize), points: (f64, f64)) -> f64 {
     }
 }
 
+/// Which overlay frames a position in global points (origin at the top-left
+/// corner of the primary display) is inside, on the displays as they are
+/// now. For the pointer: the frames are in desktop pixels, and with displays
+/// of different scaling only a comparison in points tells two displays apart.
+pub fn frames_under_global_point(x: f64, y: f64) -> impl Fn(Rect) -> bool + Send + Sync + 'static {
+    let desktop = Desktop::current();
+    move |frame| desktop.frame_contains_point(frame, (x, y))
+}
+
 /// Whether a display is still connected. A display that sleeps, or mirrors
 /// another, is connected: its capture pauses and comes back.
 pub(crate) fn display_is_connected(id: u32) -> bool {
@@ -405,6 +428,31 @@ mod tests {
         let (appkit, scale) = desktop.to_appkit(Rect::new(100, 50, 640, 360));
         assert_eq!(appkit, points(100.0, 670.0, 640.0, 360.0));
         assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn the_pointer_is_matched_to_frames_on_its_own_display() {
+        // A Retina primary display and an unscaled one to its right.
+        let desktop = Desktop::from_point_rects(&[
+            (1, points(0.0, 0.0, 1512.0, 982.0), 2.0),
+            (2, points(1512.0, 0.0, 1920.0, 1080.0), 1.0),
+        ]);
+        let on_primary = desktop.to_pixels(points(800.0, 100.0, 300.0, 200.0));
+        assert_eq!(on_primary, Rect::new(1600, 200, 600, 400));
+        assert!(desktop.frame_contains_point(on_primary, (800.0, 100.0)));
+        assert!(desktop.frame_contains_point(on_primary, (1099.5, 299.5)));
+        assert!(!desktop.frame_contains_point(on_primary, (1100.0, 300.0)));
+        // A place on the second display is not over it.
+        assert!(!desktop.frame_contains_point(on_primary, (1700.0, 300.0)));
+
+        // The second display's pixels begin where the primary's end, so a
+        // frame on it has pixel coordinates of its own.
+        let on_second = desktop.to_pixels(points(3100.0, 290.0, 20.0, 20.0));
+        assert_eq!(on_second.size(), Size::new(20, 20));
+        assert!(i64::from(on_second.x) >= 3024);
+        assert!(desktop.frame_contains_point(on_second, (3110.0, 300.0)));
+        assert!(!desktop.frame_contains_point(on_second, (1555.0, 150.0)));
+        assert!(!desktop.frame_contains_point(on_primary, (3110.0, 300.0)));
     }
 
     #[test]
