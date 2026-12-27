@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -16,13 +18,29 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{IInspectable, Interface, factory};
+use windows::core::{IInspectable, Interface, factory, h};
 
 use crate::error::{Context, PlatformError, Result, classify};
 use crate::event::WakeEvent;
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::GpuDevice;
 use crate::time::QpcTime;
+
+/// Whether this Windows build says which parts of a captured frame changed
+/// (Windows 11 24H2 and later).
+pub fn reports_changed_regions() -> bool {
+    static REPORTED: OnceLock<bool> = OnceLock::new();
+    *REPORTED.get_or_init(|| {
+        ApiInformation::IsPropertyPresent(
+            h!("Windows.Graphics.Capture.GraphicsCaptureSession"),
+            h!("DirtyRegionMode"),
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// A part of a frame, in pixels of the frame: left, top, width, height.
+pub type ChangedRegion = [i32; 4];
 
 /// Buffers in the frame pool. One is being drawn while the system fills the
 /// other. More would only add memory and latency.
@@ -98,6 +116,9 @@ pub struct WgcSession {
     closed: Arc<AtomicBool>,
     frame_token: i64,
     closed_token: i64,
+    /// What changed between the frame before the last one handed out and
+    /// that one. `None` when the system did not say.
+    changed: Option<Vec<ChangedRegion>>,
 }
 
 impl WgcSession {
@@ -187,6 +208,11 @@ impl WgcSession {
         // without them, so a failure here is not an error.
         let _ = session.SetIsCursorCaptureEnabled(options.cursor);
         let _ = session.SetIsBorderRequired(options.border);
+        if reports_changed_regions() {
+            // The whole frame is still rendered; the system only adds what
+            // changed in it.
+            let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
+        }
         if let Err(error) = session.StartCapture() {
             let _ = session.Close();
             return Err(classify("start capture", error));
@@ -203,7 +229,15 @@ impl WgcSession {
             closed,
             frame_token,
             closed_token,
+            changed: None,
         })
+    }
+
+    /// What changed in the frame last handed out, compared with the one
+    /// handed out before it. `None` when the system did not say, which is
+    /// always the case before Windows 11 24H2. Can be asked once per frame.
+    pub(crate) fn take_changed(&mut self) -> Option<Vec<ChangedRegion>> {
+        self.changed.take()
     }
 
     /// Whether a frame has arrived since this was last asked. Lets a thread
@@ -256,11 +290,22 @@ impl WgcSession {
         size_of_pool(self.pool_size)
     }
 
-    fn newest_capture_frame(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+    fn newest_capture_frame(&mut self) -> Result<Option<Direct3D11CaptureFrame>> {
         let mut newest: Option<Direct3D11CaptureFrame> = None;
+        // Frames that are passed over changed something too: what changed
+        // since the frame handed out last is the sum over all of them.
+        let mut changed = reports_changed_regions().then(Vec::new);
         loop {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
+                    match (changed.as_mut(), frame.DirtyRegions()) {
+                        (Some(changed), Ok(regions)) => changed.extend(
+                            regions
+                                .into_iter()
+                                .map(|region| [region.X, region.Y, region.Width, region.Height]),
+                        ),
+                        _ => changed = None,
+                    }
                     if let Some(stale) = newest.replace(frame) {
                         let _ = stale.Close();
                     }
@@ -268,11 +313,15 @@ impl WgcSession {
                 // An empty pool is reported as an error that carries the
                 // success code. Anything else is a real failure, such as a
                 // removed graphics device, and must not look like "no frame".
-                Err(error) if error.code().is_ok() => return Ok(newest),
+                Err(error) if error.code().is_ok() => {
+                    self.changed = if newest.is_some() { changed } else { None };
+                    return Ok(newest);
+                }
                 Err(error) => {
                     if let Some(frame) = newest {
                         let _ = frame.Close();
                     }
+                    self.changed = None;
                     return Err(classify("get captured frame", error));
                 }
             }

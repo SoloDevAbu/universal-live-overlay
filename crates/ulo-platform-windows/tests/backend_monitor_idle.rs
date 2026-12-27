@@ -16,7 +16,7 @@ use support::next_frame_within;
 use support::rig::{PATIENCE, Rig, capture_available};
 use ulo_core::engine::{CaptureTarget, CreateOverlay};
 use ulo_core::{Rect, RefreshRate};
-use ulo_platform_windows::capture::primary_monitor;
+use ulo_platform_windows::capture::{primary_monitor, reports_changed_regions};
 use ulo_platform_windows::{AdapterPreference, CaptureOptions, GpuDevice, WgcSession};
 
 const WINDOW: Duration = Duration::from_secs(2);
@@ -49,6 +49,15 @@ fn an_overlay_of_a_still_monitor_does_not_feed_itself() {
     if !capture_available() {
         return;
     }
+    if !reports_changed_regions() {
+        // Before Windows 11 24H2 the system does not say what changed in a
+        // frame, and the overlay cannot tell its own frames from the rest.
+        let _ = writeln!(
+            std::io::stdout(),
+            "SKIPPED: this Windows does not report changed regions"
+        );
+        return;
+    }
     let alone = frames_of_the_desktop_alone();
 
     let mut rig = Rig::new();
@@ -71,10 +80,11 @@ fn an_overlay_of_a_still_monitor_does_not_feed_itself() {
     let before = rig.stats().frames_fetched;
     rig.run_for(WINDOW, || {});
     let fetched = rig.stats().frames_fetched - before;
+    let ignored = rig.stats().frames_ignored;
     let _ = writeln!(
         std::io::stdout(),
         "monitor overlay on a still desktop, {WINDOW:?}: {fetched} frames fetched, \
-         {alone} frames from the desktop alone"
+         {alone} frames from the desktop alone, {ignored} ignored as the overlay's own"
     );
     // A loop would run at the refresh rate: about 100 frames or more here.
     assert!(

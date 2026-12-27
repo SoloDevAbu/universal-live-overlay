@@ -40,7 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::h;
 
-use crate::capture::{CaptureOptions, CaptureTarget, WgcSession, is_capture_supported};
+use crate::capture::{
+    CaptureOptions, CaptureTarget, ChangedRegion, WgcSession, is_capture_supported,
+};
 use crate::diagnostics::{Image, read_texture};
 use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
@@ -67,6 +69,13 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(50);
 /// How long to wait before asking again after the source could not be made
 /// to deliver a current frame.
 const FRESH_FRAME_RETRY: Duration = Duration::from_secs(1);
+/// How long after an overlay presented a frame a change of the screen at
+/// its place is taken for that frame becoming visible. A present reaches
+/// the screen within a few refreshes.
+const OWN_PRESENT_WINDOW: Duration = Duration::from_millis(250);
+/// How long a monitor capture hands on every frame after it was started or
+/// asked for a current frame, whatever the frame says has changed.
+const ACCEPT_ALL_FOR: Duration = Duration::from_millis(300);
 /// How long a pooled window may take to finish showing its last frame
 /// before it is given up for a new one. A few refreshes.
 const REUSE_WAIT: Duration = Duration::from_millis(100);
@@ -191,6 +200,9 @@ pub struct BackendStats {
     pub surfaces_destroyed: u64,
     /// Frames taken from capture sessions.
     pub frames_fetched: u64,
+    /// Frames of a monitor not handed on, because all that changed in them
+    /// was an overlay showing its own last frame.
+    pub frames_ignored: u64,
     /// Frames drawn and handed to the compositor, over all overlays.
     pub frames_presented: u64,
     /// How often the graphics device was rebuilt.
@@ -280,6 +292,8 @@ struct SurfaceState {
     frames_presented: u64,
     /// A draw failed and the failure has been logged.
     failing: bool,
+    /// When the overlay last presented a frame.
+    last_present: Option<Duration>,
     /// The picture went with a lost device. Such an overlay takes one frame
     /// even while frozen, or it would stay an empty window.
     blank: bool,
@@ -297,6 +311,10 @@ struct SessionState {
     fresh_due: Option<Duration>,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
+    /// For a monitor: where its top left corner is on the desktop.
+    origin: Option<(i32, i32)>,
+    /// Until then every frame is handed on, see [`ACCEPT_ALL_FOR`].
+    accept_all_until: Duration,
     /// The frames in the pool are from before the session was last without
     /// demand, and the source could not be asked for a current one yet.
     /// None of them is handed out; the loop keeps asking.
@@ -481,6 +499,7 @@ impl Runtime {
     /// Fetches the newest frame of every session that has one and somebody
     /// to show it to, and hands it to the overlays connected to the session.
     fn take_frames(&mut self) {
+        let now = self.now();
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for id in ids {
             let Some(session) = self.sessions.get_mut(&id) else {
@@ -517,6 +536,19 @@ impl Runtime {
                 }
             };
             self.stats.frames_fetched += 1;
+            // An overlay on the monitor it shows makes the system compose
+            // that monitor again with every frame it presents, and the
+            // capture reports that as a new frame although the overlay is
+            // not in it. Handing such a frame on would make the overlay
+            // present again, and a still screen would be redrawn for ever.
+            let changed = capture.take_changed();
+            if let Some(origin) = session.origin
+                && now >= session.accept_all_until
+                && only_own_presents(changed.as_deref(), origin, &self.surfaces, now)
+            {
+                self.stats.frames_ignored += 1;
+                continue;
+            }
             session.fresh_due = None;
             let size = Size::new(frame.content_size.width, frame.content_size.height);
             if size != session.source_size {
@@ -563,6 +595,7 @@ impl Runtime {
             }
             match capture.request_fresh_frame() {
                 Ok(()) => {
+                    session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
                     forget_textures(surfaces, *id);
@@ -658,6 +691,7 @@ impl Runtime {
                     state.ready = false;
                     state.failing = false;
                     state.blank = false;
+                    state.last_present = Some(now);
                     state.frames_presented += 1;
                     stats.frames_presented += 1;
                     if let Some(recorder) = recorder {
@@ -773,6 +807,13 @@ impl Runtime {
             }
         };
         self.stats.sessions_started += 1;
+        let origin = match key.target {
+            SourceTarget::Monitor { id } => {
+                sources::monitor_info(id).map(|monitor| (monitor.bounds.x, monitor.bounds.y))
+            }
+            SourceTarget::Window { .. } => None,
+        };
+        let accept_all_until = self.now() + ACCEPT_ALL_FOR;
         capture.set_min_update_interval(update_interval(tuning.demand));
         let size = capture.source_size();
         let size = Size::new(size.width, size.height);
@@ -787,6 +828,8 @@ impl Runtime {
                 ended: Arc::clone(&ended),
                 fresh_due: None,
                 renew_failing: false,
+                origin,
+                accept_all_until,
                 stale: false,
             },
         );
@@ -825,6 +868,7 @@ impl Runtime {
             // overlay stopped looking. The source must send what it shows now.
             match capture.request_fresh_frame() {
                 Ok(()) => {
+                    session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.fresh_due = None;
                     session.renew_failing = false;
                     session.stale = false;
@@ -1009,6 +1053,7 @@ impl Runtime {
                 ready: false,
                 frames_presented: 0,
                 failing: false,
+                last_present: None,
                 blank: false,
             },
         );
@@ -1383,6 +1428,50 @@ fn forget_textures(surfaces: &mut BTreeMap<u32, SurfaceState>, session: SessionI
     }
 }
 
+/// Whether everything that changed in a frame of a monitor is an overlay's
+/// own last frame becoming visible: every changed part lies inside a visible
+/// overlay that presented a moment ago. `false` whenever the system did not
+/// say what changed, or says nothing did.
+fn only_own_presents(
+    changed: Option<&[ChangedRegion]>,
+    origin: (i32, i32),
+    surfaces: &BTreeMap<u32, SurfaceState>,
+    now: Duration,
+) -> bool {
+    let Some(changed) = changed.filter(|changed| !changed.is_empty()) else {
+        return false;
+    };
+    let presenting: Vec<Rect> = surfaces
+        .values()
+        .filter(|state| {
+            state.spec.visible
+                && state
+                    .last_present
+                    .is_some_and(|at| now.saturating_sub(at) <= OWN_PRESENT_WINDOW)
+        })
+        .map(|state| state.spec.frame)
+        .collect();
+    changed.iter().all(|region| {
+        presenting
+            .iter()
+            .any(|frame| inside(*region, origin, *frame))
+    })
+}
+
+/// Whether `region` of a monitor at `origin` lies inside `frame`, which is
+/// in desktop pixels.
+fn inside(region: ChangedRegion, origin: (i32, i32), frame: Rect) -> bool {
+    let [x, y, width, height] = region.map(i64::from);
+    let (left, top) = (x + i64::from(origin.0), y + i64::from(origin.1));
+    let (frame_left, frame_top) = (i64::from(frame.x), i64::from(frame.y));
+    width > 0
+        && height > 0
+        && left >= frame_left
+        && top >= frame_top
+        && left + width <= frame_left + i64::from(frame.width)
+        && top + height <= frame_top + i64::from(frame.height)
+}
+
 /// Whether a visible overlay of the session lost its picture with a device.
 fn has_blank(surfaces: &BTreeMap<u32, SurfaceState>, session: SessionId) -> bool {
     surfaces
@@ -1458,6 +1547,18 @@ mod tests {
         let interval = update_interval(Some(RefreshRate::Fps30)).expect("a limit");
         assert!(interval < RefreshRate::Fps30.frame_interval());
         assert!(interval > RefreshRate::Fps60.frame_interval());
+    }
+
+    #[test]
+    fn a_changed_part_counts_as_an_overlays_own_only_inside_its_window() {
+        // A monitor left of the primary one: its pixels start at -1920.
+        let origin = (-1920, 0);
+        let frame = Rect::new(-1900, 20, 200, 150);
+        assert!(inside([20, 20, 200, 150], origin, frame));
+        assert!(inside([30, 40, 10, 10], origin, frame));
+        assert!(!inside([19, 20, 200, 150], origin, frame));
+        assert!(!inside([20, 20, 201, 150], origin, frame));
+        assert!(!inside([20, 20, 0, 0], origin, frame));
     }
 
     #[test]

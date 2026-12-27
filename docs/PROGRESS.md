@@ -55,8 +55,9 @@ One short entry per phase, newest first. Details are in the pull requests.
   already do, as `#[tauri::command(async)]`).
 - Phases 12 and 13: all numbers above are from software rendering. Open on real hardware: GPU
   memory, whether `MinUpdateInterval` lowers capture cost for slow overlays, more than about
-  60 overlays drawing at once (past that the loop falls back to polling), and a real device loss (only a
-  simulated one is tested).
+  60 overlays drawing at once (past that the loop falls back to polling), and a real device
+  loss (only a simulated one is tested).
+
 ## Phase 4M: macOS capture engine (done)
 
 - `ulo_platform_macos::MacBackend` implements the Phase 4C contract, and the macOS app now
