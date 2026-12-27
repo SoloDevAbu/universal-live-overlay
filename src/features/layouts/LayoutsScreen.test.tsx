@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { useLayoutsStore } from "@/stores/layouts";
 import { useOverlaysStore } from "@/stores/overlays";
-import { makeLayout, makeOverlay, mockAppInfo, renderApp } from "@/test/render";
+import { makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "@/test/render";
 
 const names = () => useLayoutsStore.getState().layouts.map((layout) => layout.name);
 
@@ -17,7 +17,7 @@ describe("Saved layouts", () => {
 
   it("saves the current overlays under a name", async () => {
     mockAppInfo();
-    useOverlaysStore.setState({ overlays: [makeOverlay({ id: "a" }), makeOverlay({ id: "b" })] });
+    useOverlaysStore.setState({ overlays: [makeOverlayInfo("One", 1), makeOverlayInfo("Two", 2)] });
     const { user } = renderApp("/layouts");
 
     await user.click(screen.getByRole("button", { name: "Save current layout" }));
@@ -39,7 +39,7 @@ describe("Saved layouts", () => {
 
   it("asks for a name instead of saving an empty one", async () => {
     mockAppInfo();
-    useOverlaysStore.setState({ overlays: [makeOverlay()] });
+    useOverlaysStore.setState({ overlays: [makeOverlayInfo()] });
     const { user } = renderApp("/layouts");
     await user.click(screen.getByRole("button", { name: "Save current layout" }));
 

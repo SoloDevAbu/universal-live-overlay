@@ -15,8 +15,9 @@ minutes that still run every test that matters.
 
 - **Nothing is validated twice.** `ci.yml` does not run on `main`. What passed on the pull
   request is not run again after the merge.
-- **Jobs run only for what changed.** A change to the frontend does not compile Rust, and a
-  documentation-only pull request runs no build at all.
+- **Jobs run only for what changed.** A documentation-only pull request runs no build at all.
+  A change to the frontend alone runs the Frontend job and the Windows leg of the desktop job
+  with only the end-to-end test in it (no lints, Rust tests, benchmarks or macOS).
 - **One Rust compile per system.** The workspace is compiled only on Windows x64 and macOS
   ARM64, the systems the app ships on. Lints and tests share that compile. The Linux jobs do
   only cheap checks: formatting, license policy and the frontend.
@@ -60,6 +61,27 @@ Hosted runners are shared virtual machines without a real GPU, so tolerances are
 check catches a cost that doubles, not one that grows by a few percent. To refresh a baseline,
 copy the report from the step's log (see `crates/ulo-bench/baselines/README.md`).
 
+## End-to-end test
+
+`scripts/e2e-smoke.mjs` starts the real app on the Windows runner and walks the main flow
+against the real capture engine: list the sources, preview a monitor, create an overlay,
+freeze, hide and remove it, and check that a setting survives a reload. It runs as steps of
+the Windows desktop leg, so the app is not compiled a second time, and costs about a minute.
+
+- The script speaks the WebDriver protocol to Microsoft Edge WebDriver directly. On Windows
+  the Tauri WebDriver (`tauri-driver`) only forwards to that driver, and leaving it out saves
+  compiling it on every run. The test build has the webview's debugging port compiled in
+  (`TAURI_CONFIG` from `node scripts/e2e-smoke.mjs --tauri-config`; the
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` variable is not applied next to the app's own arguments).
+  The script starts the app and the driver attaches to that port. The driver has to match the WebView2 runtime; the script uses the
+  runner's own when it does and downloads the matching one otherwise.
+- The debug build loads its interface from `localhost:1420`, where the script serves the
+  production bundle, built into `e2e-dist` so that `dist` (and with it the Rust build) is untouched.
+- Screenshots of the window and of the whole desktop are kept as the `e2e-screenshots`
+  artifact of the run, also when the test fails.
+- macOS has no WebDriver for its webview. Its flows are covered by the command tests in
+  `src-tauri/src/ipc_tests.rs` and the engine tests on the CI Mac.
+
 ## Adding to CI
 
 Put a new check into the existing job that already has the right build, instead of adding a
@@ -69,5 +91,7 @@ job that repeats setup. Benchmarks and installer builds get their own path filte
 
 - The `env:` blocks and the `shared-key` of the Rust cache must be identical in `ci.yml` and
   `cache-seed.yml`. The cache key is derived from them, and a mismatch silently means cold builds.
+- No job-level variable in `ci.yml` may start with `RUST` or `CARGO` unless `cache-seed.yml`
+  has the same one: rust-cache hashes those into its key too.
 - Third-party actions are pinned to a full commit, with the version in a comment. Update the
   commit and the comment together.

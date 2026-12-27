@@ -216,7 +216,9 @@ describe("native events", () => {
     answer([makeOverlayInfo("Older"), makeOverlayInfo("Older too")]);
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(useOverlaysStore.getState().overlays.map((overlay) => overlay.name)).toEqual(["Newer"]);
+    expect(useOverlaysStore.getState().overlays.map((overlay) => overlay.config.name)).toEqual([
+      "Newer",
+    ]);
   });
 });
 

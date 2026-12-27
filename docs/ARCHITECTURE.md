@@ -69,11 +69,28 @@ src/
 - **Rust to frontend.** Rust owns the truth and emits a small event when it changes.
   `ipc/events.ts` lists every event with its payload type; a store subscribes once (in
   `app/AppProviders.tsx`) and replaces its copy. Components never listen to events.
-- **Before the engine exists.** `ipc/models.ts` holds draft types for overlays, layouts and
-  settings, and the stores change local state. Each draft type is replaced by its generated
-  binding, and each local action by an IPC command, in the phase that provides the Rust side.
-  Opening the dev server with `?demo` fills the stores with sample data; that code is not
-  part of a release build.
+- **Commands fail in the store.** A store action that asks the native side catches the
+  failure, tells the user with a toast worded by `lib/errors.ts` (by error code, never with a
+  window title) and resolves with whether it worked. What is shown always comes back from the
+  native side: overlays through `overlays:changed`, settings as the answer of the command.
+- **Settings** are owned by the database. A change shows at once and is then saved; only the
+  answer to the newest request may replace what is shown, so a dragged slider does not jump.
+  The appearance alone is also kept in the webview, as a hint for the first paint.
+- **Sources** are asked for when the capture screen opens and on Refresh. There is no event
+  for a changed source list.
+- **The capture preview is a native overlay.** `features/capture/useNativePreview.ts` creates
+  an ordinary click-through overlay and keeps its frame over the preview box (window position
+  from `ipc/window.ts`, times the display scale). `PreviewController` works towards the newest
+  wish with one engine call at a time. The preview is hidden while the main window is in the
+  background, closed when the screen is left, and left out of every list of the user's
+  overlays: read overlays with `useOverlayList()`, not `store.overlays`.
+- **Database status.** `app/StorageNotice.tsx` shows a replaced database in a dialog and calls
+  `storage_acknowledge_recovery` only when the user has answered it; a database that cannot be
+  used stays visible as a banner for the session.
+- **Without the native side.** `dev/fakeBackend.ts` answers every command from memory and
+  emits the same events. Tests use it through `mockBackend()` in `test/render.tsx`, and the
+  dev server uses it when opened with `?demo`. It is not part of a release build.
+  `ipc/models.ts` now only holds the draft of a saved layout, which Phase 8 replaces.
 - **Focus.** After navigation, focus moves to the screen's heading. A dialog returns focus to
   the control that opened it. `Ctrl` / `Cmd` + `1` to `6` opens the screens.
 

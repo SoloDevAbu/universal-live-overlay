@@ -5,11 +5,12 @@ import {
   OverlayStateBadge,
   SOURCE_KIND_ICONS,
   SOURCE_KIND_LABELS,
+  type SourceKind,
+  sourceKindOf,
 } from "@/features/overlays/presentation";
-import type { SourceKind } from "@/ipc/models";
 import { formatDate, overlayCountText } from "@/lib/format";
 import { useLayoutsStore } from "@/stores/layouts";
-import { useOverlaysStore } from "@/stores/overlays";
+import { useOverlayList } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 
 const QUICK_CAPTURES: ReadonlyArray<{ kind: SourceKind; title: string; description: string }> = [
@@ -22,7 +23,7 @@ const RECENT_LAYOUTS = 3;
 const VISIBLE_OVERLAYS = 5;
 
 export function HomeScreen() {
-  const overlays = useOverlaysStore((store) => store.overlays);
+  const overlays = useOverlayList();
   const layouts = useLayoutsStore((store) => store.layouts);
 
   return (
@@ -78,13 +79,14 @@ export function HomeScreen() {
           <>
             <List label="Active overlays">
               {overlays.slice(0, VISIBLE_OVERLAYS).map((overlay) => {
-                const Icon = SOURCE_KIND_ICONS[overlay.sourceKind];
+                const kind = sourceKindOf(overlay.config);
+                const Icon = SOURCE_KIND_ICONS[kind];
                 return (
                   <ListItem
                     key={overlay.id}
                     leading={<Icon className="size-4" aria-hidden="true" />}
-                    title={overlay.name}
-                    description={SOURCE_KIND_LABELS[overlay.sourceKind]}
+                    title={overlay.config.name}
+                    description={SOURCE_KIND_LABELS[kind]}
                     actions={<OverlayStateBadge state={overlay.state} />}
                   />
                 );

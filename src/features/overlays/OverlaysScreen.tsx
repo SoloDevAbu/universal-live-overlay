@@ -1,6 +1,6 @@
 import { Copy, Eye, EyeOff, Layers, Play, Snowflake, Trash2, TriangleAlert } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   Button,
@@ -13,40 +13,48 @@ import {
   Switch,
   TextField,
 } from "@/components/ui";
-import { type Overlay, REFRESH_RATE_LABELS, type RefreshRate } from "@/ipc/models";
+import type { OverlayId, OverlayInfo, OverlayPatch } from "@/ipc/commands";
 import { cn } from "@/lib/cn";
-import { useOverlaysStore } from "@/stores/overlays";
+import { latestOnly } from "@/lib/latestOnly";
+import { useAppInfoStore } from "@/stores/appInfo";
+import { useCaptureStore } from "@/stores/capture";
+import { OVERLAY_NAME_MAX_LENGTH, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
-import { OverlayStateBadge, SOURCE_KIND_ICONS, SOURCE_KIND_LABELS } from "./presentation";
+import {
+  lostReasonText,
+  OverlayStateBadge,
+  REFRESH_RATE_OPTIONS,
+  SOURCE_KIND_ICONS,
+  SOURCE_KIND_LABELS,
+  sourceKindOf,
+  sourceText,
+  WINDOWS_EXCLUSION_NOTE,
+} from "./presentation";
 
-const REFRESH_RATE_OPTIONS = (Object.keys(REFRESH_RATE_LABELS) as RefreshRate[]).map((value) => ({
-  value,
-  label: REFRESH_RATE_LABELS[value],
-}));
-
-export const OVERLAY_NAME_MAX_LENGTH = 60;
 const MIN_OPACITY = 10;
 
 export function OverlaysScreen() {
-  const overlays = useOverlaysStore((store) => store.overlays);
-  const [chosenId, setChosenId] = useState<string>();
+  const overlays = useOverlayList();
+  const [chosenId, setChosenId] = useState<OverlayId>();
   // The chosen overlay can disappear (removed here, or closed elsewhere): fall back to the first.
   const selected = overlays.find((overlay) => overlay.id === chosenId) ?? overlays[0];
   const tabListRef = useRef<HTMLDivElement>(null);
-  const focusAfterSelect = useRef<string>(undefined);
+  const focusAfterSelect = useRef<OverlayId>(undefined);
   const selectedId = selected?.id;
+
+  useEffect(() => {
+    void useCaptureStore.getState().loadStatus();
+  }, []);
 
   // Selecting a new overlay replaces the details panel, and with it the button
   // that was pressed. Focus goes to the new overlay's tab so it is not lost.
   useEffect(() => {
-    if (!selectedId || focusAfterSelect.current !== selectedId) return;
+    if (selectedId === undefined || focusAfterSelect.current !== selectedId) return;
     focusAfterSelect.current = undefined;
-    tabListRef.current
-      ?.querySelector<HTMLElement>(`[data-overlay-id="${CSS.escape(selectedId)}"]`)
-      ?.focus();
+    tabListRef.current?.querySelector<HTMLElement>(`[data-overlay-id="${selectedId}"]`)?.focus();
   }, [selectedId]);
 
-  function selectAndFocus(id: string) {
+  function selectAndFocus(id: OverlayId) {
     focusAfterSelect.current = id;
     setChosenId(id);
   }
@@ -80,17 +88,18 @@ export function OverlaysScreen() {
       />
       <Tabs.Root
         orientation="vertical"
-        value={selected.id}
-        onValueChange={setChosenId}
+        value={String(selected.id)}
+        onValueChange={(value) => setChosenId(Number(value))}
         className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-start gap-5"
       >
         <Tabs.List ref={tabListRef} aria-label="Overlays" className="flex flex-col gap-1.5">
           {overlays.map((overlay) => {
-            const Icon = SOURCE_KIND_ICONS[overlay.sourceKind];
+            const kind = sourceKindOf(overlay.config);
+            const Icon = SOURCE_KIND_ICONS[kind];
             return (
               <Tabs.Trigger
                 key={overlay.id}
-                value={overlay.id}
+                value={String(overlay.id)}
                 data-overlay-id={overlay.id}
                 className={cn(
                   "flex items-center gap-3 rounded-lg border border-border bg-surface px-3 py-2.5 text-left transition-colors",
@@ -99,9 +108,9 @@ export function OverlaysScreen() {
               >
                 <Icon className="size-4 shrink-0 text-muted" aria-hidden="true" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">{overlay.name}</span>
+                  <span className="block truncate font-medium">{overlay.config.name}</span>
                   <span className="block truncate text-muted text-xs">
-                    {SOURCE_KIND_LABELS[overlay.sourceKind]}
+                    {SOURCE_KIND_LABELS[kind]}
                   </span>
                 </span>
                 <OverlayStateBadge state={overlay.state} />
@@ -109,7 +118,7 @@ export function OverlaysScreen() {
             );
           })}
         </Tabs.List>
-        <Tabs.Content value={selected.id} className="rounded-xl border border-border p-4">
+        <Tabs.Content value={String(selected.id)} className="rounded-xl border border-border p-4">
           <OverlayDetails key={selected.id} overlay={selected} onSelect={selectAndFocus} />
         </Tabs.Content>
       </Tabs.Root>
@@ -118,30 +127,65 @@ export function OverlaysScreen() {
 }
 
 interface OverlayDetailsProps {
-  overlay: Overlay;
-  onSelect: (id: string) => void;
+  overlay: OverlayInfo;
+  onSelect: (id: OverlayId) => void;
 }
 
 function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
   const update = useOverlaysStore((store) => store.update);
   const duplicate = useOverlaysStore((store) => store.duplicate);
   const remove = useOverlaysStore((store) => store.remove);
-  const [name, setName] = useState(overlay.name);
+  const capabilities = useCaptureStore((store) => store.status?.capabilities);
+  const platform = useAppInfoStore((store) =>
+    store.state.status === "ready" ? store.state.info.platform : undefined,
+  );
+  const { config } = overlay;
+  const [name, setName] = useState(config.name);
+  // While the slider is held, it shows where the hand is and not the engine's
+  // answers, which trail behind by a few steps.
+  const [draggedOpacity, setDraggedOpacity] = useState<number>();
   const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   const sourceLost = overlay.state === "sourceLost";
-  const frozen = overlay.state === "frozen";
-  const hidden = overlay.state === "hidden";
+  const hidden = !config.visible;
   const nameError = name.trim() === "" ? "Enter a name." : undefined;
+  const opacity = draggedOpacity ?? config.opacityPercent;
+  const kind = sourceKindOf(config);
 
-  function commitName() {
+  const change = (patch: OverlayPatch) => void update(overlay.id, patch);
+  // One opacity request at a time while the slider is dragged, so the engine
+  // cannot apply an earlier step after the last one.
+  const overlayId = overlay.id;
+  const sendOpacity = useMemo(
+    () => latestOnly((opacityPercent: number) => update(overlayId, { opacityPercent })),
+    [update, overlayId],
+  );
+
+  // A name changed somewhere else (another window, a restored layout) shows here too.
+  const lastSavedName = useRef(config.name);
+  useEffect(() => {
+    if (config.name === lastSavedName.current) return;
+    lastSavedName.current = config.name;
+    setName(config.name);
+  }, [config.name]);
+
+  async function commitName() {
     const trimmed = name.trim();
     if (trimmed === "") {
-      setName(overlay.name);
+      setName(config.name);
       return;
     }
     setName(trimmed);
-    if (trimmed !== overlay.name) update(overlay.id, { name: trimmed });
+    if (trimmed === config.name) return;
+    if (!(await update(overlay.id, { name: trimmed }))) setName(config.name);
+  }
+
+  async function reconnect() {
+    setBusy(true);
+    const worked = await update(overlay.id, { target: config.source.target });
+    setBusy(false);
+    if (worked) showToast({ tone: "success", title: "Reconnected" });
   }
 
   return (
@@ -155,12 +199,12 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
           <div className="min-w-0 flex-1">
             <p className="font-medium">The source is no longer available</p>
             <p className="text-muted text-xs">
-              The window was closed or the display was disconnected. The overlay reconnects when it
-              comes back.
+              {lostReasonText(overlay)} The overlay keeps its last picture. Try again when the
+              source is back, or remove the overlay and capture something else.
             </p>
           </div>
-          <Button asChild size="sm">
-            <Link to="/capture">Choose a source</Link>
+          <Button size="sm" disabled={busy} onClick={() => void reconnect()}>
+            Reconnect
           </Button>
         </div>
       ) : null}
@@ -171,35 +215,31 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
         maxLength={OVERLAY_NAME_MAX_LENGTH}
         error={nameError}
         onChange={(event) => setName(event.target.value)}
-        onBlur={commitName}
+        onBlur={() => void commitName()}
         onKeyDown={(event) => {
           if (event.key === "Enter") event.currentTarget.blur();
         }}
       />
       <p className="mt-1.5 text-muted text-xs">
-        {SOURCE_KIND_LABELS[overlay.sourceKind]}:{" "}
-        <span data-selectable="">{overlay.sourceLabel}</span>
+        {SOURCE_KIND_LABELS[kind]}: <span data-selectable="">{sourceText(config)}</span>
       </p>
 
       <div className="mt-4 flex flex-wrap gap-2">
-        <Button
-          disabled={sourceLost || hidden}
-          onClick={() => update(overlay.id, { state: frozen ? "live" : "frozen" })}
-        >
-          {frozen ? <Play aria-hidden="true" /> : <Snowflake aria-hidden="true" />}
-          {frozen ? "Resume" : "Freeze"}
+        <Button disabled={sourceLost || hidden} onClick={() => change({ frozen: !overlay.frozen })}>
+          {overlay.frozen ? <Play aria-hidden="true" /> : <Snowflake aria-hidden="true" />}
+          {overlay.frozen ? "Resume" : "Freeze"}
         </Button>
-        <Button
-          disabled={sourceLost}
-          onClick={() => update(overlay.id, { state: hidden ? "live" : "hidden" })}
-        >
+        <Button onClick={() => change({ visible: hidden })}>
           {hidden ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
           {hidden ? "Show" : "Hide"}
         </Button>
         <Button
-          onClick={() => {
-            const id = duplicate(overlay.id);
-            if (id) onSelect(id);
+          disabled={busy || sourceLost}
+          onClick={async () => {
+            setBusy(true);
+            const id = await duplicate(overlay.id);
+            setBusy(false);
+            if (id !== undefined) onSelect(id);
           }}
         >
           <Copy aria-hidden="true" />
@@ -221,13 +261,18 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
                 min={MIN_OPACITY}
                 max={100}
                 step={5}
-                value={overlay.opacity}
-                valueText={`${overlay.opacity} percent`}
-                onValueChange={(opacity) => update(overlay.id, { opacity })}
+                value={opacity}
+                valueText={`${opacity} percent`}
+                onValueChange={(opacityPercent) => {
+                  setDraggedOpacity(opacityPercent);
+                  void sendOpacity(opacityPercent);
+                }}
+                onValueCommit={async (opacityPercent) => {
+                  await sendOpacity(opacityPercent);
+                  setDraggedOpacity(undefined);
+                }}
               />
-              <span className="w-10 text-right text-muted text-xs tabular-nums">
-                {overlay.opacity}%
-              </span>
+              <span className="w-10 text-right text-muted text-xs tabular-nums">{opacity}%</span>
             </>
           )}
         </SettingRow>
@@ -236,8 +281,8 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
             <Switch
               aria-labelledby={labelId}
               aria-describedby={descriptionId}
-              checked={overlay.alwaysOnTop}
-              onCheckedChange={(alwaysOnTop) => update(overlay.id, { alwaysOnTop })}
+              checked={config.alwaysOnTop}
+              onCheckedChange={(alwaysOnTop) => change({ alwaysOnTop })}
             />
           )}
         </SettingRow>
@@ -249,8 +294,8 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
             <Switch
               aria-labelledby={labelId}
               aria-describedby={descriptionId}
-              checked={overlay.clickThrough}
-              onCheckedChange={(clickThrough) => update(overlay.id, { clickThrough })}
+              checked={config.clickThrough}
+              onCheckedChange={(clickThrough) => change({ clickThrough })}
             />
           )}
         </SettingRow>
@@ -258,23 +303,60 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
           {({ labelId }) => (
             <Select
               aria-labelledby={labelId}
-              value={overlay.refreshRate}
+              value={config.refreshRate}
               options={REFRESH_RATE_OPTIONS}
-              onValueChange={(refreshRate) => update(overlay.id, { refreshRate })}
+              onValueChange={(refreshRate) => change({ refreshRate })}
             />
           )}
         </SettingRow>
+        {capabilities?.canHideCursor ? (
+          <SettingRow
+            label="Show the mouse pointer"
+            description="Draws the pointer in the overlay."
+          >
+            {({ labelId, descriptionId }) => (
+              <Switch
+                aria-labelledby={labelId}
+                aria-describedby={descriptionId}
+                checked={config.showCursor}
+                onCheckedChange={(showCursor) => change({ showCursor })}
+              />
+            )}
+          </SettingRow>
+        ) : null}
+        {capabilities?.canExcludeFromCapture ? (
+          <SettingRow
+            label="Hide from screen sharing"
+            description={
+              <>
+                Keeps this overlay out of recordings and shared screens. Some apps may still capture
+                it.
+                {platform === "windows" ? ` ${WINDOWS_EXCLUSION_NOTE}` : null}
+              </>
+            }
+          >
+            {({ labelId, descriptionId }) => (
+              <Switch
+                aria-labelledby={labelId}
+                aria-describedby={descriptionId}
+                checked={config.excludeFromCapture}
+                onCheckedChange={(excludeFromCapture) => change({ excludeFromCapture })}
+              />
+            )}
+          </SettingRow>
+        ) : null}
       </ul>
 
       <ConfirmDialog
         open={confirmingRemove}
         onOpenChange={setConfirmingRemove}
-        title={`Remove "${overlay.name}"?`}
+        title={`Remove "${config.name}"?`}
         description="The overlay closes. Saved layouts that include it are not changed."
         confirmLabel="Remove"
         onConfirm={() => {
-          remove(overlay.id);
-          showToast({ title: "Overlay removed" });
+          void remove(overlay.id).then((removed) => {
+            if (removed) showToast({ title: "Overlay removed" });
+          });
         }}
       />
     </>

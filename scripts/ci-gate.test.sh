@@ -9,10 +9,11 @@ trap 'rm -rf "$work"' EXIT
 failures=0
 
 # needs <frontend> <rust> <desktop> <frontend result> <rust-lint result> <desktop result> [changes result]
+# E2E=true says the interface changed, which switches on the Windows leg of the desktop job.
 needs() {
   jq -n --arg f "$1" --arg r "$2" --arg d "$3" --arg fr "$4" --arg rr "$5" --arg dr "$6" \
-    --arg cr "${7:-success}" '{
-      changes: { result: $cr, outputs: { frontend: $f, rust: $r, desktop: $d } },
+    --arg cr "${7:-success}" --arg e "${E2E:-$3}" '{
+      changes: { result: $cr, outputs: { frontend: $f, rust: $r, desktop: $d, e2e: $e } },
       frontend: { result: $fr }, "rust-lint": { result: $rr }, desktop: { result: $dr }
     }'
 }
@@ -48,6 +49,18 @@ check 0 "everything ran and passed" \
 check 0 "jobs skipped because their files did not change" \
   "$(needs true false false success skipped skipped)" \
   "$(jobs "Detect changes=success" "Frontend=success" "Rust format and dependency policy=skipped" "$skipped_desktop")"
+
+check 0 "an interface change runs the Windows leg alone, for the end-to-end test" \
+  "$(E2E=true needs true false false success skipped success)" \
+  "$(jobs "Detect changes=success" "Frontend=success" "Rust format and dependency policy=skipped" "Desktop (Windows x64)=success")"
+
+check 1 "an interface change whose end-to-end test was skipped" \
+  "$(E2E=true needs true false false success skipped skipped)" \
+  "$(jobs "Detect changes=success" "Frontend=success" "Rust format and dependency policy=skipped" "$skipped_desktop")"
+
+check 1 "an interface change whose end-to-end test failed" \
+  "$(E2E=true needs true false false success skipped failure)" \
+  "$(jobs "Detect changes=success" "Frontend=success" "Rust format and dependency policy=skipped" "Desktop (Windows x64)=failure")"
 
 check 0 "nothing needed at all (documentation only)" \
   "$(needs false false false skipped skipped skipped)" \

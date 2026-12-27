@@ -33,6 +33,8 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       rust: ${{ steps.filter.outputs.rust }}
       desktop: ${{ steps.filter.outputs.desktop }}
+      e2e: ${{ steps.filter.outputs.e2e }}
+      desktop-matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name != 'pull_request'
@@ -61,9 +63,33 @@ jobs:
               - 'rust-toolchain.toml'
               - 'deny.toml'
               - '.cargo/**'
-            desktop:
+            desktop: &desktop
               - *rust
               - 'src/ipc/bindings/**'
+            # The end-to-end test drives the real app, so the interface is part of it.
+            e2e:
+              - *desktop
+              - 'src/**'
+              - 'index.html'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'vite.config.ts'
+              - 'scripts/e2e-smoke.mjs'
+      # Rust changes need both systems. A change to the interface alone needs
+      # only the Windows leg, for the end-to-end test.
+      - name: Choose the desktop systems
+        id: matrix
+        shell: bash
+        env:
+          DESKTOP: ${{ steps.filter.outputs.desktop }}
+        run: |
+          windows='{"name":"Windows x64","os":"windows-latest"}'
+          macos='{"name":"macOS ARM64","os":"macos-latest"}'
+          if [ "$DESKTOP" = "true" ]; then
+            echo "matrix={\"include\":[$windows,$macos]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"include\":[$windows]}" >> "$GITHUB_OUTPUT"
+          fi
 
   frontend:
     name: Frontend
@@ -99,21 +125,20 @@ jobs:
           command: check licenses bans sources
 
   # The Rust workspace is compiled only on the two systems the app ships on.
-  # One compile per system serves both the lints and the tests.
+  # One compile per system serves the lints, the tests, the benchmarks and, on
+  # Windows, the end-to-end test of the real app.
   desktop:
     name: Desktop (${{ matrix.name }})
     needs: changes
-    if: needs.changes.outputs.desktop == 'true'
+    if: needs.changes.outputs.desktop == 'true' || needs.changes.outputs.e2e == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-latest
-          - name: macOS ARM64
-            os: macos-latest
+      matrix: ${{ fromJSON(needs.changes.outputs.desktop-matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # When only the interface changed, the Rust steps have nothing new to
+    # check and only the end-to-end test runs. (No job-level variable for
+    # this: rust-cache hashes every RUST_* and CARGO_* variable into its key.)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -129,8 +154,10 @@ jobs:
         shell: bash
         run: mkdir -p dist && echo '<!doctype html><title>placeholder</title>' > dist/index.html
       - name: Lint
+        if: needs.changes.outputs.desktop == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
+        if: needs.changes.outputs.desktop == 'true'
         run: cargo test --workspace --locked
       # Fails when a metric regresses past the baseline in
       # crates/ulo-bench/baselines. The report is printed to the log.
@@ -138,15 +165,52 @@ jobs:
       # steps above and reuses their build; `cargo run -p` would resolve
       # them for one package and compile the dependencies a second time.
       - name: Benchmark against the baseline
+        if: needs.changes.outputs.desktop == 'true'
         shell: bash
         run: |
           cargo build --workspace --bin ulo-bench --locked
           target/debug/ulo-bench run --check
       - name: Check that the TypeScript bindings match the Rust types
+        if: needs.changes.outputs.desktop == 'true'
         shell: bash
         run: |
           git add --intent-to-add src/ipc/bindings
           git diff --exit-code -- src/ipc/bindings
+
+      # End-to-end smoke test of the real app against the real capture engine.
+      # Windows only: macOS has no WebDriver for its webview, so its flows are
+      # covered by the command tests. See scripts/e2e-smoke.mjs.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: runner.os == 'Windows'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os == 'Windows'
+        with:
+          node-version: 22
+      # Into its own folder: changing `dist` would make Cargo rebuild the app.
+      - name: Build the frontend for the end-to-end test
+        if: runner.os == 'Windows'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec vite build --outDir e2e-dist
+      # Same feature resolution as the steps above, so only the app is linked.
+      # The test build opens the webview's debugging port for the driver.
+      - name: Build the app for the end-to-end test
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          TAURI_CONFIG="$(node scripts/e2e-smoke.mjs --tauri-config)" \
+            cargo build --workspace --bin universal-live-overlay --locked
+      - name: End-to-end smoke test of the real app
+        if: runner.os == 'Windows'
+        run: node scripts/e2e-smoke.mjs target/debug/universal-live-overlay.exe e2e-dist e2e-out
+      - name: Keep the screenshots of the end-to-end test
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-screenshots
+          path: e2e-out
+          if-no-files-found: ignore
+          retention-days: 14
 
   # The single check to wait for before merging. The decision is made by
   # scripts/ci-gate.sh, which explains why `needs.*.result` alone is not enough.

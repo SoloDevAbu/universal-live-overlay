@@ -1,7 +1,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { describe, expect, it, vi } from "vitest";
-import { makeOverlay } from "@/test/render";
+import { makeOverlayInfo } from "@/test/render";
 import { onIpcEvent } from "./events";
 
 /** Lets the asynchronous subscription settle. */
@@ -14,7 +14,7 @@ describe("onIpcEvent", () => {
     onIpcEvent("overlays:changed", handler);
     await settle();
 
-    const overlays = [makeOverlay()];
+    const overlays = [makeOverlayInfo()];
     await emit("overlays:changed", overlays);
 
     expect(handler).toHaveBeenCalledExactlyOnceWith(overlays);

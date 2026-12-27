@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { CommandError, ShortcutInfo } from "@/ipc/commands";
 import { useOverlaysStore } from "@/stores/overlays";
 import { defaultBindings, overlayActionId, useShortcutsStore } from "@/stores/shortcuts";
-import { APP_INFO, makeOverlay, renderApp } from "@/test/render";
+import { APP_INFO, makeOverlayInfo, renderApp } from "@/test/render";
 
 const bindings = () => useShortcutsStore.getState().bindings;
 
@@ -273,7 +273,7 @@ describe("Keyboard shortcuts", () => {
 
   it("gives each overlay its own shortcut row", async () => {
     mockShortcuts();
-    useOverlaysStore.setState({ overlays: [makeOverlay({ id: "7", name: "Tutorial video" })] });
+    useOverlaysStore.setState({ overlays: [{ ...makeOverlayInfo("Tutorial video"), id: 7 }] });
     const { user } = renderApp("/shortcuts");
 
     const list = screen.getByRole("list", { name: "Overlay shortcuts" });
