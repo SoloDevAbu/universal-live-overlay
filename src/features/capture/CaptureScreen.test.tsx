@@ -180,6 +180,58 @@ describe("Capture selector", () => {
     });
   });
 
+  it("keeps a typed crop when the choice passes over a smaller source", async () => {
+    const backend = mockBackend();
+    const { user } = renderApp("/capture");
+    await user.click(await screen.findByRole("radio", { name: /Project notes/ }));
+    await user.click(screen.getByRole("checkbox", { name: "Capture only part of it" }));
+    const width = screen.getByRole("spinbutton", { name: "Width" });
+    await user.clear(width);
+    await user.type(width, "1200");
+
+    // Terminal is 900 wide: on the way through it, the crop must not be cut down for good.
+    await user.click(screen.getByRole("radio", { name: /Terminal/ }));
+    expect(screen.getByRole("spinbutton", { name: "Width" })).toHaveValue(900);
+    await user.click(screen.getByRole("radio", { name: /Project notes/ }));
+    expect(screen.getByRole("spinbutton", { name: "Width" })).toHaveValue(1200);
+
+    await user.click(screen.getByRole("button", { name: "Create overlay" }));
+    await screen.findByRole("heading", { level: 1, name: "Overlays" });
+    expect(backend.callsOf("overlay_create")[0]).toMatchObject({
+      request: { crop: { width: 1200 } },
+    });
+  });
+
+  it("names a window without a usable title after its application, and cuts long names whole", async () => {
+    const [first, second] = SAMPLE_SOURCES.windows;
+    if (!first || !second) throw new Error("sample windows missing");
+    const backend = mockBackend({
+      sources: {
+        monitors: [],
+        windows: [
+          { ...first, title: "   " },
+          { ...second, minimized: false, title: `${"n".repeat(79)}🔴 live` },
+        ],
+      },
+    });
+    const { user } = renderApp("/capture");
+
+    await user.click(await screen.findByRole("radio", { name: "Text editor" }));
+    await user.click(screen.getByRole("button", { name: "Create overlay" }));
+    await screen.findByRole("heading", { level: 1, name: "Overlays" });
+    await user.click(
+      within(screen.getByRole("navigation")).getByRole("link", { name: "New capture" }),
+    );
+    await user.click(await screen.findByRole("radio", { name: /nnn/ }));
+    await user.click(screen.getByRole("button", { name: "Create overlay" }));
+    await waitFor(() => expect(backend.callsOf("overlay_create")).toHaveLength(2));
+
+    const names = backend
+      .callsOf("overlay_create")
+      .map((call) => (call.request as { name: string }).name);
+    expect(names).toEqual(["Text editor", `${"n".repeat(79)}🔴`]);
+  });
+
   it("always asks for a region in region mode and names the overlay after it", async () => {
     const backend = mockBackend();
     const { user } = renderApp("/capture?source=region");
@@ -331,12 +383,41 @@ describe("Capture selector: live preview", () => {
     expect(backend.callsOf("sources_list")).toHaveLength(2);
   });
 
-  it("does not open a preview where the box has no room", async () => {
+  it("does not open a preview where the box has no room, and says so", async () => {
     const backend = mockBackend();
     const { user } = renderApp("/capture");
     await user.click(await screen.findByRole("radio", { name: /Terminal/ }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await screen.findByText(/shows when this area is fully in view/)).toBeInTheDocument();
     expect(backend.callsOf("overlay_create")).toEqual([]);
+  });
+
+  it("hides the preview while the main window is in the background", async () => {
+    const backend = mockBackend();
+    layOutPreviewBox();
+    const { user } = renderApp("/capture");
+    await user.click(await screen.findByRole("radio", { name: /Terminal/ }));
+    await screen.findByText(/Live preview of/);
+    const { emit } = await import("@tauri-apps/api/event");
+
+    await emit("tauri://blur", null);
+    await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(false));
+    await emit("tauri://focus", null);
+    await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(true));
+  });
+
+  it("follows the main window when it moves", async () => {
+    const backend = mockBackend();
+    layOutPreviewBox();
+    const { user } = renderApp("/capture");
+    await user.click(await screen.findByRole("radio", { name: /Terminal/ }));
+    await screen.findByText(/Live preview of/);
+    const before = backend.overlays()[0]?.config.frame.x ?? 0;
+    const { emit } = await import("@tauri-apps/api/event");
+
+    backend.window.x += 300;
+    await emit("tauri://move", { x: backend.window.x, y: backend.window.y });
+
+    await waitFor(() => expect(backend.overlays()[0]?.config.frame.x).toBe(before + 300));
   });
 });
 

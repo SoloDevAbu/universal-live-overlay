@@ -153,6 +153,20 @@ describe("Settings", () => {
     expect(screen.getByRole("switch", { name: /Keep running/ })).toBeChecked();
   });
 
+  it("does not claim a reset that failed", async () => {
+    const { user, backend } = await open({ settings: { closeToTray: false } });
+    backend.failNext("settings_reset", { code: "storage", message: "disk full" });
+
+    await user.click(screen.getByRole("button", { name: "Reset settings" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Reset" }));
+
+    expect(await screen.findByText("The settings could not be reset")).toBeInTheDocument();
+    expect(screen.queryByText("Settings reset")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: /Keep running/ })).not.toBeChecked(),
+    );
+  });
+
   it("says next to the screen sharing setting what Windows does while a monitor is captured", async () => {
     await open();
     expect(

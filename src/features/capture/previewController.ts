@@ -79,12 +79,15 @@ export class PreviewController {
 
     if (shown && (!wanted || !sameTarget(wanted.target, shown.target))) {
       this.shown = null;
-      this.hooks.onOverlay(undefined);
       try {
         await closeOverlay(shown.id);
       } catch {
         // Already gone is fine.
       }
+      // Only now: until the engine has closed it, the overlay is still in the
+      // list and must still be known as the preview, or it would show up
+      // among the user's overlays for a moment.
+      this.hooks.onOverlay(undefined);
       return true;
     }
     if (!wanted) return false;
@@ -122,13 +125,16 @@ export class PreviewController {
       this.shown = { ...wanted, id: shown.id };
     } catch (error) {
       this.shown = null;
-      this.hooks.onOverlay(undefined);
-      if (errorCode(error) === "notFound") return true;
+      if (errorCode(error) === "notFound") {
+        this.hooks.onOverlay(undefined);
+        return true;
+      }
       try {
         await closeOverlay(shown.id);
       } catch {
         // Nothing more can be done for it.
       }
+      this.hooks.onOverlay(undefined);
       this.giveUp(wanted, error);
     }
     return true;
@@ -136,7 +142,9 @@ export class PreviewController {
 
   /** Stops trying for this wish, so a failure is reported once and not retried in a loop. */
   private giveUp(wanted: PreviewSpec, error: unknown): void {
-    if (this.wanted === wanted) this.wanted = null;
+    // A failure for a wish that has been replaced meanwhile is nobody's news.
+    if (this.wanted !== wanted) return;
+    this.wanted = null;
     this.hooks.onError(error);
   }
 }

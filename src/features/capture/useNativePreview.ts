@@ -42,7 +42,8 @@ function remember(id: number | undefined): void {
 /**
  * The largest rectangle with the picture's proportions that fits into the
  * box, centred, in desktop pixels. `undefined` when the box cannot hold a
- * preview: not laid out, too small, or scrolled partly out of view.
+ * preview: not laid out, too small, or scrolled partly out of view. Never smaller than the
+ * engine's smallest overlay.
  */
 export function previewFrame(
   box: DOMRect,
@@ -56,9 +57,13 @@ export function previewFrame(
   }
   const room = { width: box.width - 2 * PADDING, height: box.height - 2 * PADDING };
   const fit = Math.min(room.width / picture.width, room.height / picture.height);
-  const width = Math.round(picture.width * fit * window.scale);
-  const height = Math.round(picture.height * fit * window.scale);
-  if (!(width >= MIN_SIDE && height >= MIN_SIDE)) return undefined;
+  if (!(room.width * window.scale >= MIN_SIDE && room.height * window.scale >= MIN_SIDE)) {
+    return undefined;
+  }
+  // A long thin picture (a status bar, a ticker) would be thinner than the
+  // engine's smallest overlay: its short side is kept at that minimum.
+  const width = Math.max(Math.round(picture.width * fit * window.scale), MIN_SIDE);
+  const height = Math.max(Math.round(picture.height * fit * window.scale), MIN_SIDE);
   const centreX = box.left + box.width / 2;
   const centreY = box.top + box.height / 2;
   return {
@@ -79,6 +84,8 @@ export interface NativePreviewRequest {
 export type NativePreviewState =
   | { status: "off" }
   | { status: "starting" }
+  /** The preview box is out of view or too small to hold a preview. */
+  | { status: "noRoom" }
   | { status: "live"; overlay: OverlayInfo }
   | { status: "error"; message: string };
 
@@ -109,7 +116,13 @@ export function useNativePreview(
         remember(overlay?.id);
         setPreviewId(overlay?.id);
         if (!active) return;
-        setState(overlay ? { status: "live", overlay } : { status: "off" });
+        setState((current) =>
+          overlay
+            ? { status: "live", overlay }
+            : current.status === "live"
+              ? { status: "off" }
+              : current,
+        );
       },
       onError: (error) => {
         if (!active) return;
@@ -122,33 +135,32 @@ export function useNativePreview(
     });
 
     async function place() {
-      scheduled = false;
-      const wanted = requestRef.current;
-      const box = boxRef.current;
-      if (!active) return;
-      if (!wanted || !box) {
-        controller.set(null);
-        return;
-      }
       let geometry: Awaited<ReturnType<typeof getWindowGeometry>>;
       try {
         geometry = await getWindowGeometry();
       } catch {
         return;
       }
-      // The wish can have changed while the window was asked where it is.
-      if (!active || requestRef.current !== wanted) return;
-      const picture = wanted.crop ?? wanted.sourceSize;
+      // Read only now: the wish can have changed while the window was asked where it is.
+      const wanted = requestRef.current;
+      const box = boxRef.current;
+      if (!active || reported) return;
+      if (!wanted || !box) {
+        controller.set(null);
+        return;
+      }
       const frame = previewFrame(
         box.getBoundingClientRect(),
         { width: window.innerWidth, height: window.innerHeight },
-        picture,
+        wanted.crop ?? wanted.sourceSize,
         geometry,
       );
       if (!frame) {
         controller.set(null);
+        setState({ status: "noRoom" });
         return;
       }
+      setState((current) => (current.status === "noRoom" ? { status: "starting" } : current));
       const spec: PreviewSpec = {
         target: wanted.target,
         crop: wanted.crop,
@@ -158,11 +170,23 @@ export function useNativePreview(
       controller.set(spec);
     }
 
+    let frameRequest = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function run() {
+      cancelAnimationFrame(frameRequest);
+      clearTimeout(timer);
+      scheduled = false;
+      void place();
+    }
     function schedule() {
       // After a failure nothing is tried again until the choice changes.
       if (scheduled || !active || reported) return;
       scheduled = true;
-      requestAnimationFrame(() => void place());
+      // Once per painted frame while the window is dragged. A hidden or
+      // minimized window paints no frames, and that is exactly when the
+      // preview has to be hidden, so a timer stands behind it.
+      frameRequest = requestAnimationFrame(run);
+      timer = setTimeout(run, 100);
     }
     actionsRef.current = {
       place: schedule,
@@ -199,6 +223,8 @@ export function useNativePreview(
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", schedule, true);
       document.removeEventListener("visibilitychange", schedule);
+      cancelAnimationFrame(frameRequest);
+      clearTimeout(timer);
       controller.set(null);
     };
   }, [boxRef]);

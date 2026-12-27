@@ -15,7 +15,7 @@ import { cn } from "@/lib/cn";
 import { describeError, errorCode } from "@/lib/errors";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
-import { OVERLAY_NAME_MAX_LENGTH, useOverlaysStore } from "@/stores/overlays";
+import { fitOverlayName, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 import { useNativePreview } from "./useNativePreview";
 
@@ -67,11 +67,12 @@ interface SourceRow {
 function rowsOf(sources: Sources, kind: SourceKind): SourceRow[] {
   if (kind === "window") {
     return sources.windows.map((window) => {
-      const label = window.title || window.appName || "Untitled window";
+      const title = window.title.trim();
+      const label = title || window.appName.trim() || "Untitled window";
       return {
         target: { kind: "window", id: window.id },
         label,
-        detail: [window.title ? window.appName : "", window.minimized ? "Minimized" : ""]
+        detail: [title ? window.appName.trim() : "", window.minimized ? "Minimized" : ""]
           .filter(Boolean)
           .join(" · "),
         overlayName: label,
@@ -192,7 +193,7 @@ export function CaptureScreen() {
       await useOverlaysStore.getState().create({
         target: row.target,
         ...(effectiveCrop ? { crop: effectiveCrop } : {}),
-        name: row.overlayName.slice(0, OVERLAY_NAME_MAX_LENGTH),
+        name: fitOverlayName(row.overlayName),
       });
       showToast({ tone: "success", title: "Overlay created" });
       navigate("/overlays");
@@ -260,11 +261,7 @@ export function CaptureScreen() {
               rows={rows}
               loading={sourcesState.status !== "ready"}
               selectedId={selected?.target.id}
-              onSelect={(id) => {
-                setSelectedId(id);
-                const row = rows.find((candidate) => candidate.target.id === id);
-                if (row) setCrop((current) => fitCrop(current, row.size));
-              }}
+              onSelect={setSelectedId}
               onRefresh={() => void refreshSources()}
             />
             {kind !== "window" && platform === "windows" ? (
@@ -311,7 +308,7 @@ export function CaptureScreen() {
 
 interface PreviewTextProps {
   selected: SourceRow | undefined;
-  status: "off" | "starting" | "live" | "error";
+  status: "off" | "starting" | "noRoom" | "live" | "error";
   message: string | undefined;
 }
 
@@ -334,6 +331,9 @@ function PreviewText({ selected, status, message }: PreviewTextProps) {
         {message}
       </p>
     );
+  }
+  if (status === "noRoom") {
+    return <p className="max-w-xs px-4">The preview shows when this area is fully in view.</p>;
   }
   return (
     <p role="status" className="max-w-xs px-4">

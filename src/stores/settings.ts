@@ -67,8 +67,9 @@ interface SettingsStore {
   status: SettingsStatus;
   /** Fetches the stored settings unless they are loaded or on their way. */
   load: () => Promise<void>;
-  update: (patch: SettingsPatch) => Promise<void>;
-  reset: () => Promise<void>;
+  /** Both resolve with whether the change was saved; the user has been told when it was not. */
+  update: (patch: SettingsPatch) => Promise<boolean>;
+  reset: () => Promise<boolean>;
 }
 
 // Answers can arrive out of order while a slider is dragged. Only the answer
@@ -86,8 +87,9 @@ export const useSettingsStore = create<SettingsStore>()((set, get) => {
     try {
       const saved = await request();
       if (mine === newestRequest) show(saved);
+      return true;
     } catch (error) {
-      if (mine !== newestRequest) return;
+      if (mine !== newestRequest) return false;
       showToast({ tone: "error", title: failure, description: describeError(error) });
       try {
         const stored = await getSettings();
@@ -95,6 +97,7 @@ export const useSettingsStore = create<SettingsStore>()((set, get) => {
       } catch {
         // The values on screen stay as they are; the toast has said why.
       }
+      return false;
     }
   }
 

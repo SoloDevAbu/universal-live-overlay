@@ -274,7 +274,9 @@ export function SettingsScreen() {
         description="Every setting on this screen goes back to its default."
         confirmLabel="Reset"
         onConfirm={() => {
-          void reset().then(() => showToast({ title: "Settings reset" }));
+          void reset().then((saved) => {
+            if (saved) showToast({ title: "Settings reset" });
+          });
         }}
       />
     </>

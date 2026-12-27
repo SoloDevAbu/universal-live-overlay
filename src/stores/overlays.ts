@@ -46,9 +46,17 @@ interface OverlaysStore {
   remove: (id: OverlayId) => Promise<boolean>;
 }
 
+/**
+ * A name cut to what the engine accepts. It counts characters, not UTF-16
+ * units, and half an emoji at the cut would not even reach it as text.
+ */
+export function fitOverlayName(name: string, room = OVERLAY_NAME_MAX_LENGTH): string {
+  return Array.from(name.trim()).slice(0, room).join("").trim();
+}
+
 function copyName(name: string): string {
   const suffix = " copy";
-  return `${name.slice(0, OVERLAY_NAME_MAX_LENGTH - suffix.length)}${suffix}`;
+  return `${fitOverlayName(name, OVERLAY_NAME_MAX_LENGTH - suffix.length)}${suffix}`;
 }
 
 export const useOverlaysStore = create<OverlaysStore>()((set, get) => {

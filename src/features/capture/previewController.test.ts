@@ -122,6 +122,40 @@ describe("PreviewController", () => {
     expect(backend.overlays()).toHaveLength(1);
   });
 
+  it("does not report a failure for a source that is no longer wanted", async () => {
+    const backend = mockBackend();
+    const { preview, hooks } = controller();
+    const release = backend.hold("overlay_create");
+    backend.failNext("overlay_create", { code: "sourceRefused", message: "refused" });
+
+    preview.set(SPEC);
+    preview.set({ ...SPEC, target: { kind: "monitor", id: 2 } });
+    release();
+    await settle();
+
+    expect(hooks.onError).not.toHaveBeenCalled();
+    expect(backend.overlays().map((overlay) => overlay.config.source.target.kind)).toEqual([
+      "monitor",
+    ]);
+  });
+
+  it("keeps the preview known as such until the engine has closed it", async () => {
+    const backend = mockBackend();
+    const { preview, hooks } = controller();
+    preview.set(SPEC);
+    await settle();
+    const release = backend.hold("overlay_close");
+
+    preview.set(null);
+    await settle();
+    expect(hooks.onOverlay).toHaveBeenCalledTimes(1);
+
+    release();
+    await settle();
+    expect(hooks.onOverlay).toHaveBeenLastCalledWith(undefined);
+    expect(backend.overlays()).toEqual([]);
+  });
+
   it("makes a new preview when its overlay was closed behind its back", async () => {
     const backend = mockBackend();
     const { preview } = controller();
@@ -187,6 +221,16 @@ describe("previewFrame", () => {
     });
   });
 
+  it("keeps a long thin picture at the engine's smallest overlay size", () => {
+    const frame = previewFrame(
+      box,
+      viewport,
+      { width: 1920, height: 100 },
+      { x: 0, y: 0, scale: 1 },
+    );
+    expect(frame).toMatchObject({ width: 480, height: 32 });
+  });
+
   it("gives no frame when the box is scrolled partly out of view or has no room", () => {
     const scale = { x: 0, y: 0, scale: 1 };
     const picture = { width: 1920, height: 1080 };
@@ -198,8 +242,6 @@ describe("previewFrame", () => {
       previewFrame({ ...box, width: 40, height: 30 } as DOMRect, viewport, picture, scale),
     ).toBeUndefined();
     expect(previewFrame(box, viewport, { width: 0, height: 0 }, scale)).toBeUndefined();
-    // A very wide picture would be thinner than the engine's smallest overlay.
-    expect(previewFrame(box, viewport, { width: 4000, height: 100 }, scale)).toBeUndefined();
   });
 });
 
