@@ -18,7 +18,7 @@ One short entry per phase, newest first. Details are in the pull requests.
   hide from screen sharing (with what Windows does while a monitor is captured), freeze, hide,
   duplicate, remove, and reconnect for a lost source with its reason.
 - **Database status** is shown to the user and confirmed as seen only after they answered.
-- Tests: 205 frontend tests against an in-memory stand-in for the native side
+- Tests: 216 frontend tests against an in-memory stand-in for the native side
   (`src/dev/fakeBackend.ts`), and an end-to-end smoke test of the real app on the Windows
   runner (`scripts/e2e-smoke.mjs`, see [CI.md](CI.md#end-to-end-test)). No Rust code changed.
 

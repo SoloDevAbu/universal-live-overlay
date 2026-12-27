@@ -72,8 +72,9 @@ interface SettingsStore {
   reset: () => Promise<boolean>;
 }
 
-// Answers can arrive out of order while a slider is dragged. Only the answer
-// to the newest request may replace what is shown.
+type Change = { kind: "patch"; patch: SettingsPatch } | { kind: "reset" };
+
+// A load that is answered after a newer change must not put older values on screen.
 let newestRequest = 0;
 
 export const useSettingsStore = create<SettingsStore>()((set, get) => {
@@ -82,23 +83,55 @@ export const useSettingsStore = create<SettingsStore>()((set, get) => {
     set({ settings, status: "ready" });
   }
 
-  async function save(request: () => Promise<Settings>, failure: string) {
-    const mine = ++newestRequest;
-    try {
-      const saved = await request();
-      if (mine === newestRequest) show(saved);
-      return true;
-    } catch (error) {
-      if (mine !== newestRequest) return false;
-      showToast({ tone: "error", title: failure, description: describeError(error) });
+  // Changes are sent one at a time, in the order they were made. The native
+  // side runs commands on several threads, so two requests under way together
+  // could be saved in the other order, and a dragged slider would end up
+  // stored at a value it only passed through. Changes made while one is
+  // being saved are merged and sent as the next one.
+  const waiting: Change[] = [];
+  let sending: Promise<boolean> | undefined;
+
+  async function sendAll(): Promise<boolean> {
+    let allSaved = true;
+    for (let change = waiting.shift(); change; change = waiting.shift()) {
+      newestRequest += 1;
       try {
-        const stored = await getSettings();
-        if (mine === newestRequest) show(stored);
-      } catch {
-        // The values on screen stay as they are; the toast has said why.
+        const saved =
+          change.kind === "reset" ? await resetSettings() : await updateSettings(change.patch);
+        // With more changes waiting, what is on screen is already newer than this answer.
+        if (waiting.length === 0) show(saved);
+      } catch (error) {
+        allSaved = false;
+        waiting.length = 0;
+        showToast({
+          tone: "error",
+          title:
+            change.kind === "reset"
+              ? "The settings could not be reset"
+              : "The setting could not be saved",
+          description: describeError(error),
+        });
+        try {
+          show(await getSettings());
+        } catch {
+          // The values on screen stay as they are; the toast has said why.
+        }
       }
-      return false;
     }
+    return allSaved;
+  }
+
+  function save(change: Change): Promise<boolean> {
+    const last = waiting.at(-1);
+    if (change.kind === "patch" && last?.kind === "patch") {
+      last.patch = { ...last.patch, ...change.patch };
+    } else {
+      waiting.push(change);
+    }
+    sending ??= sendAll().finally(() => {
+      sending = undefined;
+    });
+    return sending;
   }
 
   return {
@@ -119,13 +152,13 @@ export const useSettingsStore = create<SettingsStore>()((set, get) => {
     },
     update: (patch) => {
       set((state) => ({ settings: { ...state.settings, ...patch } }));
-      return save(() => updateSettings(patch), "The setting could not be saved");
+      return save({ kind: "patch", patch });
     },
     reset: () => {
       set((state) => ({
         settings: { ...DEFAULT_SETTINGS, appearance: state.settings.appearance },
       }));
-      return save(resetSettings, "The settings could not be reset");
+      return save({ kind: "reset" });
     },
   };
 });

@@ -10,12 +10,13 @@
 //   - A debug build loads its frontend from http://localhost:1420. This script
 //     serves the built frontend (`dist`) there, so the bundle that ships is
 //     the one under test.
-//   - On Windows the Tauri WebDriver (tauri-driver) is a thin proxy that hands
-//     the app to Microsoft Edge WebDriver as a WebView2 application. This
-//     script asks Edge WebDriver for exactly that itself, which saves
-//     compiling tauri-driver on every run. The driver must match the
-//     installed WebView2 runtime, so the matching one is downloaded when the
-//     runner's own differs.
+//   - On Windows the Tauri WebDriver (tauri-driver) is a thin proxy in front
+//     of Microsoft Edge WebDriver. This script uses Edge WebDriver itself,
+//     which saves compiling tauri-driver on every run. It starts the app with
+//     the webview's debugging port open and lets the driver attach to it, so
+//     the app's own output and exit are visible here when something fails.
+//     The driver must match the installed WebView2 runtime, so the matching
+//     one is downloaded when the runner's own differs.
 //   - No test library: the protocol is a handful of HTTP calls.
 //
 // Usage: node scripts/e2e-smoke.mjs <app.exe> <dist folder> <output folder>
@@ -25,7 +26,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { extname, join, normalize, resolve } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import process from "node:process";
 
 const [appPath, distDir, outDir] = process.argv.slice(2).map((value) => resolve(value));
@@ -36,6 +37,8 @@ if (!appPath || !distDir || !outDir) {
 
 const FRONTEND_PORT = 1420;
 const DRIVER_PORT = 4445;
+/** Where the app's webview offers the debugging protocol the driver attaches to. */
+const DEBUG_PORT = 9515;
 const DRIVER_URL = `http://127.0.0.1:${DRIVER_PORT}`;
 const STEP_TIMEOUT_MS = 20_000;
 /** What WebDriver calls the id of an element in its answers. */
@@ -62,9 +65,15 @@ const CONTENT_TYPES = {
 
 function serveFrontend() {
   const server = createServer((request, response) => {
-    const path = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname);
+    let path;
+    try {
+      path = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname);
+    } catch {
+      response.writeHead(400).end();
+      return;
+    }
     const file = normalize(join(distDir, path === "/" ? "index.html" : path));
-    if (!file.startsWith(distDir) || !existsSync(file) || !statSync(file).isFile()) {
+    if (!file.startsWith(distDir + sep) || !existsSync(file) || !statSync(file).isFile()) {
       response.writeHead(404).end();
       return;
     }
@@ -76,8 +85,9 @@ function serveFrontend() {
   });
   return new Promise((done, failed) => {
     server.once("error", failed);
-    // No host: the webview may ask for "localhost" over IPv4 or IPv6.
-    server.listen(FRONTEND_PORT, () => done(server));
+    // This machine only. The webview asks for "localhost", which Windows
+    // answers with the IPv4 address when nothing listens on IPv6.
+    server.listen(FRONTEND_PORT, "127.0.0.1", () => done(server));
   });
 }
 
@@ -334,6 +344,39 @@ async function run() {
   await windowShot("4-settings");
 }
 
+/** Starts the app with its webview open to the driver and waits until the webview is there. */
+async function startApp() {
+  const app = spawn(appPath, [], {
+    stdio: ["ignore", "inherit", "inherit"],
+    env: {
+      ...process.env,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}`,
+    },
+  });
+  let ended = "";
+  app.on("error", (error) => {
+    ended = `could not be started: ${error.message}`;
+  });
+  app.on("exit", (code, signal) => {
+    ended = `ended by itself (exit code ${code}, signal ${signal})`;
+  });
+  for (let attempt = 0; attempt < 150; attempt++) {
+    if (ended) break;
+    try {
+      const answer = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
+      if (answer.ok) {
+        log(`the app's webview is up: ${(await answer.json()).Browser}`);
+        return app;
+      }
+    } catch {
+      // Not listening yet.
+    }
+    await sleep(200);
+  }
+  app.kill();
+  throw new Error(`The app ${ended || "did not open its webview within 30 seconds"}.`);
+}
+
 async function main() {
   if (process.platform !== "win32") {
     throw new Error("This test drives WebView2 and only runs on Windows.");
@@ -341,14 +384,16 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
   const server = await serveFrontend();
   let driver;
+  let app;
   let failed = false;
   try {
     driver = await startDriver();
+    app = await startApp();
     const created = await call("POST", "/session", {
       capabilities: {
         alwaysMatch: {
           browserName: "webview2",
-          "ms:edgeOptions": { binary: appPath, webviewOptions: {} },
+          "ms:edgeOptions": { debuggerAddress: `127.0.0.1:${DEBUG_PORT}` },
         },
       },
     });
@@ -362,11 +407,11 @@ async function main() {
     if (session) {
       console.error(`[e2e] the window showed:\n${await pageText()}`);
       await windowShot("failure-window").catch(() => {});
-      desktopShot("failure-desktop");
     }
+    desktopShot("failure-desktop");
   } finally {
-    // Ending the session closes the app.
     if (session) await inSession("DELETE", "").catch(() => {});
+    app?.kill();
     driver?.kill();
     server.close();
   }

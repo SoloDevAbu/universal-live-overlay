@@ -1,6 +1,7 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { latestOnly } from "@/lib/latestOnly";
 import { APP_INFO, makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 import { useAppInfoStore } from "./appInfo";
 import { useCaptureStore } from "./capture";
@@ -186,17 +187,44 @@ describe("settings store", () => {
     });
   });
 
-  it("lets only the newest answer decide what is shown", async () => {
+  it("saves one change at a time, in order, and merges what arrives meanwhile", async () => {
     const backend = mockBackend();
     const release = backend.hold("settings_update");
     const store = useSettingsStore.getState();
 
-    const first = store.update({ resolutionScalePercent: 50 });
-    const second = store.update({ resolutionScalePercent: 75 });
+    const first = store.update({ snapDistancePx: 20 });
+    void store.update({ snapDistancePx: 30 });
+    void store.update({ snapDistancePx: 40, snappingEnabled: false });
+    expect(useSettingsStore.getState().settings.snapDistancePx).toBe(40);
     release();
-    await Promise.all([first, second]);
+    expect(await first).toBe(true);
 
-    expect(useSettingsStore.getState().settings.resolutionScalePercent).toBe(75);
+    expect(backend.callsOf("settings_update")).toEqual([
+      { patch: { snapDistancePx: 20 } },
+      { patch: { snapDistancePx: 40, snappingEnabled: false } },
+    ]);
+    expect(backend.settings()).toMatchObject({ snapDistancePx: 40, snappingEnabled: false });
+    expect(useSettingsStore.getState().settings.snapDistancePx).toBe(40);
+  });
+
+  it("keeps a reset and the changes around it in the order they were made", async () => {
+    const backend = mockBackend({ settings: { closeToTray: false } });
+    const release = backend.hold("settings_update");
+    const store = useSettingsStore.getState();
+
+    void store.update({ snapDistancePx: 20 });
+    void store.reset();
+    const last = store.update({ checkForUpdates: false });
+    release();
+    await last;
+
+    expect(backend.calls.map((call) => call.command)).toEqual([
+      "settings_update",
+      "settings_reset",
+      "settings_update",
+    ]);
+    expect(backend.settings()).toEqual({ ...DEFAULT_SETTINGS, checkForUpdates: false });
+    expect(useSettingsStore.getState().settings).toEqual(backend.settings());
   });
 
   it("keeps the defaults and reports an error when the settings cannot be read", async () => {
@@ -231,6 +259,42 @@ describe("settings store", () => {
 
     expect(backend.callsOf("settings_reset")).toHaveLength(1);
     expect(useSettingsStore.getState().settings).toEqual(DEFAULT_SETTINGS);
+  });
+});
+
+describe("latestOnly", () => {
+  it("sends one value at a time and always ends on the newest", async () => {
+    const sent: number[] = [];
+    let release: () => void = () => {};
+    const send = latestOnly(async (value: number) => {
+      sent.push(value);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+
+    const done = send(1);
+    void send(2);
+    void send(3);
+    expect(sent).toEqual([1]);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sent).toEqual([1, 3]);
+    release();
+    await done;
+
+    await Promise.all([send(4), Promise.resolve().then(() => release())]);
+    expect(sent).toEqual([1, 3, 4]);
+  });
+
+  it("goes on after a failed send", async () => {
+    const sent: number[] = [];
+    const send = latestOnly(async (value: number) => {
+      sent.push(value);
+      if (value === 1) throw new Error("refused");
+    });
+    await Promise.all([send(1), send(2)]);
+    expect(sent).toEqual([1, 2]);
   });
 });
 

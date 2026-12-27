@@ -1,6 +1,6 @@
 import { Copy, Eye, EyeOff, Layers, Play, Snowflake, Trash2, TriangleAlert } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   Button,
@@ -15,6 +15,7 @@ import {
 } from "@/components/ui";
 import type { OverlayId, OverlayInfo, OverlayPatch } from "@/ipc/commands";
 import { cn } from "@/lib/cn";
+import { latestOnly } from "@/lib/latestOnly";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
 import { OVERLAY_NAME_MAX_LENGTH, useOverlayList, useOverlaysStore } from "@/stores/overlays";
@@ -153,6 +154,13 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
   const kind = sourceKindOf(config);
 
   const change = (patch: OverlayPatch) => void update(overlay.id, patch);
+  // One opacity request at a time while the slider is dragged, so the engine
+  // cannot apply an earlier step after the last one.
+  const overlayId = overlay.id;
+  const sendOpacity = useMemo(
+    () => latestOnly((opacityPercent: number) => update(overlayId, { opacityPercent })),
+    [update, overlayId],
+  );
 
   // A name changed somewhere else (another window, a restored layout) shows here too.
   const lastSavedName = useRef(config.name);
@@ -257,10 +265,10 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
                 valueText={`${opacity} percent`}
                 onValueChange={(opacityPercent) => {
                   setDraggedOpacity(opacityPercent);
-                  change({ opacityPercent });
+                  void sendOpacity(opacityPercent);
                 }}
                 onValueCommit={async (opacityPercent) => {
-                  await update(overlay.id, { opacityPercent });
+                  await sendOpacity(opacityPercent);
                   setDraggedOpacity(undefined);
                 }}
               />

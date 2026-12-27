@@ -70,7 +70,8 @@ the Windows desktop leg, so the app is not compiled a second time, and costs abo
 
 - The script speaks the WebDriver protocol to Microsoft Edge WebDriver directly. On Windows
   the Tauri WebDriver (`tauri-driver`) only forwards to that driver, and leaving it out saves
-  compiling it on every run. The driver has to match the WebView2 runtime; the script uses the
+  compiling it on every run. The script starts the app itself with the webview's debugging
+  port open and the driver attaches to it. The driver has to match the WebView2 runtime; the script uses the
   runner's own when it does and downloads the matching one otherwise.
 - The debug build loads its interface from `localhost:1420`, where the script serves the
   production bundle, built into `e2e-dist` so that `dist` (and with it the Rust build) is untouched.
@@ -88,5 +89,7 @@ job that repeats setup. Benchmarks and installer builds get their own path filte
 
 - The `env:` blocks and the `shared-key` of the Rust cache must be identical in `ci.yml` and
   `cache-seed.yml`. The cache key is derived from them, and a mismatch silently means cold builds.
+- No job-level variable in `ci.yml` may start with `RUST` or `CARGO` unless `cache-seed.yml`
+  has the same one: rust-cache hashes those into its key too.
 - Third-party actions are pinned to a full commit, with the version in a comment. Update the
   commit and the comment together.

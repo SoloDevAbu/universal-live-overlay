@@ -136,10 +136,9 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.desktop-matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      # False when only the interface changed: then the Rust checks have
-      # nothing new to check and only the end-to-end test runs.
-      RUST_CHANGED: ${{ needs.changes.outputs.desktop }}
+    # When only the interface changed, the Rust steps have nothing new to
+    # check and only the end-to-end test runs. (No job-level variable for
+    # this: rust-cache hashes every RUST_* and CARGO_* variable into its key.)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -155,10 +154,10 @@ jobs:
         shell: bash
         run: mkdir -p dist && echo '<!doctype html><title>placeholder</title>' > dist/index.html
       - name: Lint
-        if: env.RUST_CHANGED == 'true'
+        if: needs.changes.outputs.desktop == 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        if: env.RUST_CHANGED == 'true'
+        if: needs.changes.outputs.desktop == 'true'
         run: cargo test --workspace --locked
       # Fails when a metric regresses past the baseline in
       # crates/ulo-bench/baselines. The report is printed to the log.
@@ -166,13 +165,13 @@ jobs:
       # steps above and reuses their build; `cargo run -p` would resolve
       # them for one package and compile the dependencies a second time.
       - name: Benchmark against the baseline
-        if: env.RUST_CHANGED == 'true'
+        if: needs.changes.outputs.desktop == 'true'
         shell: bash
         run: |
           cargo build --workspace --bin ulo-bench --locked
           target/debug/ulo-bench run --check
       - name: Check that the TypeScript bindings match the Rust types
-        if: env.RUST_CHANGED == 'true'
+        if: needs.changes.outputs.desktop == 'true'
         shell: bash
         run: |
           git add --intent-to-add src/ipc/bindings
