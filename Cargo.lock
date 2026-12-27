@@ -3473,6 +3473,8 @@ name = "ulo-platform-windows"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.24",
+ "tracing",
+ "ulo-core",
  "windows 0.101.0",
  "windows-numerics 0.101.0",
 ]

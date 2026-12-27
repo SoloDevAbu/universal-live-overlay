@@ -2,8 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -93,6 +94,7 @@ pub struct WgcSession {
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     frame_event: Arc<WakeEvent>,
+    arrived: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     frame_token: i64,
     closed_token: i64,
@@ -101,6 +103,19 @@ pub struct WgcSession {
 impl WgcSession {
     /// Starts capturing `target` into textures of `gpu`.
     pub fn start(gpu: &GpuDevice, target: CaptureTarget, options: CaptureOptions) -> Result<Self> {
+        Self::start_waking(gpu, target, options, Arc::new(WakeEvent::new()?))
+    }
+
+    /// Like [`WgcSession::start`], but the session signals `frame_event`
+    /// instead of an event of its own. Many sessions can share one event,
+    /// so the thread that serves them waits on a single handle however many
+    /// captures run; [`WgcSession::take_arrived`] then says which one woke it.
+    pub(crate) fn start_waking(
+        gpu: &GpuDevice,
+        target: CaptureTarget,
+        options: CaptureOptions,
+        frame_event: Arc<WakeEvent>,
+    ) -> Result<Self> {
         if !is_capture_supported() {
             return Err(PlatformError::CaptureUnsupported);
         }
@@ -135,16 +150,18 @@ impl WgcSession {
         // From here on a failure must close the pool, or its buffers and
         // threads would stay until the process ends.
         let pool = PoolGuard(Some(pool));
-        let frame_event = Arc::new(WakeEvent::new()?);
+        let arrived = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
 
         // The handlers only wake the overlay thread. Frames are fetched there,
         // so no GPU object crosses threads.
         let wake = Arc::clone(&frame_event);
+        let arrived_flag = Arc::clone(&arrived);
         let frame_token = pool
             .get()
             .FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                    arrived_flag.store(true, Ordering::Release);
                     wake.set();
                     Ok(())
                 }),
@@ -182,10 +199,51 @@ impl WgcSession {
             session,
             pool_size,
             frame_event,
+            arrived,
             closed,
             frame_token,
             closed_token,
         })
+    }
+
+    /// Whether a frame has arrived since this was last asked. Lets a thread
+    /// that serves several sessions through one wake event skip the ones
+    /// with nothing new.
+    pub(crate) fn take_arrived(&self) -> bool {
+        self.arrived.swap(false, Ordering::AcqRel)
+    }
+
+    /// Makes the system deliver a frame of the source as it is now, also
+    /// when the source is not changing.
+    ///
+    /// A capture only delivers a frame when its source changes, and a pool
+    /// that was left full holds the oldest frames, not the newest. Giving the
+    /// pool new buffers discards those and makes the system fill one with
+    /// the current picture. The capture session itself keeps running: a new
+    /// session would cost a system handle that is never returned.
+    pub(crate) fn request_fresh_frame(&mut self) -> Result<()> {
+        self.pool
+            .Recreate(
+                &self.device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                POOL_BUFFERS,
+                self.pool_size,
+            )
+            .map_err(|error| classify("renew frame pool", error))
+    }
+
+    /// Asks the system not to deliver frames more often than every
+    /// `interval`, so a fast source shown slowly is not copied in full.
+    /// `None` lifts the limit. Only newer Windows 11 builds have the
+    /// setting; elsewhere this does nothing and the overlay's own pacing
+    /// drops the surplus frames.
+    pub(crate) fn set_min_update_interval(&self, interval: Option<Duration>) {
+        let ticks = interval.map_or(0, |interval| {
+            i64::try_from(interval.as_nanos() / 100).unwrap_or(i64::MAX)
+        });
+        let _ = self
+            .session
+            .SetMinUpdateInterval(TimeSpan { duration: ticks });
     }
 
     /// Whether the captured window was closed or the monitor disconnected.

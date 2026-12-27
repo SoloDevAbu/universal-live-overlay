@@ -8,14 +8,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIEWPORT, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionEffectGroup, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_PRESENT, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain2,
 };
@@ -63,6 +63,9 @@ pub struct OverlaySurface {
     composition: IDCompositionDevice,
     target: IDCompositionTarget,
     visual: IDCompositionVisual,
+    /// Created the first time the overlay is made translucent.
+    effect: Option<IDCompositionEffectGroup>,
+    opacity: f32,
     render_target: Option<ID3D11RenderTargetView>,
     size: PixelSize,
     /// The scale the visual currently shows the buffers with.
@@ -134,6 +137,8 @@ impl OverlaySurface {
             composition: composition.clone(),
             target,
             visual,
+            effect: None,
+            opacity: 1.0,
             render_target: None,
             size,
             applied_scale: [1.0, 1.0],
@@ -211,6 +216,66 @@ impl OverlaySurface {
     /// vertically. `[1.0, 1.0]` when the buffers have the size they are shown at.
     pub fn stretch(&self) -> [f32; 2] {
         self.applied_scale
+    }
+
+    /// How opaque the compositor shows the overlay, from 0 (invisible) to 1.
+    /// Applied by the compositor, so it takes effect without a new frame and
+    /// costs no extra draw.
+    pub fn set_opacity(&mut self, opacity: f32) -> Result<()> {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity == self.opacity {
+            return Ok(());
+        }
+        // SAFETY: plain COM calls on live interfaces.
+        unsafe {
+            let effect = match &self.effect {
+                Some(effect) => effect.clone(),
+                None => {
+                    let effect = self
+                        .composition
+                        .CreateEffectGroup()
+                        .context("create opacity effect")?;
+                    self.visual
+                        .SetEffect(&effect)
+                        .context("attach opacity effect")?;
+                    self.effect = Some(effect.clone());
+                    effect
+                }
+            };
+            effect.SetOpacity2(opacity).context("set opacity")?;
+            self.composition.Commit().context("commit composition")?;
+        }
+        self.opacity = opacity;
+        Ok(())
+    }
+
+    /// The opacity last set with [`OverlaySurface::set_opacity`].
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
+    /// Replaces the picture on screen with nothing: fully transparent. Used
+    /// before a window is handed to another overlay, so it never shows what
+    /// the previous one did.
+    pub fn clear(&mut self, gpu: &GpuDevice) -> Result<()> {
+        let render_target = self.render_target(gpu)?;
+        // SAFETY: plain COM calls; the view belongs to `gpu`'s device.
+        unsafe {
+            gpu.context()
+                .ClearRenderTargetView(&render_target, &[0.0, 0.0, 0.0, 0.0]);
+            // Never waits: the caller has not waited for the swap chain, and
+            // a window that is not on screen may never free it. A swap chain
+            // that is busy fails here, and the caller takes another window.
+            self.swap_chain.Present(1, DXGI_PRESENT_DO_NOT_WAIT)
+        }
+        .ok()
+        .map_err(|error| classify("present", error))
+    }
+
+    /// Whether the swap chain can take a frame now. A `true` answer uses up
+    /// the signal, so it must be followed by one [`OverlaySurface::present`].
+    pub fn take_ready(&self) -> bool {
+        self.wait_until_ready(std::time::Duration::ZERO)
     }
 
     /// Draws `frame`, scaled to fill the surface. `crop` picks a part of the
@@ -301,6 +366,14 @@ impl OverlaySurface {
     pub fn back_buffer(&self) -> Result<ID3D11Texture2D> {
         // SAFETY: plain COM call on a live swap chain.
         unsafe { self.swap_chain.GetBuffer(0) }.context("get back buffer")
+    }
+
+    /// The buffer that was presented last, read-only. For tests that check
+    /// what an overlay shows. With the flip model, buffers other than the
+    /// first can be read but not drawn into.
+    pub fn front_buffer(&self) -> Result<ID3D11Texture2D> {
+        // SAFETY: plain COM call on a live swap chain.
+        unsafe { self.swap_chain.GetBuffer(1) }.context("get front buffer")
     }
 
     /// Forgets cached texture views. Call when the source was replaced or
