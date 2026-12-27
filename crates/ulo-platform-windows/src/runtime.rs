@@ -261,6 +261,8 @@ pub struct SurfaceProbe {
     pub dragging: bool,
     /// Whether the overlay holds a copy of the picture it is frozen on.
     pub holds_still: bool,
+    /// Whether the overlay is owed one frame although it is frozen.
+    pub owed_picture: bool,
 }
 
 /// One frame an overlay presented, for benchmarks.
@@ -1296,8 +1298,13 @@ impl Runtime {
                 // one more frame and keeps a copy of it, so it can draw the
                 // picture again at another size or with another look after
                 // the source has taken its buffer back.
+                // An overlay that is not on screen or has no source keeps
+                // what it had: there is no "now" to stop on, and a frame
+                // taken when it comes back would be newer than the freeze.
                 state.still = None;
-                state.blank = true;
+                if old.visible && spec.visible && state.session.is_some() {
+                    state.blank = true;
+                }
             } else {
                 state.still = None;
                 state.pacer.reset();
@@ -1812,6 +1819,7 @@ impl Runtime {
                 .is_some_and(OverlaySurface::shows_controls),
             dragging: state.drag.is_some(),
             holds_still: state.still.is_some(),
+            owed_picture: state.blank,
         })
     }
 

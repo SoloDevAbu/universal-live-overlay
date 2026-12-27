@@ -279,9 +279,11 @@ impl Actions {
 
     fn toggle_all(&mut self) {
         let overlays = self.host.overlays();
+        // What is on the screen: privacy mode takes a sensitive overlay
+        // off it without changing the user's own choice.
         let visible: Vec<OverlayId> = overlays
             .iter()
-            .filter(|overlay| overlay.config.visible)
+            .filter(|overlay| overlay.config.visible && !overlay.hidden_by_privacy_mode)
             .map(|overlay| overlay.id)
             .collect();
         if !visible.is_empty() {
@@ -315,14 +317,19 @@ impl Actions {
         }
     }
 
-    /// The visible overlay the pointer is over. Where several overlap, the
-    /// newest one, which is the one most likely on top.
+    /// The overlay on the screen that the pointer is over (not one that
+    /// privacy mode has hidden). Where several overlap, the newest one,
+    /// which is the one most likely on top.
     fn overlay_under(&self, pointer: Option<&Pointer>) -> Option<OverlayInfo> {
         let pointer = pointer?;
         self.host
             .overlays()
             .into_iter()
-            .filter(|overlay| overlay.config.visible && pointer.is_over(overlay.config.frame))
+            .filter(|overlay| {
+                overlay.config.visible
+                    && !overlay.hidden_by_privacy_mode
+                    && pointer.is_over(overlay.config.frame)
+            })
             .max_by_key(|overlay| overlay.id)
     }
 }
@@ -613,6 +620,41 @@ mod tests {
         rig.host.set_visible(&[first], false);
         rig.run(ShortcutAction::ToggleAll, None);
         assert_eq!(rig.visible(), [first, second]);
+    }
+
+    #[test]
+    fn an_overlay_hidden_by_privacy_mode_is_not_on_the_screen_for_shortcuts() {
+        let rig = Rig::new();
+        let below = rig.overlay(WINDOW, A, false);
+        // Newer, on the same spot, and sensitive.
+        let private = rig.overlay(MONITOR, A, false);
+        let sensitive = OverlayPatch {
+            sensitive: Some(true),
+            ..Default::default()
+        };
+        rig.host.update(private, &sensitive).expect("update");
+        rig.host.set_privacy_mode(true);
+        let click_through = |id: OverlayId| {
+            let overlays = rig.host.overlays();
+            let overlay = overlays.iter().find(|overlay| overlay.id == id);
+            overlay.expect("overlay").config.click_through
+        };
+
+        // The pointer is over the overlay that is really there.
+        let inside = Point {
+            x: A.x + 10,
+            y: A.y + 10,
+        };
+        rig.run(ShortcutAction::ToggleClickThrough, Some(inside));
+        assert!(click_through(below));
+        assert!(!click_through(private));
+
+        // "Hide all" hides what is on the screen, and the next press brings
+        // it back, although the hidden one counts as visible to its owner.
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), [private]);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), [below, private]);
     }
 
     #[test]

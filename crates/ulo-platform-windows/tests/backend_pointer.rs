@@ -339,9 +339,12 @@ fn the_controls_show_under_the_pointer_and_do_what_they_stand_for() {
         |rig| rig.engine.overlay(id).is_ok_and(|info| info.frozen),
     );
     assert!(frozen, "the first control freezes the overlay");
+    let kept = rig.wait_until(PATIENCE, || {}, |rig| rig.probe(id).holds_still);
     assert!(
-        rig.wait_until(PATIENCE, || {}, |rig| rig.probe(id).holds_still),
-        "and the overlay keeps the picture it stopped on"
+        kept,
+        "and the overlay keeps the picture it stopped on: {:?}, {:?}",
+        rig.probe(id),
+        rig.stats()
     );
     assert_eq!(rig.probe(id).frame, FRAME, "a control does not move it");
 

@@ -137,6 +137,41 @@ fn a_reused_window_shows_nothing_of_the_overlay_before_it() {
 }
 
 #[test]
+fn an_overlay_frozen_on_a_source_that_stands_still_keeps_its_picture() {
+    if !capture_available() {
+        return;
+    }
+    let window = SourceWindow::show();
+    let mut rig = Rig::new();
+    let id = rig.overlay_of(&window, FRAME).id;
+    assert!(rig.wait_until(
+        PATIENCE,
+        || window.repaint(),
+        |rig| rig.shows(id, SOURCE_COLOR)
+    ));
+    // Long enough for no frame to be on its way any more.
+    rig.run_for(Duration::from_millis(600), || {});
+    rig.update(
+        id,
+        OverlayPatch {
+            frozen: Some(true),
+            ..Default::default()
+        },
+    );
+    // The source sends nothing by itself; the overlay asks for the frame
+    // it stops on.
+    let kept = rig.wait_until(PATIENCE, || {}, |rig| rig.probe(id).holds_still);
+    assert!(
+        kept,
+        "the overlay keeps the picture it stopped on: {:?}, {:?}",
+        rig.probe(id),
+        rig.stats()
+    );
+    assert!(!rig.probe(id).owed_picture);
+    assert!(rig.shows(id, SOURCE_COLOR));
+}
+
+#[test]
 fn hidden_and_frozen_overlays_draw_nothing_and_an_unwatched_source_is_not_read() {
     if !capture_available() {
         return;
