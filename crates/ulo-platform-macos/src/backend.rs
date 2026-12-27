@@ -30,10 +30,10 @@ use ulo_core::engine::{
 use ulo_core::{Rect, Size};
 
 use crate::activity::ActivityGauge;
-use crate::capture::{self, ShareableContent, StreamEvents, WindowDetails};
+use crate::capture::{self, OwnWindows, ShareableContent, StreamEvents, WindowDetails};
 use crate::desktop::{self, Desktop, Display, PointRect};
 use crate::gpu::GpuContext;
-use crate::hub::{Hub, Outlet, SharedView, SourceRef, View, lock};
+use crate::hub::{Hub, Outlet, SharedView, SourceRef, SourceSpec, View, lock};
 use crate::main_thread::{MainBound, on_main};
 use crate::overlay::{OverlayOptions, OverlayPanel};
 use crate::stats::PresenterStats;
@@ -47,6 +47,12 @@ const CONTENT_MAX_AGE: Duration = Duration::from_millis(500);
 /// Windows smaller than this on either side are helper windows nobody wants
 /// to mirror. In points.
 const MIN_WINDOW_SIDE: f64 = 16.0;
+
+/// How often, and how long apart, a display capture asks the system for a
+/// list that names this app. The window server takes a moment to tell
+/// ScreenCaptureKit about a window that was just created.
+const OWN_APP_ATTEMPTS: u32 = 10;
+const OWN_APP_RETRY: Duration = Duration::from_millis(100);
 
 /// The macOS release from which ScreenCaptureKit shows windows that ask to
 /// be left out of captures.
@@ -412,18 +418,39 @@ impl MacBackend {
             feed.restart(hub)?;
             return Ok(feed);
         }
-        // The list a moment old is good enough to find the source in; the
-        // system refuses the start itself when the source has gone since.
-        let content = self.content(false)?;
+        let (content, own_windows) = match target {
+            // The list a moment old is good enough to find a window in; the
+            // system refuses the start itself when it has gone since.
+            capture::CaptureTarget::Window(_) => (self.content(false)?, OwnWindows::Include),
+            // Only a test shows the app's own windows in a display capture.
+            capture::CaptureTarget::Display(_) if self.options.capture_own_windows => {
+                (self.content(false)?, OwnWindows::Include)
+            }
+            // Overlays, and the app's own window, never show up in a display
+            // capture: an overlay showing itself is a hall of mirrors. The
+            // filter can only name this app once the system lists it, which
+            // needs a list made after the overlay's window was created.
+            capture::CaptureTarget::Display(_) => {
+                let mut content = self.content(true)?;
+                for _ in 1..OWN_APP_ATTEMPTS {
+                    if content.lists_this_app() {
+                        break;
+                    }
+                    std::thread::sleep(OWN_APP_RETRY);
+                    content = self.content(true)?;
+                }
+                (content, OwnWindows::Exclude)
+            }
+        };
         let frames = hub.clone();
         let idle = hub.clone();
         let stopped = hub.clone();
+        let settings = hub.settings();
         let session = capture::CaptureSession::start_with_events(
             &content,
             target,
-            &hub.settings(),
-            // Overlays, and the app's own window, never show up in a capture.
-            !self.options.capture_own_windows,
+            &settings,
+            own_windows,
             move |frame| frames.frame(frame),
             StreamEvents {
                 idle: Some(Box::new(move || idle.idle())),
@@ -435,7 +462,7 @@ impl MacBackend {
             MacError::Capture(_) => BackendError::SourceRefused,
             other => backend_error(other),
         })?;
-        hub.set_control(session.control());
+        hub.set_control(session.control(), settings);
         Ok(Feed::Stream { _session: session })
     }
 }
@@ -529,6 +556,7 @@ impl CaptureBackend for MacBackend {
         autoreleasepool(|_| {
             self.check_ready()?;
             let desktop = Desktop::current();
+            let mut window_scale = 1.0;
             let (source, target, source_size) = match key.target {
                 CaptureTarget::Monitor { id } => {
                     let id = u32::try_from(id).map_err(|_| BackendError::SourceNotFound)?;
@@ -553,10 +581,10 @@ impl CaptureBackend for MacBackend {
                 }
                 CaptureTarget::Window { id } => {
                     let window = self.find_window(id)?;
-                    let scale = desktop.scale_at(window.frame);
+                    window_scale = desktop.scale_at(window.frame);
                     let size = Size::new(
-                        (window.frame.width * scale).round().max(0.0) as u32,
-                        (window.frame.height * scale).round().max(0.0) as u32,
+                        (window.frame.width * window_scale).round().max(0.0) as u32,
+                        (window.frame.height * window_scale).round().max(0.0) as u32,
                     );
                     (
                         SourceRef::Window(window.id),
@@ -570,9 +598,12 @@ impl CaptureBackend for MacBackend {
             }
             let hub = Hub::new(
                 id,
-                source,
-                source_size,
-                key.show_cursor,
+                SourceSpec {
+                    source,
+                    size: source_size,
+                    window_scale,
+                    show_cursor: key.show_cursor,
+                },
                 *tuning,
                 self.events.clone(),
                 self.gauge.clone(),

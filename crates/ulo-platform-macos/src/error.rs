@@ -19,6 +19,8 @@ pub enum MacError {
     SourceUnavailable,
     #[error("ScreenCaptureKit: {0}")]
     Capture(String),
+    #[error("the app's own windows could not be kept out of the capture")]
+    SelfExclusion,
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
 }

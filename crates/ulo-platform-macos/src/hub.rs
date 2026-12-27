@@ -59,6 +59,19 @@ pub(crate) enum SourceRef {
     Synthetic,
 }
 
+/// The source of a session as it is when the session starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SourceSpec {
+    pub source: SourceRef,
+    /// In pixels.
+    pub size: Size,
+    /// Pixels per point of a window source. A window dragged to a display
+    /// of another scale keeps it, so its size in pixels, and every crop
+    /// given in them, stays what it was. 1.0 for anything else.
+    pub window_scale: f64,
+    pub show_cursor: bool,
+}
+
 /// What one overlay currently wants drawn. Written by the engine's thread
 /// when a description is applied, read by the capture thread for each frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,12 +178,12 @@ impl Outlet {
 
     /// Hands a frame to the overlay's queue. Never waits. A frame that is
     /// not `forced` is dropped while an earlier one is still being drawn; a
-    /// forced one always gets its turn, because nothing may follow it.
-    fn submit(&self, frame: Frame, params: DrawParams, forced: bool) {
+    /// forced one always gets its turn. Returns whether the frame was taken.
+    fn submit(&self, frame: Frame, params: DrawParams, forced: bool) -> bool {
         if self.busy.swap(true, Ordering::AcqRel) && !forced {
             self.stats.frame_received();
             self.stats.frame_dropped();
-            return;
+            return false;
         }
         let (presenter, busy) = (self.presenter.clone(), self.busy.clone());
         self.queue.exec_async(move || {
@@ -181,6 +194,7 @@ impl Outlet {
             }
             busy.store(false, Ordering::Release);
         });
+        true
     }
 
     /// Waits until every frame handed over so far has been dealt with. Call
@@ -203,6 +217,15 @@ struct Connection {
     outlet: Outlet,
     view: SharedView,
     pacer: FramePacer,
+    /// Which frame the overlay was last given, see [`frame_mark`]. When the
+    /// source goes still, an overlay that is behind the newest frame is
+    /// given it, so no overlay rests on a picture its source has left.
+    given: Option<u64>,
+}
+
+/// Tells one frame of a session from another: its capture time.
+fn frame_mark(frame: &Frame) -> u64 {
+    frame.host_time().to_bits()
 }
 
 impl Connection {
@@ -226,7 +249,15 @@ impl Connection {
                 .crop
                 .and_then(|crop| crop_in_frame(crop, source_size, frame.size())),
         };
-        self.outlet.submit(frame.clone(), params, forced);
+        if self.outlet.submit(frame.clone(), params, forced) {
+            self.given = Some(frame_mark(frame));
+        }
+    }
+
+    /// Whether the overlay wants frames and has not been given `frame`:
+    /// its pacer held the frame back, or it was busy when the frame came.
+    fn is_behind(&self, frame: &Frame) -> bool {
+        self.given != Some(frame_mark(frame)) && lock(&self.view).wants_frames()
     }
 }
 
@@ -269,6 +300,8 @@ struct State {
     /// one that was just shown or resized, has a picture at once.
     last_frame: Option<Frame>,
     source_size: Size,
+    /// See [`SourceSpec::window_scale`].
+    window_scale: f64,
     show_cursor: bool,
     tuning: SessionTuning,
     adaptive: AdaptiveRate,
@@ -277,6 +310,9 @@ struct State {
     /// The settings the stream was last asked to run with.
     requested: StreamSettings,
     control: Option<StreamControl>,
+    /// Set when the stream refused its last settings. They are sent again
+    /// with the next look at the source.
+    refused: Arc<AtomicBool>,
     last_source_check: Duration,
     /// Runs while some overlay wants this session's frames.
     watch: Option<Watch>,
@@ -294,16 +330,21 @@ impl State {
         }
     }
 
-    /// Brings the running stream in line with the current tuning and source size.
+    /// Brings the running stream in line with the current tuning and
+    /// source size. Before the stream exists nothing is sent, and nothing
+    /// counts as requested: [`Hub::set_control`] catches up.
     fn reconfigure(&mut self) {
         let settings = self.settings();
-        if settings == self.requested {
+        let refused = self.refused.swap(false, Ordering::AcqRel);
+        if settings == self.requested && !refused {
             return;
         }
+        let Some(control) = &self.control else {
+            return;
+        };
         self.requested = settings;
-        if let Some(control) = &self.control {
-            control.reconfigure(&settings);
-        }
+        let flag = self.refused.clone();
+        control.reconfigure(&settings, move || flag.store(true, Ordering::Release));
     }
 }
 
@@ -346,18 +387,23 @@ fn now() -> Duration {
 impl Hub {
     pub(crate) fn new(
         id: SessionId,
-        source: SourceRef,
-        source_size: Size,
-        show_cursor: bool,
+        spec: SourceSpec,
         tuning: SessionTuning,
         events: EventSink,
         gauge: Arc<ActivityGauge>,
     ) -> Arc<Self> {
+        let SourceSpec {
+            source,
+            size: source_size,
+            window_scale,
+            show_cursor,
+        } = spec;
         let mut state = State {
             closed: false,
             connections: Vec::new(),
             last_frame: None,
             source_size,
+            window_scale,
             show_cursor,
             tuning,
             adaptive: AdaptiveRate::new(tuning.demand.unwrap_or_default(), tuning.adaptive),
@@ -368,6 +414,7 @@ impl Hub {
                 show_cursor,
             },
             control: None,
+            refused: Arc::new(AtomicBool::new(false)),
             last_source_check: now(),
             watch: None,
         };
@@ -394,12 +441,17 @@ impl Hub {
         lock(&self.state).settings()
     }
 
-    /// Gives the hub the means to change the running stream.
-    pub(crate) fn set_control(&self, control: StreamControl) {
+    /// Gives the hub the means to change the running stream, which was
+    /// started with `started`. Whatever changed while the stream was
+    /// starting (a new demand, a source that was just resized) is sent now.
+    pub(crate) fn set_control(&self, control: StreamControl, started: StreamSettings) {
         let mut state = lock(&self.state);
-        if !state.closed {
-            state.control = Some(control);
+        if state.closed {
+            return;
         }
+        state.control = Some(control);
+        state.requested = started;
+        state.reconfigure();
     }
 
     pub(crate) fn ended(&self) -> Option<SessionEndReason> {
@@ -446,8 +498,29 @@ impl Hub {
         if state.closed || self.ended().is_some() {
             return;
         }
-        state.last_source_check = now();
+        let now = now();
+        state.last_source_check = now;
         self.look_at_source(&mut state);
+        self.catch_up(&mut state, now);
+    }
+
+    /// Gives the newest frame to every overlay that wants frames and has
+    /// not had it, as far as each one's pacing allows. Called when no new
+    /// frame is coming, so an overlay slower than its source ends on the
+    /// same picture as the source.
+    fn catch_up(&self, state: &mut State, now: Duration) {
+        if state.tuning.demand.is_none() || self.ended().is_some() {
+            return;
+        }
+        let Some(frame) = state.last_frame.clone() else {
+            return;
+        };
+        let source_size = state.source_size;
+        for connection in &mut state.connections {
+            if connection.is_behind(&frame) {
+                connection.draw(&frame, source_size, now, false);
+            }
+        }
     }
 
     /// Records the end of the capture and reports it, once.
@@ -496,6 +569,7 @@ impl Hub {
             return;
         }
         self.check_source(&mut state, now);
+        self.catch_up(&mut state, now);
         // A source that has been still for the longest step of the adaptive
         // slowdown no longer needs the system kept at full attention. The
         // first new frame takes the activity back.
@@ -535,6 +609,8 @@ impl Hub {
 
     /// Ends the session when its source is gone, and follows its size.
     fn look_at_source(&self, state: &mut State) {
+        // Settings the stream refused are sent again.
+        state.reconfigure();
         let size = match self.source {
             SourceRef::Synthetic => return,
             SourceRef::Display(id) => {
@@ -547,7 +623,7 @@ impl Hub {
                 let Some(bounds) = desktop::window_bounds(id) else {
                     return self.end(state, SessionEndReason::SourceClosed);
                 };
-                let scale = Desktop::current().scale_at(bounds);
+                let scale = state.window_scale;
                 Some(Size::new(
                     (bounds.width * scale).round().max(0.0) as u32,
                     (bounds.height * scale).round().max(0.0) as u32,
@@ -602,6 +678,7 @@ impl Hub {
             outlet,
             view,
             pacer: FramePacer::new(rate),
+            given: None,
         };
         if let Some(frame) = state.last_frame.clone() {
             connection.draw(&frame, state.source_size, now(), true);
@@ -686,9 +763,12 @@ mod tests {
         let gauge = Arc::new(ActivityGauge::default());
         let hub = Hub::new(
             SessionId(7),
-            SourceRef::Synthetic,
-            Size::new(1920, 1080),
-            true,
+            SourceSpec {
+                source: SourceRef::Synthetic,
+                size: Size::new(1920, 1080),
+                window_scale: 1.0,
+                show_cursor: true,
+            },
             tuning(demand),
             EventSink::new(move |event| {
                 let _ = sender.send(event);

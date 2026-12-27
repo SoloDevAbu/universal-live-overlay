@@ -203,6 +203,13 @@ impl ShareableContent {
         }
     }
 
+    /// Whether the list names this process, which it does once the process
+    /// owns a window the window server knows. Only then can a display
+    /// capture leave the app's own windows out.
+    pub(crate) fn lists_this_app(&self) -> bool {
+        self.current_application().is_some()
+    }
+
     pub(crate) fn has_display(&self, id: u32) -> bool {
         self.display(id).is_some()
     }
@@ -264,6 +271,19 @@ pub struct CaptureConfig {
 }
 
 type Sink = Box<dyn FnMut(Frame) + Send>;
+
+/// What a display capture does with this application's own windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnWindows {
+    /// They are captured like any other.
+    Include,
+    /// They are left out when the system lists this application, and
+    /// captured otherwise.
+    ExcludeIfListed,
+    /// They are left out, and the capture does not start when that cannot
+    /// be arranged: an overlay must never show itself.
+    Exclude,
+}
 
 /// What a capture reports besides frames. Both run on ScreenCaptureKit's
 /// threads and must not block.
@@ -446,7 +466,11 @@ impl CaptureSession {
             content,
             target,
             &StreamSettings::from(config),
-            config.exclude_own_windows,
+            if config.exclude_own_windows {
+                OwnWindows::ExcludeIfListed
+            } else {
+                OwnWindows::Include
+            },
             sink,
             StreamEvents::default(),
         )
@@ -458,14 +482,14 @@ impl CaptureSession {
         content: &ShareableContent,
         target: CaptureTarget,
         settings: &StreamSettings,
-        exclude_own_windows: bool,
+        own_windows: OwnWindows,
         sink: impl FnMut(Frame) + Send + 'static,
         events: StreamEvents,
     ) -> Result<Self, MacError> {
         if settings.frame_size.is_empty() || settings.frame_interval.is_zero() {
             return Err(MacError::EmptySize);
         }
-        let filter = content_filter(content, target, exclude_own_windows)?;
+        let filter = content_filter(content, target, own_windows)?;
         let configuration = stream_configuration(settings);
 
         let output = StreamOutput::new(Box::new(sink), events);
@@ -610,9 +634,13 @@ fn stream_configuration(settings: &StreamSettings) -> Retained<SCStreamConfigura
         configuration.setScalesToFit(true);
         // A window is captured without the shadow the system draws around it.
         configuration.setIgnoreShadowsSingleWindow(true);
-        // One frame on screen, one being drawn, one being captured, and the
-        // one the session keeps to show a still source to a new overlay.
-        configuration.setQueueDepth(4);
+        // One frame being captured, the one the session keeps to show a
+        // still source to a new overlay, and the frames overlays are drawing.
+        // Overlays of one source normally draw the same frame; only an
+        // overlay that waits for a drawable holds on to an older one, and
+        // this leaves room for three of those before the capture has no
+        // surface left to write into.
+        configuration.setQueueDepth(6);
         configuration
     }
 }
@@ -629,14 +657,19 @@ unsafe impl Sync for StreamControl {}
 
 impl StreamControl {
     /// Asks the stream to continue with new settings. Does not wait: the
-    /// stream switches over within a few frames. A stream that has ended
-    /// ignores the request.
-    pub(crate) fn reconfigure(&self, settings: &StreamSettings) {
+    /// stream switches over within a few frames. `refused` runs, on one of
+    /// ScreenCaptureKit's threads, when the stream did not take the
+    /// settings, so the caller can ask again.
+    pub(crate) fn reconfigure(
+        &self,
+        settings: &StreamSettings,
+        refused: impl Fn() + Send + Sync + 'static,
+    ) {
         if settings.frame_size.is_empty() || settings.frame_interval.is_zero() {
             return;
         }
         let configuration = stream_configuration(settings);
-        let handler = RcBlock::new(|error: *mut NSError| {
+        let handler = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: null or a valid error for the duration of the call.
             if let Some(error) = unsafe { error.as_ref() } {
                 tracing::debug!(
@@ -644,6 +677,7 @@ impl StreamControl {
                     code = error.code(),
                     "capture settings were not applied"
                 );
+                refused();
             }
         });
         // SAFETY: the configuration is valid and the block is copied by
@@ -658,7 +692,7 @@ impl StreamControl {
 fn content_filter(
     content: &ShareableContent,
     target: CaptureTarget,
-    exclude_own_windows: bool,
+    own_windows: OwnWindows,
 ) -> Result<Retained<SCContentFilter>, MacError> {
     match target {
         CaptureTarget::Window(id) => {
@@ -670,9 +704,15 @@ fn content_filter(
         }
         CaptureTarget::Display(id) => {
             let display = content.display(id).ok_or(MacError::SourceUnavailable)?;
-            let own_application = exclude_own_windows
-                .then(|| content.current_application())
-                .flatten();
+            let own_application = match own_windows {
+                OwnWindows::Include => None,
+                OwnWindows::ExcludeIfListed => content.current_application(),
+                OwnWindows::Exclude => Some(
+                    content
+                        .current_application()
+                        .ok_or(MacError::SelfExclusion)?,
+                ),
+            };
             let no_windows = NSArray::<SCWindow>::new();
             // SAFETY: the display and application come from ScreenCaptureKit's own list.
             Ok(unsafe {

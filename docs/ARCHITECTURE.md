@@ -185,9 +185,12 @@ engine worker thread            capture thread, one per session
 - **The newest frame is kept.** ScreenCaptureKit sends nothing while a source stands still, so
   an overlay that joins such a source, comes back from hidden or frozen, or gets another crop
   or size is drawn from the kept frame at once. The cost is one more surface per session.
+  When the source goes still, an overlay whose pacing held back the last frames is given the
+  kept frame, so a 15 FPS overlay ends on the same picture as its 60 FPS source.
 - **No demand.** A stream cannot be paused without ending it. With no demand its frame interval
   is set to five seconds and nothing is drawn; a returning demand sets the rate back. Rate,
-  resolution and cursor changes go through `updateConfiguration`, never a restart.
+  resolution and cursor changes go through `updateConfiguration`, never a restart. Settings the
+  stream refuses are sent again with the next look at the source.
 - **Adaptive rate.** ScreenCaptureKit already stays silent while nothing changes, so there is
   no capture rate to lower. What a still source would cost is the live activity (no App Nap, no
   timer coalescing): a session gives it up after ten seconds of stillness, the last step of
@@ -214,9 +217,13 @@ engine worker thread            capture thread, one per session
   that a shrunken source no longer reaches shows the whole frame instead of nothing. A stop reported by ScreenCaptureKit ends the session too. A session
   nobody watches has no timer and looks the moment a demand returns.
 - **Coordinates.** A position in points becomes desktop pixels by the scale of the display it
-  is on. That is exact with displays of one scale; mixed scales are Phase 5.
-- **Capture exclusion.** Overlays and the app's own window are left out of every capture the
-  app makes, through the content filter. `can_exclude_from_capture` is true only before
+  is on. That is exact with displays of one scale; mixed scales are Phase 5. A window source
+  keeps the scale it had when its session started, so dragging it to a display of another
+  scale changes neither its size in pixels nor what a crop shows.
+- **Capture exclusion.** Overlays and the app's own window are left out of every display
+  capture the app makes, through the content filter. The filter needs the system to list this
+  app, which it does a moment after the app's first window exists; a display capture asks for
+  a fresh list, waits up to a second for the app to appear in it, and does not start without. `can_exclude_from_capture` is true only before
   macOS 15: from there on ScreenCaptureKit shows windows that ask to be left out.
 - **Device loss** does not happen on Apple Silicon, where the GPU is part of the chip, so
   `DeviceLost` is never reported.
