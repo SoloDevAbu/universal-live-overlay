@@ -130,6 +130,30 @@ fn a_crop_shows_only_the_chosen_part() {
     assert_quadrants(&drawn(&gpu, &mut overlay), [RED, GREEN, BLUE, YELLOW]);
 }
 
+/// What a crop leaves out stays out, also where smoothing an enlarged
+/// picture would reach half a pixel past the edge of the crop.
+#[test]
+fn an_enlarged_crop_shows_nothing_from_beside_it() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(512, 512));
+    // The bottom-right quadrant, four times as large.
+    overlay.set_crop(Some(SourceCrop {
+        x: 128,
+        y: 128,
+        width: 128,
+        height: 128,
+    }));
+    let image = drawn(&gpu, &mut overlay);
+    // Along the two edges where the other quadrants begin.
+    for (x, y) in [(0, 0), (1, 1), (0, 300), (300, 0), (0, 511), (511, 0)] {
+        assert_eq!(
+            image.rgba(x, y),
+            Some([255, 255, 0, 255]),
+            "pixel {x},{y} has colour from beside the crop"
+        );
+    }
+}
+
 #[test]
 fn the_surface_follows_the_window_size() {
     let gpu = gpu();

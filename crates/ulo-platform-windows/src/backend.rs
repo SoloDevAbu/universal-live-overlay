@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::JoinHandle;
 
 use ulo_core::Size;
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, CaptureBackend, CaptureSession, CaptureTarget, EventSink,
     OverlayId, OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionKey,
@@ -171,6 +172,11 @@ impl CaptureBackend for WindowsBackend {
 
     fn request_permission(&mut self) -> PermissionState {
         PermissionState::Granted
+    }
+
+    fn desktop_layout(&mut self) -> Option<DesktopLayout> {
+        // Plain questions to the system; no window is read.
+        Some(crate::sources::desktop_layout())
     }
 
     fn list_sources(&mut self) -> Result<SourceList, BackendError> {

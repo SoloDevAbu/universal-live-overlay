@@ -350,8 +350,9 @@ struct SurfaceState {
     failing: bool,
     /// When the overlay last presented a frame.
     last_present: Option<Duration>,
-    /// The picture went with a lost device. Such an overlay takes one frame
-    /// even while frozen, or it would stay an empty window.
+    /// The overlay is owed one frame even while frozen: its picture went
+    /// with a lost device and it would stay an empty window, or it has
+    /// just been frozen and has no copy yet of the picture to stop on.
     blank: bool,
 }
 
@@ -359,11 +360,6 @@ struct SurfaceState {
 struct SessionState {
     /// Dropped as soon as the session has ended.
     capture: Option<WgcSession>,
-    /// The newest frame taken from the capture, kept so an overlay that
-    /// freezes can copy the picture it is showing. One buffer of the
-    /// capture's two stays with it; the other is free for the next frame,
-    /// and this one goes back the moment that frame is taken.
-    last: Option<Rc<Frame>>,
     monitor: bool,
     demand: Option<RefreshRate>,
     source_size: Size,
@@ -634,7 +630,6 @@ impl Runtime {
                     .send(BackendEvent::SourceResized { session: id, size });
             }
             let frame = Rc::new(frame);
-            session.last = Some(Rc::clone(&frame));
             for state in self.surfaces.values_mut() {
                 if state.session != Some(id)
                     || !state.spec.visible
@@ -915,7 +910,6 @@ impl Runtime {
             id,
             SessionState {
                 capture: Some(capture),
-                last: None,
                 monitor,
                 demand: tuning.demand,
                 source_size: size,
@@ -960,7 +954,6 @@ impl Runtime {
         if resumed {
             // What waited in the pool is as old as the moment the last
             // overlay stopped looking. The source must send what it shows now.
-            session.last = None;
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
@@ -998,7 +991,6 @@ impl Runtime {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        session.last = None;
         if session.capture.take().is_some() && session.monitor {
             self.monitor_sessions = self.monitor_sessions.saturating_sub(1);
             if let Err(error) = self.apply_exclusion() {
@@ -1287,21 +1279,12 @@ impl Runtime {
         if spec.frozen != old.frozen {
             state.spec.frozen = spec.frozen;
             if spec.frozen {
-                // The picture the overlay stops on is the newest the source
-                // has delivered. The overlay copies it, so it can draw it
-                // again at another size or with another look after the
-                // source has taken its buffer back.
-                state.pending = None;
-                let last = state
-                    .session
-                    .and_then(|id| self.sessions.get(&id))
-                    .and_then(|session| session.last.as_ref());
-                state.still = match (last, self.gpu.as_ref()) {
-                    (Some(last), Some(gpu)) if !state.blank => {
-                        copy_frame(gpu, last).ok().map(Rc::new)
-                    }
-                    _ => None,
-                };
+                // The overlay stops on the source as it is now: it takes
+                // one more frame and keeps a copy of it, so it can draw the
+                // picture again at another size or with another look after
+                // the source has taken its buffer back.
+                state.still = None;
+                state.blank = true;
             } else {
                 state.still = None;
                 state.pacer.reset();
@@ -1325,9 +1308,20 @@ impl Runtime {
             // The pointer no longer reaches the window, and nothing says so.
             state.hover = false;
             state.hot = None;
-            state.pressed = None;
-            if state.drag.take().is_some() {
+            let pressed = state.pressed.take().is_some();
+            let drag = state.drag.take();
+            if pressed || drag.is_some() {
                 state.native.window.release_pointer();
+            }
+            // A drag that ends this way ends where the window is, like one
+            // the user lets go of: the engine learns the new frame.
+            if drag.is_some() && state.placed != state.spec.frame {
+                state.spec.frame = state.placed;
+                self.events.send(BackendEvent::SurfaceMoved {
+                    overlay: state.overlay,
+                    frame: state.placed,
+                });
+                wants_frame = true;
             }
         }
         sync_shadow(state, excluded);
@@ -1427,6 +1421,7 @@ impl Runtime {
         if state.spec.click_through || state.drag.is_some() || state.pressed.is_some() {
             return;
         }
+        let displaced = settle_place(state, &self.events);
         let local = local_point(state.placed, at);
         if let Some((controls, ..)) = state.controls_for {
             if let Some(control) = controls.control_at(local) {
@@ -1448,6 +1443,9 @@ impl Runtime {
         show_cursor_for(grip);
         sync_controls(state, gpu);
         sync_shadow(state, excluded);
+        if displaced {
+            self.refresh_picture(key);
+        }
     }
 
     fn pointer_move(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
@@ -1467,6 +1465,7 @@ impl Runtime {
             return;
         }
         let Some(drag) = state.drag.as_ref() else {
+            let displaced = settle_place(state, &self.events);
             let local = local_point(state.placed, at);
             let scale = scale_of(&state.native.window);
             let controls = controls_layout(state, scale);
@@ -1483,6 +1482,10 @@ impl Runtime {
                 )
             });
             sync_controls(state, gpu);
+            if displaced {
+                sync_shadow(state, excluded);
+                self.refresh_picture(key);
+            }
             return;
         };
         let keys = drag_keys();
@@ -1601,6 +1604,9 @@ impl Runtime {
         {
             state.session = None;
             state.pending = None;
+            // The picture a frozen overlay keeps belongs to this source. It
+            // must never be drawn with a description made for another one.
+            state.still = None;
             if let Some(swap) = state.native.swap.as_mut() {
                 swap.forget_source_textures();
             }
@@ -1902,6 +1908,27 @@ fn has_blank(surfaces: &BTreeMap<u32, SurfaceState>, session: SessionId) -> bool
 /// Scale of the monitor a window is on, in percent.
 fn scale_of(window: &OverlayWindow) -> u32 {
     (window.dpi() * 100 / BASE_DPI).max(1)
+}
+
+/// Takes over where the window really is when the system moved it without
+/// anyone asking: a monitor went away, or the arrangement changed. The
+/// pointer is then tested against the real place, and the engine learns
+/// it. Returns whether the place changed.
+fn settle_place(state: &mut SurfaceState, events: &EventSink) -> bool {
+    let Ok(real) = state.native.window.rect() else {
+        return false;
+    };
+    let real = Rect::new(real.x, real.y, real.width, real.height);
+    if real == state.placed || real.width == 0 || real.height == 0 {
+        return false;
+    }
+    state.placed = real;
+    state.spec.frame = real;
+    events.send(BackendEvent::SurfaceMoved {
+        overlay: state.overlay,
+        frame: real,
+    });
+    true
 }
 
 /// A desktop pixel as a point of the overlay at `placed`.

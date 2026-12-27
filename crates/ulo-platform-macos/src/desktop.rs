@@ -249,6 +249,15 @@ impl Desktop {
         self.layout.point_to_pixels((x, self.primary_height() - y))
     }
 
+    /// A rectangle in AppKit points (as `NSWindow.frame` gives it) as
+    /// desktop pixels: the reverse of [`Desktop::to_appkit`].
+    pub(crate) fn appkit_to_pixels(&self, rect: PointRect) -> Rect {
+        self.to_pixels(PointRect {
+            y: self.primary_height() - rect.y - rect.height,
+            ..rect
+        })
+    }
+
     pub(crate) fn displays(&self) -> &[Display] {
         &self.displays
     }

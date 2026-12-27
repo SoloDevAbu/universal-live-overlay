@@ -63,6 +63,7 @@ pub struct GpuDevice {
     adapter_name: String,
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
+    dressed_shader: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     draw_buffer: ID3D11Buffer,
 }
@@ -88,9 +89,11 @@ impl GpuDevice {
             unsafe { DCompositionCreateDevice(&dxgi_device) }.context("create composition")?;
 
         let vertex_code = compile(SHADER_SOURCE, s!("vs_main"), s!("vs_5_0"))?;
-        let pixel_code = compile(SHADER_SOURCE, s!("ps_main"), s!("ps_5_0"))?;
+        let pixel_code = compile(SHADER_SOURCE, s!("ps_plain"), s!("ps_5_0"))?;
+        let dressed_code = compile(SHADER_SOURCE, s!("ps_dressed"), s!("ps_5_0"))?;
         let mut vertex_shader = None;
         let mut pixel_shader = None;
+        let mut dressed_shader = None;
         let mut sampler = None;
         let mut draw_buffer = None;
         let sampler_desc = D3D11_SAMPLER_DESC {
@@ -118,6 +121,9 @@ impl GpuDevice {
                 .CreatePixelShader(blob_bytes(&pixel_code), None, Some(&mut pixel_shader))
                 .context("create pixel shader")?;
             device
+                .CreatePixelShader(blob_bytes(&dressed_code), None, Some(&mut dressed_shader))
+                .context("create pixel shader")?;
+            device
                 .CreateSamplerState(&sampler_desc, Some(&mut sampler))
                 .context("create sampler")?;
             device
@@ -134,6 +140,7 @@ impl GpuDevice {
             adapter_name,
             vertex_shader: created(vertex_shader, "create vertex shader")?,
             pixel_shader: created(pixel_shader, "create pixel shader")?,
+            dressed_shader: created(dressed_shader, "create pixel shader")?,
             sampler: created(sampler, "create sampler")?,
             draw_buffer: created(draw_buffer, "create constant buffer")?,
         })
@@ -189,8 +196,14 @@ impl GpuDevice {
         &self.vertex_shader
     }
 
+    /// Draws the bare picture.
     pub(crate) fn pixel_shader(&self) -> &ID3D11PixelShader {
         &self.pixel_shader
+    }
+
+    /// Draws a picture with round corners or a border.
+    pub(crate) fn dressed_shader(&self) -> &ID3D11PixelShader {
+        &self.dressed_shader
     }
 
     pub(crate) fn sampler(&self) -> &ID3D11SamplerState {
@@ -304,15 +317,19 @@ pub(crate) fn created<T>(value: Option<T>, context: &'static str) -> Result<T> {
 // How many floats the constants of a draw call are.
 pub(crate) use ulo_core::look::DRAW_CONSTANTS;
 
-/// One full-window triangle. The pixel shader finds, for the pixel it is
-/// asked for, what the overlay shows there: the part of the source texture
-/// that is drawn into `dest_rect`, the background around it, the border
-/// along the edge, and nothing outside the round corners. Colours leave
-/// premultiplied. Alpha of the picture is forced to 1 because captured
-/// frames can carry alpha that means nothing.
+/// One triangle over the whole viewport and two pixel shaders.
 ///
-/// Without corners and border the shape code is skipped, so a bare overlay
-/// costs one texture read a pixel, as before.
+/// `ps_plain` is the bare picture: one texture read a pixel. The viewport is
+/// set to where the picture goes, and the texture coordinates run across it.
+///
+/// `ps_dressed` is for an overlay with round corners or a border, drawn
+/// with the viewport on the whole target. It finds, for the pixel it is
+/// asked for, what the overlay shows there: the part of the source that is
+/// drawn into `dest_rect`, the background around it, the border along the
+/// edge, and nothing outside the round corners.
+///
+/// Colours leave premultiplied. Alpha of the picture is forced to 1 because
+/// captured frames can carry alpha that means nothing.
 const SHADER_SOURCE: &str = r"
 cbuffer Draw : register(b0) {
     float4 uv_rect;      // part of the texture: offset xy, extent zw
@@ -320,31 +337,39 @@ cbuffer Draw : register(b0) {
     float4 shape;        // target width, height, corner radius, border width
     float4 border_color; // premultiplied
     float4 background;   // premultiplied
+    float4 uv_bounds;    // limits of the texture coordinates: min xy, max zw
 };
 Texture2D source_texture : register(t0);
 SamplerState source_sampler : register(s0);
-float4 vs_main(uint id : SV_VertexID) : SV_Position {
+struct VsOut { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+VsOut vs_main(uint id : SV_VertexID) {
+    VsOut o;
     float2 t = float2((id << 1) & 2, id & 2);
-    return float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.position = float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv_rect.xy + t * uv_rect.zw;
+    return o;
 }
-float4 ps_main(float4 position : SV_Position) : SV_Target {
-    float2 p = position.xy;
+float4 ps_plain(VsOut i) : SV_Target {
+    // Never closer to the edge of the part shown than half a texel:
+    // smoothing must not mix in what lies beside it.
+    float2 uv = clamp(i.uv, uv_bounds.xy, uv_bounds.zw);
+    return float4(source_texture.SampleLevel(source_sampler, uv, 0.0).rgb, 1.0);
+}
+float4 ps_dressed(VsOut i) : SV_Target {
+    float2 p = i.position.xy;
     float2 rel = (p - dest_rect.xy) / dest_rect.zw;
     float4 color = background;
     if (rel.x >= 0.0 && rel.y >= 0.0 && rel.x <= 1.0 && rel.y <= 1.0) {
-        float2 uv = uv_rect.xy + rel * uv_rect.zw;
+        float2 uv = clamp(uv_rect.xy + rel * uv_rect.zw, uv_bounds.xy, uv_bounds.zw);
         color = float4(source_texture.SampleLevel(source_sampler, uv, 0.0).rgb, 1.0);
     }
-    if (shape.z > 0.0 || shape.w > 0.0) {
-        float2 half_size = shape.xy * 0.5;
-        float2 q = abs(p - half_size) - (half_size - shape.z);
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - shape.z;
-        if (shape.w > 0.0) {
-            color = lerp(border_color, color, saturate(0.5 - (d + shape.w)));
-        }
-        color *= saturate(0.5 - d);
+    float2 half_size = shape.xy * 0.5;
+    float2 q = abs(p - half_size) - (half_size - shape.z);
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - shape.z;
+    if (shape.w > 0.0) {
+        color = lerp(border_color, color, saturate(0.5 - (d + shape.w)));
     }
-    return color;
+    return color * saturate(0.5 - d);
 }
 ";
 

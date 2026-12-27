@@ -2,6 +2,7 @@
 //! plain data that passes through them. The rules every implementation must
 //! keep are listed in the [module documentation](crate::engine).
 
+use crate::desktop::DesktopLayout;
 use std::fmt;
 use std::sync::Arc;
 
@@ -240,6 +241,16 @@ pub trait CaptureBackend: Send {
     /// Asks the user for the permission, once, and returns the state
     /// afterwards. On macOS a new grant only counts after a restart.
     fn request_permission(&mut self) -> PermissionState;
+
+    /// Where the monitors are in desktop pixels and which part of each the
+    /// system leaves free (no taskbar, menu bar or Dock), for putting
+    /// overlays where the user can reach them. Needs no permission and does
+    /// not read the list of windows. `None` when the backend cannot say;
+    /// the engine then works with the monitors of
+    /// [`CaptureBackend::list_sources`] and takes each as free all over.
+    fn desktop_layout(&mut self) -> Option<DesktopLayout> {
+        None
+    }
 
     /// Lists what can be captured. Windows that are known not to be
     /// capturable are left out: the app's own windows and overlays, tool

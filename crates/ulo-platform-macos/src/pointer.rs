@@ -315,8 +315,22 @@ impl OverlayView {
         // A frame that comes from elsewhere ends a drag: two hands cannot
         // both place the window.
         if placed.is_some() || unreachable {
-            hands.dragging = None;
+            let dragging = hands.dragging.take();
             hands.pressed = None;
+            // A drag that ends because the pointer no longer reaches the
+            // overlay ends where the window is, like one the user lets go
+            // of: the engine learns the new frame.
+            if placed.is_none()
+                && let Some(dragging) = dragging
+                && hands.placed != dragging.drag.start_frame()
+                && let Some(binding) = &hands.binding
+            {
+                hands.reported = Some(hands.placed);
+                binding.events.send(BackendEvent::SurfaceMoved {
+                    overlay: binding.overlay,
+                    frame: hands.placed,
+                });
+            }
         }
         if unreachable {
             hands.hover = false;
@@ -360,6 +374,7 @@ impl OverlayView {
     /// Where the pointer is, in desktop pixels.
     fn pointer(&self) -> Option<Point> {
         let mut hands = self.ivars().hands.try_borrow_mut().ok()?;
+        let hands = &mut *hands;
         let location = NSEvent::mouseLocation();
         if let Some(dragging) = &hands.dragging {
             return Some(
@@ -376,7 +391,33 @@ impl OverlayView {
             hands.desktop = Some((Instant::now(), Desktop::current()));
         }
         let (_, desktop) = hands.desktop.as_ref()?;
-        Some(desktop.appkit_point_to_pixels(location.x, location.y))
+        let at = desktop.appkit_point_to_pixels(location.x, location.y);
+        // The system moves windows without asking when a display goes away
+        // or the arrangement changes. The pointer is tested against where
+        // the window really is, and the engine learns the new place.
+        let real = self.window().map(|window| {
+            let frame = window.frame();
+            desktop.appkit_to_pixels(PointRect {
+                x: frame.origin.x,
+                y: frame.origin.y,
+                width: frame.size.width,
+                height: frame.size.height,
+            })
+        });
+        if let Some(real) = real
+            && displaced(real, hands.placed)
+        {
+            hands.placed = real;
+            if let Some(binding) = &hands.binding {
+                binding.places.set(binding.key, real, hands.manner.visible);
+                hands.reported = Some(real);
+                binding.events.send(BackendEvent::SurfaceMoved {
+                    overlay: binding.overlay,
+                    frame: real,
+                });
+            }
+        }
+        Some(at)
     }
 
     /// What the pointer does at `at`, a position in desktop pixels. Mouse
@@ -662,6 +703,19 @@ fn control_picture(picture: &ControlImage) -> Option<CFRetained<CGImage>> {
 
 /// The part of each display that the menu bar and the Dock leave free, in
 /// AppKit points, by display id.
+/// Whether a window found at `real` was moved away from `tracked` by
+/// someone else. Going to points and back can cost a pixel, which is not
+/// a move.
+fn displaced(real: Rect, tracked: Rect) -> bool {
+    const SLACK: u32 = 2;
+    real.width > 0
+        && real.height > 0
+        && (real.x.abs_diff(tracked.x) > SLACK
+            || real.y.abs_diff(tracked.y) > SLACK
+            || real.width.abs_diff(tracked.width) > SLACK
+            || real.height.abs_diff(tracked.height) > SLACK)
+}
+
 pub(crate) fn work_areas(mtm: MainThreadMarker) -> Vec<(u32, PointRect)> {
     let key = NSString::from_str("NSScreenNumber");
     NSScreen::screens(mtm)

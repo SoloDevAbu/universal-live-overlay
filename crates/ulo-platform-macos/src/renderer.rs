@@ -49,7 +49,7 @@ impl Default for DrawParams {
     }
 }
 
-/// Layout must match `Uniforms` in the shader: five float4.
+/// Layout must match `Uniforms` in the shader: six float4.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
 struct Uniforms([f32; DRAW_CONSTANTS]);

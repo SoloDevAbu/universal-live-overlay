@@ -160,6 +160,26 @@ fn the_user_moves_an_overlay_and_the_engine_learns_where_it_went() {
     );
     let probe = rig.probe(id);
     assert!(!probe.dragging && probe.frame == FRAME);
+    release(&mut rig, id, (720, 270));
+
+    // A drag that ends because the overlay stops taking the pointer ends
+    // where the window is, and the engine learns it.
+    press(&mut rig, id, (620, 290));
+    let left_at = Rect::new(520, 220, 240, 180);
+    drag_to(&mut rig, id, (640, 310), left_at);
+    rig.update(
+        id,
+        OverlayPatch {
+            click_through: Some(true),
+            ..Default::default()
+        },
+    );
+    assert!(
+        rig.wait_until(PATIENCE, || {}, |rig| recorded_frame(rig, id) == left_at),
+        "the engine records where the overlay was left"
+    );
+    let probe = rig.probe(id);
+    assert!(!probe.dragging && probe.frame == left_at);
 }
 
 #[test]
@@ -319,7 +339,10 @@ fn the_controls_show_under_the_pointer_and_do_what_they_stand_for() {
         |rig| rig.engine.overlay(id).is_ok_and(|info| info.frozen),
     );
     assert!(frozen, "the first control freezes the overlay");
-    assert!(rig.probe(id).holds_still);
+    assert!(
+        rig.wait_until(PATIENCE, || {}, |rig| rig.probe(id).holds_still),
+        "and the overlay keeps the picture it stopped on"
+    );
     assert_eq!(rig.probe(id).frame, FRAME, "a control does not move it");
 
     // The controls go while the overlay is dragged and come back after.

@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use ulo_core::controls::OverlayControl;
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::fake::{FakeBackend, FakeCall, FakeHandle, FakeStats, sample_sources};
 use ulo_core::engine::{
     BackendError, BackendEvent, CaptureTarget, Color, ConfigError, CreateOverlay, Engine,
@@ -1678,12 +1679,60 @@ fn privacy_mode_hides_what_it_can_when_a_window_refuses() {
     let second = create(&mut engine, MONITOR);
     patch(&mut engine, first.id, sensitive(true));
     patch(&mut engine, second.id, sensitive(true));
+    // The window refuses, also when asked a second time.
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
     fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
     assert!(engine.set_privacy_mode(true));
     assert!(!fake.surface(second.id).expect("surface").spec.visible);
-    // The one that refused is told again with the next change to it.
-    patch(&mut engine, first.id, rate(RefreshRate::Fps60));
+    assert!(
+        engine
+            .overlay(second.id)
+            .expect("overlay")
+            .hidden_by_privacy_mode
+    );
+    // What is still on the screen is not reported as hidden.
+    assert!(fake.surface(first.id).expect("surface").spec.visible);
+    assert!(!engine.privacy_mode_settled());
+    let refused = engine.overlay(first.id).expect("overlay");
+    assert!(!refused.hidden_by_privacy_mode);
+    assert!(refused.config.visible);
+    // Asking for the mode again tries the window again.
+    assert!(engine.set_privacy_mode(true));
+    assert!(engine.privacy_mode_settled());
     assert!(!fake.surface(first.id).expect("surface").spec.visible);
+    assert!(
+        engine
+            .overlay(first.id)
+            .expect("overlay")
+            .hidden_by_privacy_mode
+    );
+}
+
+#[test]
+fn a_window_that_refuses_privacy_mode_once_is_asked_again_at_once() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    assert!(engine.set_privacy_mode(true));
+    assert!(engine.privacy_mode_settled());
+    assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
+}
+
+#[test]
+fn a_window_that_refused_privacy_mode_is_hidden_with_the_next_change() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, WINDOW);
+    let second = create(&mut engine, MONITOR);
+    patch(&mut engine, first.id, sensitive(true));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    engine.set_privacy_mode(true);
+    assert!(fake.surface(first.id).expect("surface").spec.visible);
+    // Any change, also to another overlay, is a chance to try again.
+    patch(&mut engine, second.id, rate(RefreshRate::Fps60));
+    assert!(!fake.surface(first.id).expect("surface").spec.visible);
+    assert!(engine.privacy_mode_settled());
 }
 
 // ------------------------------------------------- the user's own hands
@@ -1765,4 +1814,54 @@ fn overlays_left_on_a_monitor_that_is_gone_come_back_on_screen() {
         Rect::new(100, 100, 400, 300)
     );
     assert!(!engine.bring_on_screen().expect("monitors"));
+}
+
+#[test]
+fn an_overlay_behind_the_taskbar_comes_back_into_the_free_part_of_its_monitor() {
+    let (mut engine, fake) = setup();
+    // One monitor whose lowest 40 pixels belong to the taskbar.
+    fake.set_desktop_layout(Some(DesktopLayout::from_pixels([(
+        1,
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1040),
+        100,
+        true,
+    )])));
+    let request = |frame| CreateOverlay {
+        frame: Some(frame),
+        ..CreateOverlay::of(WINDOW)
+    };
+    // Only its top edge shows above the taskbar.
+    let buried = engine
+        .create_overlay(&request(Rect::new(200, 1030, 400, 300)))
+        .expect("create");
+    assert!(engine.bring_on_screen().expect("layout"));
+    assert_eq!(
+        engine.overlay(buried.id).expect("overlay").config.frame,
+        Rect::new(200, 740, 400, 300)
+    );
+}
+
+#[test]
+fn overlays_come_back_on_screen_without_the_permission_to_capture() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        frame: Some(Rect::new(9000, 300, 400, 300)),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let stranded = engine.create_overlay(&request).expect("create");
+    fake.set_desktop_layout(Some(DesktopLayout::from_pixels([(
+        1,
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+        100,
+        true,
+    )])));
+    // The list of sources cannot be read, the desktop can.
+    fake.set_permission(PermissionState::Denied);
+    assert!(engine.bring_on_screen().expect("layout"));
+    assert_eq!(
+        engine.overlay(stranded.id).expect("overlay").config.frame,
+        Rect::new(1520, 300, 400, 300)
+    );
 }

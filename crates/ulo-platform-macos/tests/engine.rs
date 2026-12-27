@@ -1222,6 +1222,30 @@ mod macos {
             rig.deliver_events().is_empty(),
             "a drag that was ended reports nothing"
         );
+
+        // A drag that ends because the overlay stops taking the pointer
+        // ends where the window is, and the engine learns it.
+        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, PointerAction::Move, (480, 310));
+        let left_at = Rect::new(320, 220, 320, 180);
+        assert_eq!(rig.probe(id).frame, left_at);
+        rig.update(
+            id,
+            OverlayPatch {
+                click_through: Some(true),
+                ..OverlayPatch::default()
+            },
+        );
+        assert_eq!(
+            rig.deliver_events(),
+            [BackendEvent::SurfaceMoved {
+                overlay: id,
+                frame: left_at
+            }]
+        );
+        assert_eq!(rig.recorded_frame(id), left_at);
+        let probe = rig.probe(id);
+        assert!(!probe.dragging && probe.frame == left_at, "{probe:?}");
         rig.close_all();
         Ok(())
     }

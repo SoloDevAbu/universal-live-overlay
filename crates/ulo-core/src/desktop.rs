@@ -375,9 +375,11 @@ impl DesktopLayout {
             frame.width.min(REACHABLE_SIDE),
             frame.height.min(REACHABLE_SIDE),
         );
+        // What lies behind the taskbar or under the menu bar is on a
+        // monitor and still cannot be grabbed: the free area counts.
         let reachable = self.displays.iter().any(|display| {
             frame
-                .intersection(display.pixels)
+                .intersection(display.work_area)
                 .is_some_and(|part| part.width >= needed.width && part.height >= needed.height)
         });
         let Some(home) = self.display_for(frame).filter(|_| !reachable) else {
@@ -749,6 +751,11 @@ mod tests {
         // Under the taskbar of the first monitor: back into its work area.
         assert_eq!(
             layout.keep_reachable(Rect::new(100, 1430, 400, 300)),
+            Rect::new(100, 1080, 400, 300)
+        );
+        // On the monitor, but all but a sliver of it behind the taskbar.
+        assert_eq!(
+            layout.keep_reachable(Rect::new(100, 1370, 400, 300)),
             Rect::new(100, 1080, 400, 300)
         );
         // A tiny overlay only needs to be on screen itself.

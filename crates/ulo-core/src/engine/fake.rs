@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::desktop::DesktopLayout;
 use crate::engine::backend::{
     BackendCapabilities, BackendError, BackendEvent, CaptureBackend, CaptureSession, EventSink,
     OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionKey, SessionTuning,
@@ -98,6 +99,8 @@ struct SurfaceState {
 #[derive(Debug)]
 struct State {
     sources: SourceList,
+    /// What the backend says about the desktop itself, if a test set it.
+    layout: Option<DesktopLayout>,
     refused: BTreeSet<CaptureTarget>,
     captured_sizes: BTreeMap<CaptureTarget, Size>,
     new_sessions_end: Option<SessionEndReason>,
@@ -173,6 +176,7 @@ impl FakeBackend {
         Self {
             shared: Arc::new(Mutex::new(State {
                 sources: SourceList::default(),
+                layout: None,
                 refused: BTreeSet::new(),
                 captured_sizes: BTreeMap::new(),
                 new_sessions_end: None,
@@ -262,6 +266,13 @@ pub fn sample_sources() -> SourceList {
 impl FakeHandle {
     pub fn set_sources(&self, sources: SourceList) {
         lock(&self.shared).sources = sources;
+    }
+
+    /// Makes the backend know the desktop itself, with the free part of
+    /// each monitor, like the real backends do. Without it the engine
+    /// works from the monitors of the source list.
+    pub fn set_desktop_layout(&self, layout: Option<DesktopLayout>) {
+        lock(&self.shared).layout = layout;
     }
 
     /// Makes the system refuse to capture `target`, although it is listed.
@@ -448,6 +459,10 @@ impl CaptureBackend for FakeBackend {
 
     fn request_permission(&mut self) -> PermissionState {
         lock(&self.shared).permission
+    }
+
+    fn desktop_layout(&mut self) -> Option<DesktopLayout> {
+        lock(&self.shared).layout.clone()
     }
 
     fn list_sources(&mut self) -> Result<SourceList, BackendError> {

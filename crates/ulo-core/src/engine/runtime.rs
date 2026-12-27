@@ -48,6 +48,9 @@ struct Entry<S> {
     /// The session the surface is connected to. `None` while the source is lost.
     session: Option<SessionId>,
     lost: Option<SessionEndReason>,
+    /// The window refused the last switch of privacy mode: it is not in the
+    /// state the mode asks for. Tried again with the next call.
+    privacy_unapplied: bool,
 }
 
 /// Owns the overlays of the running app.
@@ -180,6 +183,7 @@ impl<B: CaptureBackend> Engine<B> {
                 surface,
                 session: None,
                 lost: None,
+                privacy_unapplied: false,
             },
         );
         if let Err(error) = self.attach(id) {
@@ -208,6 +212,7 @@ impl<B: CaptureBackend> Engine<B> {
         id: OverlayId,
         patch: &OverlayPatch,
     ) -> Result<OverlayInfo, EngineError> {
+        self.settle_privacy_mode();
         let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
         let old_session = entry.session;
         let old_config = entry.config.clone();
@@ -401,7 +406,9 @@ impl<B: CaptureBackend> Engine<B> {
     /// the mode exists to get things off the screen.
     pub fn set_privacy_mode(&mut self, on: bool) -> bool {
         if self.privacy_mode == on {
-            return false;
+            // Asked again for what should already hold: a window that
+            // refused the last time gets another try.
+            return self.settle_privacy_mode();
         }
         self.privacy_mode = on;
         let mut changed = false;
@@ -411,12 +418,24 @@ impl<B: CaptureBackend> Engine<B> {
                 continue;
             }
             let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
-            if let Err(error) = entry.surface.apply(&spec) {
-                tracing::warn!(%error, overlay = id.0, "could not apply privacy mode to an overlay");
+            // A window that does not answer is asked a second time at once.
+            let applied = entry
+                .surface
+                .apply(&spec)
+                .or_else(|_| entry.surface.apply(&spec));
+            match applied {
+                Ok(()) => {
+                    entry.privacy_unapplied = false;
+                    let _ = entry.lifecycle.set_visible(spec.visible);
+                }
+                Err(error) => {
+                    // The window is as it was, and the record says so: an
+                    // overlay that is still on the screen is not reported
+                    // as hidden. The next call to the engine tries again.
+                    tracing::warn!(%error, overlay = id.0, "could not apply privacy mode to an overlay");
+                    entry.privacy_unapplied = true;
+                }
             }
-            // Recorded even when the window refused: the next change to the
-            // overlay sends the whole description again.
-            let _ = entry.lifecycle.set_visible(spec.visible);
             sessions.extend(entry.session);
             changed = true;
         }
@@ -428,21 +447,62 @@ impl<B: CaptureBackend> Engine<B> {
         changed
     }
 
+    /// Whether privacy mode is in effect for every overlay it concerns.
+    /// `false` after a window refused the last switch; the engine tries
+    /// again with every later call that changes or reports overlays.
+    pub fn privacy_mode_settled(&self) -> bool {
+        self.overlays.values().all(|entry| !entry.privacy_unapplied)
+    }
+
+    /// Tries again to bring the overlays whose window refused the last
+    /// switch of privacy mode in line with it. Returns whether any changed.
+    fn settle_privacy_mode(&mut self) -> bool {
+        if self.privacy_mode_settled() {
+            return false;
+        }
+        let on = self.privacy_mode;
+        let mut sessions = Vec::new();
+        for entry in self.overlays.values_mut() {
+            if !entry.privacy_unapplied {
+                continue;
+            }
+            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            if entry.surface.apply(&spec).is_ok() {
+                entry.privacy_unapplied = false;
+                let _ = entry.lifecycle.set_visible(spec.visible);
+                sessions.extend(entry.session);
+            }
+        }
+        sessions.sort_unstable();
+        sessions.dedup();
+        let changed = !sessions.is_empty();
+        for session in sessions {
+            self.retune(session);
+        }
+        changed
+    }
+
     /// Moves every overlay that can no longer be reached onto a monitor:
     /// after a monitor was disconnected or the arrangement changed. An
     /// overlay enough of which is on a monitor stays where it is. Returns
     /// whether any overlay moved.
     pub fn bring_on_screen(&mut self) -> Result<bool, EngineError> {
-        let monitors = self.backend.list_sources()?.monitors;
-        let layout = DesktopLayout::from_pixels(monitors.iter().map(|monitor| {
-            (
-                monitor.id,
-                monitor.bounds,
-                monitor.bounds,
-                monitor.scale_percent,
-                monitor.primary,
-            )
-        }));
+        self.settle_privacy_mode();
+        let layout = match self.backend.desktop_layout() {
+            Some(layout) => layout,
+            None => {
+                let monitors = self.backend.list_sources()?.monitors;
+                DesktopLayout::from_pixels(monitors.iter().map(|monitor| {
+                    (
+                        monitor.id,
+                        monitor.bounds,
+                        monitor.bounds,
+                        monitor.scale_percent,
+                        monitor.primary,
+                    )
+                }))
+            }
+        };
         let moves: Vec<(OverlayId, Rect)> = self
             .overlays
             .iter()
@@ -759,7 +819,9 @@ impl<B: CaptureBackend> Engine<B> {
             frozen: entry.lifecycle.is_frozen(),
             source_size: self.source_size(entry.session),
             lost_reason: entry.lost,
-            hidden_by_privacy_mode: entry.config.visible && !entry.config.shown(self.privacy_mode),
+            hidden_by_privacy_mode: entry.config.visible
+                && !entry.config.shown(self.privacy_mode)
+                && !entry.privacy_unapplied,
         }
     }
 }

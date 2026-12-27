@@ -85,7 +85,7 @@ pub struct Drag {
     frame: Rect,
     /// Where the pointer was then, in desktop pixels.
     pointer: Point,
-    /// Scale of the monitor the pointer was on then, in percent.
+    /// Scale of the monitor the overlay was on then, in percent.
     scale_percent: u32,
     targets: SnapTargets,
 }
@@ -105,7 +105,13 @@ impl Drag {
             grip,
             frame,
             pointer,
-            scale_percent: layout.scale_percent_at(pointer),
+            // The frame was sized for the monitor it is on, which is the
+            // one under its centre. The pointer may hold a part of it that
+            // hangs over onto another.
+            scale_percent: layout.display_for(frame).map_or_else(
+                || layout.scale_percent_at(pointer),
+                |display| display.scale_percent(),
+            ),
             targets: SnapTargets {
                 areas: layout
                     .displays()
@@ -128,6 +134,11 @@ impl Drag {
 
     /// Where the overlay's frame is while the pointer is at `pointer`.
     pub fn frame_at(&self, pointer: Point, layout: &DesktopLayout, options: DragOptions) -> Rect {
+        // A press without a move changes nothing, also not for an overlay
+        // held by a part that hangs over onto a monitor of another scale.
+        if pointer == self.pointer {
+            return self.frame;
+        }
         let scale_percent = if layout.displays().is_empty() {
             self.scale_percent
         } else {
@@ -260,16 +271,19 @@ fn lock_aspect(start: Rect, edges: Edges, free: Rect) -> Rect {
         let height = u64::from(free.height);
         (round_div(height * w0, h0), height)
     };
-    // Both sides inside the limits, proportions kept.
+    // Both sides inside the limits, proportions kept. The shape decides
+    // which side meets a limit first: the longer one the largest size, the
+    // shorter one the smallest. (The two sizes themselves cannot decide
+    // it, they have the same proportions but for rounding.)
     if width > max || height > max {
-        if width * h0 >= height * w0 {
+        if w0 >= h0 {
             (width, height) = (max, round_div(max * h0, w0));
         } else {
             (width, height) = (round_div(max * w0, h0), max);
         }
     }
     if width < min || height < min {
-        if width * h0 <= height * w0 {
+        if w0 <= h0 {
             (width, height) = (min, round_div(min * h0, w0));
         } else {
             (width, height) = (round_div(min * w0, h0), min);
@@ -544,6 +558,66 @@ mod tests {
             right.frame_at(point(i32::MAX, 300), &layout, FREE).width,
             FRAME_MAX_SIDE
         );
+    }
+
+    #[test]
+    fn a_locked_resize_keeps_the_proportions_at_the_size_limits() {
+        let layout = one_monitor();
+        let start = Rect::new(300, 200, 480, 270);
+        let corner = Drag::begin(
+            Grip::Resize(edges(false, true, false, true)),
+            start,
+            point(780, 470),
+            &layout,
+            Vec::new(),
+        );
+        // Far past the smallest size: the shorter side is the smallest
+        // side allowed, the longer one follows the proportions.
+        let smallest = corner.frame_at(point(100, 100), &layout, LOCKED);
+        assert_eq!(
+            (smallest.width, smallest.height),
+            ((FRAME_MIN_SIDE * 480 + 135) / 270, FRAME_MIN_SIDE)
+        );
+        // Upright shapes the other way round.
+        let upright = Drag::begin(
+            Grip::Resize(edges(false, true, false, true)),
+            Rect::new(300, 200, 270, 480),
+            point(570, 680),
+            &layout,
+            Vec::new(),
+        );
+        let smallest = upright.frame_at(point(100, 100), &layout, LOCKED);
+        assert_eq!(
+            (smallest.width, smallest.height),
+            (FRAME_MIN_SIDE, (FRAME_MIN_SIDE * 480 + 135) / 270)
+        );
+        // Far past the largest size: the longer side is the largest.
+        let largest = corner.frame_at(point(900_000, 900_000), &layout, LOCKED);
+        assert_eq!(
+            (largest.width, largest.height),
+            (
+                FRAME_MAX_SIDE,
+                ((u64::from(FRAME_MAX_SIDE) * 270 + 240) / 480) as u32
+            )
+        );
+    }
+
+    #[test]
+    fn a_drag_starts_from_the_scale_of_the_monitor_the_overlay_is_on() {
+        let layout = mixed();
+        // Mostly on the 100 % monitor, its right end over the 200 % one,
+        // and grabbed by that end.
+        let start = Rect::new(1500, 100, 500, 300);
+        let drag = Drag::begin(Grip::Move, start, point(1960, 200), &layout, Vec::new());
+        // Pressed and not moved: nothing changes.
+        assert_eq!(drag.frame_at(point(1960, 200), &layout, FREE), start);
+        // Moved over to the monitor the pointer is on: twice the pixels,
+        // the same logical size.
+        let over = drag.frame_at(point(2960, 200), &layout, FREE);
+        assert_eq!((over.width, over.height), (1000, 600));
+        // Pulled back onto the first monitor: the size it had there.
+        let back = drag.frame_at(point(1000, 200), &layout, FREE);
+        assert_eq!((back.width, back.height), (500, 300));
     }
 
     #[test]

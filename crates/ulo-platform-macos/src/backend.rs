@@ -22,6 +22,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString};
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, CaptureBackend, CaptureSession, CaptureTarget, EventSink,
     MonitorInfo, OverlayId, OverlaySurface, PermissionState, SessionEndReason, SessionId,
@@ -615,6 +616,19 @@ impl CaptureBackend for MacBackend {
         self.permission()
     }
 
+    fn desktop_layout(&mut self) -> Option<DesktopLayout> {
+        autoreleasepool(|_| {
+            let desktop = Desktop::current();
+            // Only AppKit knows what the menu bar and the Dock leave free.
+            // Without the main thread every display counts as free.
+            let desktop = match on_main(crate::pointer::work_areas) {
+                Ok(work_areas) => desktop.with_work_areas(&work_areas),
+                Err(_) => desktop,
+            };
+            Some(desktop.layout().clone())
+        })
+    }
+
     fn list_sources(&mut self) -> Result<SourceList, BackendError> {
         autoreleasepool(|_| {
             self.check_ready()?;
@@ -774,7 +788,7 @@ impl CaptureBackend for MacBackend {
                     Arc::new(move || {
                         let hub = lock(&link).upgrade();
                         if let Some(hub) = hub {
-                            hub.refresh(key, false);
+                            hub.refresh(key, false, false);
                         }
                     })
                 },
@@ -1094,8 +1108,11 @@ impl OverlaySurface for MacSurface {
             || spec.frame.size() != old.frame.size()
             || self.scale_percent != old_scale;
         let redraw = spec.visible && (looks_different || was_showing != is_showing || !old.visible);
+        // The frame an overlay stops on is the newest at the moment it
+        // stops showing new ones.
+        let stops = spec.frozen && was_showing;
         if redraw && let Some(hub) = self.session() {
-            hub.refresh(self.key, true);
+            hub.refresh(self.key, true, stops);
         }
         Ok(())
     }

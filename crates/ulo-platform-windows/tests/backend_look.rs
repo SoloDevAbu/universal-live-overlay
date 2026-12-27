@@ -290,7 +290,11 @@ fn a_frozen_overlay_draws_the_picture_it_stopped_on_with_a_new_look() {
             ..Default::default()
         },
     );
-    assert!(rig.probe(id).holds_still, "the overlay keeps its picture");
+    // It takes the frame it stops on and keeps a copy of it.
+    assert!(
+        rig.wait_until(PATIENCE, || {}, |rig| rig.probe(id).holds_still),
+        "the overlay keeps its picture"
+    );
     rig.run_for(Duration::from_millis(300), || {});
 
     // The source changes; the frozen overlay must not follow, whatever is

@@ -356,11 +356,36 @@ impl OverlaySurface {
         let view = self.view_for(gpu, &frame.texture)?;
         let render_target = self.render_target(gpu)?;
         let context = gpu.context();
-        let viewport = D3D11_VIEWPORT {
-            Width: self.size.width as f32,
-            Height: self.size.height as f32,
-            MaxDepth: 1.0,
-            ..Default::default()
+        // Round corners and a border are the pixel shader's work, over the
+        // whole target. Anything else is the bare picture drawn where it
+        // goes, on the background where it does not cover the target.
+        let dressed = constants[10] > 0.0 || constants[11] > 0.0;
+        let (dest_x, dest_y) = (constants[4], constants[5]);
+        let (dest_width, dest_height) = (constants[6], constants[7]);
+        let (width, height) = (self.size.width as f32, self.size.height as f32);
+        let covers = dest_x <= 0.0 && dest_y <= 0.0 && dest_width >= width && dest_height >= height;
+        let viewport = if dressed {
+            D3D11_VIEWPORT {
+                Width: width,
+                Height: height,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }
+        } else {
+            D3D11_VIEWPORT {
+                TopLeftX: dest_x,
+                TopLeftY: dest_y,
+                Width: dest_width,
+                Height: dest_height,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }
+        };
+        let background = [constants[16], constants[17], constants[18], constants[19]];
+        let shader = if dressed {
+            gpu.dressed_shader()
+        } else {
+            gpu.pixel_shader()
         };
         // SAFETY: every pointer refers to a value that lives until the end of
         // this block, and all interfaces belong to `gpu`'s device.
@@ -373,12 +398,16 @@ impl OverlaySurface {
                 0,
                 0,
             );
+            if !dressed && !covers {
+                context.ClearRenderTargetView(&render_target, &background);
+            }
             context.OMSetRenderTargets(Some(&[Some(render_target)]), None);
             context.RSSetViewports(Some(&[viewport]));
             context.IASetInputLayout(None);
             context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(gpu.vertex_shader(), None);
-            context.PSSetShader(gpu.pixel_shader(), None);
+            context.VSSetConstantBuffers(0, Some(&[Some(gpu.draw_buffer().clone())]));
+            context.PSSetShader(shader, None);
             context.PSSetConstantBuffers(0, Some(&[Some(gpu.draw_buffer().clone())]));
             context.PSSetSamplers(0, Some(&[Some(gpu.sampler().clone())]));
             context.PSSetShaderResources(0, Some(&[Some(view)]));

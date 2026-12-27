@@ -36,6 +36,7 @@ struct Uniforms {
     float4 shape;        // target width, height, corner radius, border width
     float4 border_color; // premultiplied
     float4 background;   // premultiplied
+    float4 uv_bounds;    // limits of the texture coordinates: min xy, max zw
 };
 
 struct VertexOut {
@@ -58,7 +59,9 @@ fragment float4 ulo_fragment(VertexOut in [[stage_in]],
     float2 rel = (p - u.dest_rect.xy) / u.dest_rect.zw;
     float4 color = u.background;
     if (rel.x >= 0.0 && rel.y >= 0.0 && rel.x <= 1.0 && rel.y <= 1.0) {
-        float2 uv = u.uv_rect.xy + rel * u.uv_rect.zw;
+        // Never closer to the edge of the part shown than half a texel:
+        // smoothing must not mix in what lies beside it.
+        float2 uv = clamp(u.uv_rect.xy + rel * u.uv_rect.zw, u.uv_bounds.xy, u.uv_bounds.zw);
         // Captured content is opaque.
         color = float4(source.sample(source_sampler, uv, level(0.0)).rgb, 1.0);
     }

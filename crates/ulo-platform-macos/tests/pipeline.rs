@@ -71,6 +71,10 @@ mod macos {
             magnification_shows_the_chosen_part_exactly,
         ),
         (
+            "an_enlarged_crop_shows_nothing_from_beside_it",
+            an_enlarged_crop_shows_nothing_from_beside_it,
+        ),
+        (
             "overlay_drawable_shows_the_frame",
             overlay_drawable_shows_the_frame,
         ),
@@ -263,6 +267,45 @@ mod macos {
             },
         ));
         assert_same_pixels(&pixels, &cut(&pattern, size, crop), crop.width);
+        Ok(())
+    }
+
+    /// What a crop leaves out stays out, also where smoothing an enlarged
+    /// picture would reach half a pixel past the edge of the crop.
+    fn an_enlarged_crop_shows_nothing_from_beside_it(context: &Context) -> Outcome {
+        let size = Size::new(64, 64);
+        let crop = Rect::new(16, 24, 20, 12);
+        // Blue inside the crop, white everywhere else (BGRA).
+        let mut pattern = Vec::with_capacity((size.width * size.height * 4) as usize);
+        for y in 0..size.height as i32 {
+            for x in 0..size.width as i32 {
+                let inside = x >= crop.x
+                    && x < crop.x + crop.width as i32
+                    && y >= crop.y
+                    && y < crop.y + crop.height as i32;
+                pattern.extend_from_slice(if inside {
+                    &[255, 0, 0, 255]
+                } else {
+                    &[255, 255, 255, 255]
+                });
+            }
+        }
+        let target = Size::new(crop.width * 4, crop.height * 4);
+        let mut renderer = Renderer::new(context.gpu.clone());
+        let pixels = ok(renderer.render_to_pixels(
+            &frame_from(size, &pattern),
+            target,
+            &DrawParams {
+                crop: Some(crop),
+                ..DrawParams::default()
+            },
+        ));
+        let blue: Vec<u8> = [255, 0, 0, 255]
+            .into_iter()
+            .cycle()
+            .take((target.width * target.height * 4) as usize)
+            .collect();
+        assert_same_pixels(&pixels, &blue, target.width);
         Ok(())
     }
 

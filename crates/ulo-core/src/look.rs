@@ -7,8 +7,8 @@ use crate::geometry::{Rect, Size};
 use crate::interact::scaled;
 use crate::view::{ViewSpec, layout};
 
-/// How many floats [`draw_constants`] returns: five groups of four.
-pub const DRAW_CONSTANTS: usize = 20;
+/// How many floats [`draw_constants`] returns: six groups of four.
+pub const DRAW_CONSTANTS: usize = 24;
 
 /// The constants of one draw call:
 ///
@@ -18,7 +18,11 @@ pub const DRAW_CONSTANTS: usize = 20;
 /// - the target's width and height, the corner radius and the border
 ///   width, in pixels;
 /// - the border colour, premultiplied;
-/// - the background colour, premultiplied.
+/// - the background colour, premultiplied;
+/// - the limits of the texture coordinates: smallest x, y, then largest x,
+///   y. They lie half a texel inside the drawn part, so that smoothing
+///   never mixes in a texel next to it: what a crop leaves out stays out,
+///   also along the edge of an enlarged picture.
 ///
 /// `texture` is the size of the whole texture, `shown` the part of it to
 /// show (the content, or the crop inside it), `target` the size of the
@@ -43,6 +47,22 @@ pub fn draw_constants(
     let border = scaled(u32::from(style.border_width), scale_percent).min(half);
     let border_color = style.border_color.premultiplied();
     let background = style.background.premultiplied();
+    // Centres of the first and the last texel shown. A part thinner than
+    // a texel is sampled at its middle.
+    let limits = |start: f64, extent: f64, whole: f32| -> (f32, f32) {
+        let (low, high) = if extent >= 1.0 {
+            (start + 0.5, start + extent - 0.5)
+        } else {
+            (start + extent / 2.0, start + extent / 2.0)
+        };
+        (low as f32 / whole, high as f32 / whole)
+    };
+    let (min_u, max_u) = limits(f64::from(source.x), f64::from(source.width), texture_width);
+    let (min_v, max_v) = limits(
+        f64::from(source.y),
+        f64::from(source.height),
+        texture_height,
+    );
     Some([
         source.x as f32 / texture_width,
         source.y as f32 / texture_height,
@@ -64,6 +84,10 @@ pub fn draw_constants(
         background[1],
         background[2],
         background[3],
+        min_u,
+        min_v,
+        max_u,
+        max_v,
     ])
 }
 
@@ -99,6 +123,9 @@ mod tests {
         assert_eq!(constants[..4], [0.25, 0.0, 0.5, 1.0]);
         assert_eq!(constants[4..8], [0.0, 0.0, 400.0, 300.0]);
         assert_eq!(constants[8..12], [400.0, 300.0, 0.0, 0.0]);
+        // Half a texel inside the part shown: 50.5 to 149.5 of 200 across,
+        // 0.5 to 99.5 of 100 down.
+        assert_eq!(constants[20..24], [0.2525, 0.005, 0.7475, 0.995]);
     }
 
     #[test]

@@ -297,8 +297,11 @@ impl Connection {
     }
 
     /// Draws the frame a frozen overlay stopped on again, as the overlay
-    /// looks now. The first time, that frame is `newest`, the newest of the
-    /// session, unless `may_keep` says the session already keeps enough.
+    /// looks now. `may_keep` says that the overlay stops right now and the
+    /// session does not keep too many frames already: `newest`, the newest
+    /// frame of the session, is then the one it stops on. An overlay
+    /// without such a frame keeps the picture it has; a frame that came
+    /// after it stopped is never shown in it.
     fn draw_still(
         &mut self,
         newest: Option<&Frame>,
@@ -784,7 +787,9 @@ impl Hub {
     /// it stopped on for a frozen one. `forced` gives the picture its turn
     /// even while an earlier one is being drawn; without it, it is dropped
     /// then, which suits a stream of changes such as a resize by hand.
-    pub(crate) fn refresh(&self, key: u64, forced: bool) {
+    /// `stops` says that the overlay became frozen with this change, so
+    /// that the newest frame is the one it stops on.
+    pub(crate) fn refresh(&self, key: u64, forced: bool, stops: bool) {
         let mut state = lock(&self.state);
         if state.closed {
             return;
@@ -800,7 +805,12 @@ impl Hub {
         let Some(connection) = state.connections.iter_mut().find(|c| c.key == key) else {
             return;
         };
-        connection.draw_still(newest.as_ref(), source_size, stills < MAX_STILLS, forced);
+        connection.draw_still(
+            newest.as_ref(),
+            source_size,
+            stops && stills < MAX_STILLS,
+            forced,
+        );
         if !ended && let Some(frame) = &newest {
             connection.draw(frame, source_size, now(), forced);
         }
