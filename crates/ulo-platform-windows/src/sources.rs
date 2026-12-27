@@ -24,8 +24,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow,
+    IsWindowVisible, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -244,8 +244,11 @@ fn window_bounds(hwnd: HWND, minimized: bool) -> Rect {
 
 fn window_title(hwnd: HWND) -> String {
     let mut buffer = [0u16; 512];
+    // Read from the window manager's own record. `GetWindowTextW` would ask
+    // a window of this process by sending it a message, and wait for a
+    // thread that may itself be waiting for this call.
     // SAFETY: the buffer is valid for the call, which writes at most its length.
-    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    let length = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
     String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
 }
 
