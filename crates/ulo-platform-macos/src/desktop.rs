@@ -189,17 +189,28 @@ impl Desktop {
             })
     }
 
-    /// The display a position in desktop pixels is on, or the nearest one.
+    /// The display a position in desktop pixels is on, or the nearest one,
+    /// by the pixel bounds each display is reported with. Where displays of
+    /// different scales make those bounds overlap, the first display wins,
+    /// primary first; see the module documentation.
     fn display_at_pixel(&self, pixel: (f64, f64)) -> Option<&Display> {
-        let in_points = |display: &Display| (pixel.0 / display.scale, pixel.1 / display.scale);
+        let bounds = |display: &Display| {
+            let bounds = display.pixel_bounds();
+            PointRect {
+                x: f64::from(bounds.x),
+                y: f64::from(bounds.y),
+                width: f64::from(bounds.width),
+                height: f64::from(bounds.height),
+            }
+        };
         self.displays
             .iter()
-            .find(|display| display.points.contains(in_points(display)))
+            .find(|display| bounds(display).contains(pixel))
             .or_else(|| {
                 self.displays.iter().min_by(|a, b| {
-                    a.points
-                        .distance_squared_to(in_points(a))
-                        .total_cmp(&b.points.distance_squared_to(in_points(b)))
+                    bounds(a)
+                        .distance_squared_to(pixel)
+                        .total_cmp(&bounds(b).distance_squared_to(pixel))
                 })
             })
     }
@@ -390,6 +401,26 @@ mod tests {
         assert_eq!(desktop.scale_at(points(5000.0, 10.0, 10.0, 10.0)), 2.0);
         assert_eq!(desktop.scale_at(points(-5000.0, 10.0, 10.0, 10.0)), 1.0);
         assert_eq!(desktop.to_appkit(Rect::new(-900, 0, 100, 100)).1, 1.0);
+    }
+
+    #[test]
+    fn a_frame_is_placed_on_the_monitor_whose_reported_bounds_hold_it() {
+        // A 1x display to the right of a 2x one. Their pixel bounds, as the
+        // source list reports them, are 0..3024 and 1512..3432: they overlap,
+        // which Phase 5 resolves. A frame inside one monitor's reported
+        // bounds and outside the other's lands on that monitor.
+        let desktop = Desktop::from_point_rects(&[
+            (1, points(0.0, 0.0, 1512.0, 982.0), 2.0),
+            (2, points(1512.0, 0.0, 1920.0, 1080.0), 1.0),
+        ]);
+        assert_eq!(
+            desktop.display(2).expect("display").pixel_bounds(),
+            Rect::new(1512, 0, 1920, 1080)
+        );
+        let (appkit, scale) = desktop.to_appkit(Rect::new(3100, 100, 200, 100));
+        assert_eq!(scale, 1.0);
+        assert_eq!(appkit, points(3100.0, 782.0, 200.0, 100.0));
+        assert_eq!(desktop.to_appkit(Rect::new(100, 100, 200, 100)).1, 2.0);
     }
 
     #[test]

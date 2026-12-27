@@ -9,7 +9,7 @@
 //! slow to give a drawable (a covered window, a sleeping display) holds up
 //! neither the capture nor the other overlays of its source.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use crate::activity::ActivityGauge;
 use crate::capture::{StreamControl, StreamSettings};
 use crate::desktop::{self, Desktop};
 use crate::frame::{Frame, host_time_now};
-use crate::overlay::OverlayPresenter;
+use crate::overlay::{OverlayPresenter, PresentOutcome};
 use crate::renderer::DrawParams;
 use crate::stats::PresenterStats;
 
@@ -152,6 +152,16 @@ pub(crate) struct Outlet {
     stats: Arc<PresenterStats>,
     queue: DispatchRetained<DispatchQueue>,
     busy: Arc<AtomicBool>,
+    /// The [`frame_mark`] of the frame the overlay shows, 0 for none. Set
+    /// only once a frame really went to the GPU: a frame that was handed
+    /// over can still be dropped, by the backoff after a slow drawable or
+    /// because the display is behind.
+    shown: Arc<AtomicU64>,
+}
+
+/// Tells one frame of a session from another: its capture time.
+fn frame_mark(frame: &Frame) -> u64 {
+    frame.host_time().to_bits().max(1)
 }
 
 impl Outlet {
@@ -169,6 +179,7 @@ impl Outlet {
                 Some(&interactive),
             ),
             busy: Arc::new(AtomicBool::new(false)),
+            shown: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -178,23 +189,46 @@ impl Outlet {
 
     /// Hands a frame to the overlay's queue. Never waits. A frame that is
     /// not `forced` is dropped while an earlier one is still being drawn; a
-    /// forced one always gets its turn. Returns whether the frame was taken.
-    fn submit(&self, frame: Frame, params: DrawParams, forced: bool) -> bool {
+    /// forced one always gets its turn.
+    fn submit(&self, frame: Frame, params: DrawParams, forced: bool) {
         if self.busy.swap(true, Ordering::AcqRel) && !forced {
             self.stats.frame_received();
             self.stats.frame_dropped();
-            return false;
+            return;
         }
-        let (presenter, busy) = (self.presenter.clone(), self.busy.clone());
+        let (presenter, busy, shown) = (
+            self.presenter.clone(),
+            self.busy.clone(),
+            self.shown.clone(),
+        );
         self.queue.exec_async(move || {
             {
                 let mut presenter = lock(&presenter);
                 presenter.set_params(params);
-                presenter.present(&frame);
+                if presenter.present(&frame) == PresentOutcome::Presented {
+                    shown.store(frame_mark(&frame), Ordering::Release);
+                }
             }
             busy.store(false, Ordering::Release);
         });
-        true
+    }
+
+    /// Whether the overlay shows `frame`.
+    fn shows(&self, frame: &Frame) -> bool {
+        self.shown.load(Ordering::Acquire) == frame_mark(frame)
+    }
+
+    /// Replaces what the overlay shows with an empty picture, on its own
+    /// queue, after everything handed over before. Waits for it, up to
+    /// about a second and a half when the system gives no drawable. Returns
+    /// whether the overlay is empty now.
+    pub(crate) fn clear(&self) -> bool {
+        let mut emptied = false;
+        self.queue.exec_sync(|| {
+            emptied = lock(&self.presenter).present_blank();
+        });
+        self.shown.store(0, Ordering::Release);
+        emptied
     }
 
     /// Waits until every frame handed over so far has been dealt with. Call
@@ -205,9 +239,11 @@ impl Outlet {
     }
 
     /// Drains, then lets go of the source surfaces the overlay remembers.
+    /// Whatever it shows now is no frame of a session it will meet again.
     pub(crate) fn forget_source(&self) {
         self.drain();
         lock(&self.presenter).forget_source();
+        self.shown.store(0, Ordering::Release);
     }
 }
 
@@ -217,15 +253,6 @@ struct Connection {
     outlet: Outlet,
     view: SharedView,
     pacer: FramePacer,
-    /// Which frame the overlay was last given, see [`frame_mark`]. When the
-    /// source goes still, an overlay that is behind the newest frame is
-    /// given it, so no overlay rests on a picture its source has left.
-    given: Option<u64>,
-}
-
-/// Tells one frame of a session from another: its capture time.
-fn frame_mark(frame: &Frame) -> u64 {
-    frame.host_time().to_bits()
 }
 
 impl Connection {
@@ -249,15 +276,16 @@ impl Connection {
                 .crop
                 .and_then(|crop| crop_in_frame(crop, source_size, frame.size())),
         };
-        if self.outlet.submit(frame.clone(), params, forced) {
-            self.given = Some(frame_mark(frame));
-        }
+        self.outlet.submit(frame.clone(), params, forced);
     }
 
-    /// Whether the overlay wants frames and has not been given `frame`:
-    /// its pacer held the frame back, or it was busy when the frame came.
+    /// Whether the overlay wants frames and does not show `frame`: its
+    /// pacer held the frame back, it was busy when the frame came, or the
+    /// system gave it no drawable. When the source goes still, such an
+    /// overlay is given the frame again, so none rests on a picture its
+    /// source has left.
     fn is_behind(&self, frame: &Frame) -> bool {
-        self.given != Some(frame_mark(frame)) && lock(&self.view).wants_frames()
+        !self.outlet.shows(frame) && lock(&self.view).wants_frames()
     }
 }
 
@@ -678,7 +706,6 @@ impl Hub {
             outlet,
             view,
             pacer: FramePacer::new(rate),
-            given: None,
         };
         if let Some(frame) = state.last_frame.clone() {
             connection.draw(&frame, state.source_size, now(), true);

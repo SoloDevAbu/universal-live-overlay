@@ -300,42 +300,6 @@ impl OverlayPanel {
         }
     }
 
-    /// Replaces what the overlay shows with an empty, black picture, so a
-    /// window that is used again shows nothing of its earlier content. Call
-    /// it when no presenter is drawing. Returns `false` when the system gave
-    /// no drawable to clear; the old picture is then still in the layer.
-    pub fn clear(&self) -> bool {
-        autoreleasepool(|_| {
-            let Some(drawable) = self.layer.nextDrawable() else {
-                return false;
-            };
-            let Some(commands) = self.gpu.queue.commandBuffer() else {
-                return false;
-            };
-            let pass = MTLRenderPassDescriptor::new();
-            // SAFETY: index 0 is always a valid colour attachment slot.
-            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
-            attachment.setTexture(Some(&drawable.texture()));
-            attachment.setLoadAction(MTLLoadAction::Clear);
-            attachment.setStoreAction(MTLStoreAction::Store);
-            attachment.setClearColor(MTLClearColor {
-                red: 0.0,
-                green: 0.0,
-                blue: 0.0,
-                alpha: 1.0,
-            });
-            let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else {
-                return false;
-            };
-            encoder.endEncoding();
-            let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
-            commands.presentDrawable(drawable);
-            commands.commit();
-            commands.waitUntilScheduled();
-            true
-        })
-    }
-
     /// Size of the drawable area in pixels.
     pub fn pixel_size(&self) -> Size {
         self.pixel_size.get()
@@ -429,6 +393,55 @@ impl OverlayPresenter {
 
     pub fn stats(&self) -> &Arc<PresenterStats> {
         &self.stats
+    }
+
+    /// Replaces what the overlay shows with an empty, black picture, so a
+    /// window that is used again shows nothing of its earlier content. Waits
+    /// a bounded time for frames still on the GPU, and up to a second for a
+    /// drawable, so it belongs on the overlay's drawing thread, not on the
+    /// main thread. Returns `false` when the overlay could not be emptied;
+    /// the old picture is then still in the layer.
+    pub fn present_blank(&mut self) -> bool {
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        while self.shared.in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.retry_after = None;
+        autoreleasepool(|_| {
+            let Some(drawable) = self.layer.0.nextDrawable() else {
+                return false;
+            };
+            let Some(commands) = self.renderer.gpu().queue.commandBuffer() else {
+                return false;
+            };
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: index 0 is always a valid colour attachment slot.
+            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(&drawable.texture()));
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            attachment.setClearColor(MTLClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            });
+            let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else {
+                return false;
+            };
+            encoder.endEncoding();
+            let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+            commands.presentDrawable(drawable);
+            commands.commit();
+            commands.waitUntilScheduled();
+            true
+        })
     }
 
     /// Lets go of the source surfaces remembered from the frames drawn so

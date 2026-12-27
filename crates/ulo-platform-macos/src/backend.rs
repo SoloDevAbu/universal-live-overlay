@@ -706,22 +706,24 @@ impl CaptureBackend for MacBackend {
             let Some(panel) = surface.panel.take() else {
                 return;
             };
-            // Nothing more is drawn into the window from here on.
-            panel.outlet.drain();
-            let native = panel.native.clone();
             // Out of sight first, then emptied, so the next overlay that
             // gets this window starts without a trace of this one. The
-            // window is shown, fully transparent, while it is emptied: a
-            // window that is off the screen may be given no drawable.
-            let emptied = on_main(move |mtm| {
+            // window stays on screen, fully transparent, while it is
+            // emptied: a window that is off the screen may be given no
+            // drawable. Emptying can wait for the GPU and for a drawable, so
+            // it happens on the overlay's drawing queue, after anything
+            // still on its way there, and never on the main thread.
+            let native = panel.native.clone();
+            let transparent = on_main(move |mtm| {
                 let native = native.get(mtm);
                 native.set_opacity(0.0);
                 native.show();
-                let emptied = native.settle() && native.clear();
-                native.hide();
-                emptied
             })
-            .unwrap_or(false);
+            .is_ok();
+            let emptied = panel.outlet.clear() && transparent;
+            let native = panel.native.clone();
+            let hidden = on_main(move |mtm| native.get(mtm).hide()).is_ok();
+            let emptied = emptied && hidden;
             panel.outlet.forget_source();
             panel.outlet.stats().reset();
             if emptied {
