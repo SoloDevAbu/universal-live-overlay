@@ -70,8 +70,10 @@ the Windows desktop leg, so the app is not compiled a second time, and costs abo
 
 - The script speaks the WebDriver protocol to Microsoft Edge WebDriver directly. On Windows
   the Tauri WebDriver (`tauri-driver`) only forwards to that driver, and leaving it out saves
-  compiling it on every run. The script starts the app itself with the webview's debugging
-  port open and the driver attaches to it. The driver has to match the WebView2 runtime; the script uses the
+  compiling it on every run. The test build has the webview's debugging port compiled in
+  (`TAURI_CONFIG` from `node scripts/e2e-smoke.mjs --tauri-config`; the
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` variable is not applied next to the app's own arguments).
+  The script starts the app and the driver attaches to that port. The driver has to match the WebView2 runtime; the script uses the
   runner's own when it does and downloads the matching one otherwise.
 - The debug build loads its interface from `localhost:1420`, where the script serves the
   production bundle, built into `e2e-dist` so that `dist` (and with it the Rust build) is untouched.

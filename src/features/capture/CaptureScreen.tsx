@@ -295,7 +295,7 @@ export function CaptureScreen() {
               enabled={usesCrop}
               disabled={!selected}
               onEnabledChange={setCropEnabled}
-              crop={effectiveCrop ?? crop}
+              crop={effectiveCrop ?? (sourceSize ? fitCrop(crop, sourceSize) : crop)}
               sourceSize={sourceSize}
               onCropChange={setCrop}
             />
