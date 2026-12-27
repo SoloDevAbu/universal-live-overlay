@@ -1,11 +1,12 @@
-//! Windows. Phase 4W replaces `UnavailableBackend` with the real backend, which
-//! reports `capture_supported` from `ulo_platform_windows::is_capture_supported()`,
-//! built on `ulo_platform_windows`.
+//! Windows: Windows Graphics Capture, Direct3D 11 and Win32 overlay windows,
+//! from `ulo_platform_windows`. Whether capture works on this machine is the
+//! backend's own answer in its capabilities.
 
-use ulo_core::engine::{EventSink, UnavailableBackend};
+use ulo_core::engine::EventSink;
+use ulo_platform_windows::WindowsBackend;
 
-pub type Backend = UnavailableBackend;
+pub type Backend = WindowsBackend;
 
-pub fn create_backend(_events: EventSink) -> Backend {
-    UnavailableBackend
+pub fn create_backend(events: EventSink) -> Backend {
+    WindowsBackend::new(events)
 }

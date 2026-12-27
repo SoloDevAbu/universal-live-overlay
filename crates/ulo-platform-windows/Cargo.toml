@@ -8,9 +8,12 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true
+tracing.workspace = true
+ulo-core.workspace = true
 windows-numerics = "0.101"
 windows = { version = "0.101", features = [
     "Foundation",
+    "Foundation_Metadata",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -20,6 +23,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",

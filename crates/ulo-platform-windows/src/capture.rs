@@ -2,10 +2,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::Metadata::ApiInformation;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -15,13 +18,29 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{IInspectable, Interface, factory};
+use windows::core::{IInspectable, Interface, factory, h};
 
 use crate::error::{Context, PlatformError, Result, classify};
 use crate::event::WakeEvent;
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::GpuDevice;
 use crate::time::QpcTime;
+
+/// Whether this Windows build says which parts of a captured frame changed
+/// (Windows 11 24H2 and later).
+pub fn reports_changed_regions() -> bool {
+    static REPORTED: OnceLock<bool> = OnceLock::new();
+    *REPORTED.get_or_init(|| {
+        ApiInformation::IsPropertyPresent(
+            h!("Windows.Graphics.Capture.GraphicsCaptureSession"),
+            h!("DirtyRegionMode"),
+        )
+        .unwrap_or(false)
+    })
+}
+
+/// A part of a frame, in pixels of the frame: left, top, width, height.
+pub type ChangedRegion = [i32; 4];
 
 /// Buffers in the frame pool. One is being drawn while the system fills the
 /// other. More would only add memory and latency.
@@ -93,14 +112,31 @@ pub struct WgcSession {
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     frame_event: Arc<WakeEvent>,
+    arrived: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     frame_token: i64,
     closed_token: i64,
+    /// What changed between the frame before the last one handed out and
+    /// that one. `None` when the system did not say.
+    changed: Option<Vec<ChangedRegion>>,
 }
 
 impl WgcSession {
     /// Starts capturing `target` into textures of `gpu`.
     pub fn start(gpu: &GpuDevice, target: CaptureTarget, options: CaptureOptions) -> Result<Self> {
+        Self::start_waking(gpu, target, options, Arc::new(WakeEvent::new()?))
+    }
+
+    /// Like [`WgcSession::start`], but the session signals `frame_event`
+    /// instead of an event of its own. Many sessions can share one event,
+    /// so the thread that serves them waits on a single handle however many
+    /// captures run; [`WgcSession::take_arrived`] then says which one woke it.
+    pub(crate) fn start_waking(
+        gpu: &GpuDevice,
+        target: CaptureTarget,
+        options: CaptureOptions,
+        frame_event: Arc<WakeEvent>,
+    ) -> Result<Self> {
         if !is_capture_supported() {
             return Err(PlatformError::CaptureUnsupported);
         }
@@ -135,16 +171,18 @@ impl WgcSession {
         // From here on a failure must close the pool, or its buffers and
         // threads would stay until the process ends.
         let pool = PoolGuard(Some(pool));
-        let frame_event = Arc::new(WakeEvent::new()?);
+        let arrived = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
 
         // The handlers only wake the overlay thread. Frames are fetched there,
         // so no GPU object crosses threads.
         let wake = Arc::clone(&frame_event);
+        let arrived_flag = Arc::clone(&arrived);
         let frame_token = pool
             .get()
             .FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                    arrived_flag.store(true, Ordering::Release);
                     wake.set();
                     Ok(())
                 }),
@@ -170,6 +208,11 @@ impl WgcSession {
         // without them, so a failure here is not an error.
         let _ = session.SetIsCursorCaptureEnabled(options.cursor);
         let _ = session.SetIsBorderRequired(options.border);
+        if reports_changed_regions() {
+            // The whole frame is still rendered; the system only adds what
+            // changed in it.
+            let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
+        }
         if let Err(error) = session.StartCapture() {
             let _ = session.Close();
             return Err(classify("start capture", error));
@@ -182,10 +225,59 @@ impl WgcSession {
             session,
             pool_size,
             frame_event,
+            arrived,
             closed,
             frame_token,
             closed_token,
+            changed: None,
         })
+    }
+
+    /// What changed in the frame last handed out, compared with the one
+    /// handed out before it. `None` when the system did not say, which is
+    /// always the case before Windows 11 24H2. Can be asked once per frame.
+    pub(crate) fn take_changed(&mut self) -> Option<Vec<ChangedRegion>> {
+        self.changed.take()
+    }
+
+    /// Whether a frame has arrived since this was last asked. Lets a thread
+    /// that serves several sessions through one wake event skip the ones
+    /// with nothing new.
+    pub(crate) fn take_arrived(&self) -> bool {
+        self.arrived.swap(false, Ordering::AcqRel)
+    }
+
+    /// Makes the system deliver a frame of the source as it is now, also
+    /// when the source is not changing.
+    ///
+    /// A capture only delivers a frame when its source changes, and a pool
+    /// that was left full holds the oldest frames, not the newest. Giving the
+    /// pool new buffers discards those and makes the system fill one with
+    /// the current picture. The capture session itself keeps running: a new
+    /// session would cost a system handle that is never returned.
+    pub(crate) fn request_fresh_frame(&mut self) -> Result<()> {
+        self.pool
+            .Recreate(
+                &self.device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                POOL_BUFFERS,
+                self.pool_size,
+            )
+            .map_err(|error| classify("renew frame pool", error))
+    }
+
+    /// Asks the system not to deliver frames more often than every
+    /// `interval`, so a fast source shown slowly is not copied in full.
+    /// `None` lifts the limit. Only newer Windows 11 builds have the
+    /// setting; elsewhere this does nothing and the overlay's own pacing
+    /// drops the surplus frames.
+    pub(crate) fn set_min_update_interval(&self, interval: Option<Duration>) {
+        let ticks = interval.map_or(0, |interval| {
+            i64::try_from(interval.as_nanos() / 100).unwrap_or(i64::MAX)
+        });
+        let _ = self
+            .session
+            .SetMinUpdateInterval(TimeSpan { duration: ticks });
     }
 
     /// Whether the captured window was closed or the monitor disconnected.
@@ -198,11 +290,22 @@ impl WgcSession {
         size_of_pool(self.pool_size)
     }
 
-    fn newest_capture_frame(&self) -> Result<Option<Direct3D11CaptureFrame>> {
+    fn newest_capture_frame(&mut self) -> Result<Option<Direct3D11CaptureFrame>> {
         let mut newest: Option<Direct3D11CaptureFrame> = None;
+        // Frames that are passed over changed something too: what changed
+        // since the frame handed out last is the sum over all of them.
+        let mut changed = reports_changed_regions().then(Vec::new);
         loop {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
+                    match (changed.as_mut(), frame.DirtyRegions()) {
+                        (Some(changed), Ok(regions)) => changed.extend(
+                            regions
+                                .into_iter()
+                                .map(|region| [region.X, region.Y, region.Width, region.Height]),
+                        ),
+                        _ => changed = None,
+                    }
                     if let Some(stale) = newest.replace(frame) {
                         let _ = stale.Close();
                     }
@@ -210,11 +313,15 @@ impl WgcSession {
                 // An empty pool is reported as an error that carries the
                 // success code. Anything else is a real failure, such as a
                 // removed graphics device, and must not look like "no frame".
-                Err(error) if error.code().is_ok() => return Ok(newest),
+                Err(error) if error.code().is_ok() => {
+                    self.changed = if newest.is_some() { changed } else { None };
+                    return Ok(newest);
+                }
                 Err(error) => {
                     if let Some(frame) = newest {
                         let _ = frame.Close();
                     }
+                    self.changed = None;
                     return Err(classify("get captured frame", error));
                 }
             }

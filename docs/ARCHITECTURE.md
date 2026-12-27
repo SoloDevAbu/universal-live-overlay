@@ -339,8 +339,9 @@ Engine                    overlay list, lifecycle, validation, rollback
 - **DPI.** The platform crate works in physical pixels only. Creating its first window switches
   the overlay thread to per-monitor-v2 awareness for good, so the system never bitmap-scales
   an overlay or the sizes it reports for one, whatever the executable's manifest says. On
-  `WM_DPICHANGED` the window takes the rectangle the system suggests. Conversion between
-  logical and physical units belongs to `ulo-core` and the UI.
+  `WM_DPICHANGED` the window keeps the rectangle it was given (changed in Phase 4W: the engine
+  gives frames in physical pixels, and a window that resized itself would no longer match its
+  description). Conversion between logical and physical units belongs to `ulo-core` and the UI.
 - **Resizing.** The swap chain is resized when the next frame is drawn. A capture delivers no
   frame while its source is unchanged, so until then the picture already on screen is
   stretched to the new window size with a composition transform.
@@ -353,3 +354,65 @@ Engine                    overlay list, lifecycle, validation, rollback
   (Windows 11); Windows 10 always draws it. Cursor capture is an option per session.
 - **Latency figure.** "Capture to present" is the time from the frame's system timestamp to
   `Present` returning. Time until the pixels are lit cannot be measured without real hardware.
+
+## Windows engine backend (Phase 4W)
+
+`ulo_platform_windows::WindowsBackend` implements the engine's three traits. The module
+documentation of `backend.rs` and `runtime.rs` has the detail; this is the summary.
+
+- **One overlay thread owns everything native.** Windows, swap chains, capture sessions and
+  the Direct3D device live on the `ulo-overlays` thread. What the engine holds are handles
+  that send a job to that thread and wait for the result. Frames never leave the thread.
+- **One wait.** The thread sleeps on the job event, one frame event shared by all capture
+  sessions, one timer, the swap chains that are holding a frame back, and the message queue.
+  Nothing polls. The shared frame event keeps the number of handles independent of the
+  number of captures; a wait takes 63 handles at most, and overlays past that are looked at
+  every 2 ms while they hold a frame back.
+- **Nothing before it is needed.** The device is created with the first overlay or capture.
+  An app that shows no overlay has one sleeping thread and no graphics memory.
+- **No demand, no work.** With no demand the thread stops taking frames. The frame pool is
+  full after two and the system then copies nothing. When demand returns, or an overlay is
+  shown, unfrozen, resized, recropped or newly connected while the source stands still, the
+  frame pool is given new buffers. That makes Windows deliver the source as it is now
+  without restarting the capture session, which would cost a system handle each time.
+- **Pacing keeps the last frame.** A frame that arrives before an overlay's next frame is due
+  is held and drawn when it is due, unless a newer one replaces it. Dropping it would leave
+  an overlay showing the frame before last after its source stops changing. Where the system
+  offers it (newer Windows 11), the capture itself is told not to deliver more often than
+  the fastest overlay needs. `AdaptiveRate` has nothing to slow down: Windows Graphics
+  Capture is silent while a source stands still.
+- **Opacity, click-through, stacking.** Opacity is a DirectComposition effect on the overlay's
+  visual: no redraw and no layered-window copy. Click-through adds `WS_EX_TRANSPARENT` and
+  `WS_EX_LAYERED`, which is what lets input reach other applications' windows; the picture
+  still comes from DirectComposition. Always-on-top is the window's topmost flag.
+- **Self-capture.** Windows can keep a window out of every capture or of none; there is no
+  per-capture choice. So while a monitor is being captured, every overlay is kept out of all
+  captures, whatever its own setting says, and when the last monitor capture stops each
+  overlay returns to its own setting. A capture of a window never contains an overlay.
+- **Pooled windows.** A released window is hidden, its buffers are shrunk to a few pixels, and
+  it waits in a `SurfacePool` of 8. Before reuse it is moved, resized and cleared.
+- **Sources.** Monitors come with a device interface path as `stable_key`. Windows are listed
+  the way Alt+Tab would: visible, top-level, titled, not a tool or owned window, not cloaked,
+  not the desktop shell, and never a window of this process. `app_key` is the executable's
+  path. A window that exists but cannot be captured gives `SourceRefused`, a handle that is
+  no window or monitor `SourceNotFound`.
+- **An overlay of a monitor does not feed itself.** An overlay sits on the monitor it shows, so
+  every frame it presents makes the system compose that monitor again, and the capture reports
+  a new frame although overlays are not in it. On Windows 11 24H2 and later the capture says
+  what changed in a frame. A frame of a monitor is not handed on (`frames_ignored`) when every
+  changed part is exactly the rectangle of an overlay that presented within the last 250 ms.
+  A smaller change inside an overlay's rectangle is the monitor's own content, such as the
+  mouse pointer, and is shown. On the CI runner a 60 FPS overlay of a still desktop fetched 68
+  frames in two seconds before this and 8 after. Older Windows does not say what changed, so
+  there such an overlay keeps drawing at its refresh rate, as if the screen were moving.
+- **After a device loss on a GPU**, a replacement on the software renderer is a stand-in: the
+  overlay thread looks for the GPU again after 5 seconds, then at doubling intervals up to 5
+  minutes, and moves everything back when it is there.
+- **Device loss.** The device's removed event is one of the handles the thread waits on, and any
+  draw, present or frame fetch can report a removed device too. Either way the device and every
+  overlay's swap chain are rebuilt on the same window, and every session ends with
+  `DeviceLost`; the engine starts them again. An overlay whose swap chain could not be rebuilt
+  at once gets it when a device exists again or when it is connected to a capture.
+  `simulate_device_loss` runs the same path in tests.
+- **Diagnostics.** `stats`, `probe` (the window as the system has it), `read_back` (the last
+  presented picture) and `record_presentations` exist for tests and benchmarks only.

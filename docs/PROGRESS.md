@@ -2,6 +2,71 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 4W: Windows capture engine (done)
+
+- `ulo_platform_windows::WindowsBackend` implements the Phase 4C contract, and
+  `platform/windows.rs` returns it, so overlays can be created on Windows. The contract itself
+  did not change. The design is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#windows-engine-backend-phase-4w).
+- One overlay thread owns the graphics device, the overlay windows, their swap chains and the
+  captures. Each source has one capture session, whatever the number of overlays. A frame that
+  the pacer does not admit yet is kept and drawn when it is due, so a slow overlay shows the
+  newest frame and never an old one. Hidden and frozen overlays draw nothing, and a session
+  nobody watches has its capture closed until an overlay wants it again.
+- Released windows go back to a pool of 8 with their buffers shrunk and cleared.
+- Source list: monitors and capturable windows, without the app's own windows and without tool
+  windows, cloaked windows and the desktop shell.
+- Opacity, click-through, always on top and exclusion from other captures are applied by the
+  backend. Device loss rebuilds the device and every swap chain and ends all sessions with
+  `DeviceLost`.
+- An overlay of a monitor would redraw a still screen for ever, because its own frames make
+  the system report the monitor as changed. On Windows 11 24H2 and later the backend sees
+  that and stops; older Windows cannot tell, see below.
+- Tests on the CI runner with real capture: sharing and release, an empty reused window, hidden
+  and frozen overlays, the 15 FPS limit, a closed source, a refused source, simulated device
+  loss (also with a frozen overlay), a monitor overlay on a still desktop, 40 create and close cycles without growth, and a separate screen capture that sees an
+  overlay when allowed and not while the app captures a monitor.
+- Benchmarks `engine_window_720p_60_x1`, `x4` and `x8` (overlays of one 720p window at 60 FPS
+  on one session; CI runner, debug build, software rendering, FPS per overlay, medians of
+  three runs):
+
+  | Overlays | CPU | FPS | Latency p50 | Latency p95 | Memory |
+  |---|---|---|---|---|---|
+  | 1 | 5.9 % | 48.4 | 11.7 ms | 28.9 ms | 5.8 MB |
+  | 4 | 14.0 % | 43.8 | 13.1 ms | 32.6 ms | 6.1 MB |
+  | 8 | 24.5 % | 44.6 | 12.8 ms | 32.0 ms | 6.5 MB |
+
+  The runner has no GPU and its compositor shows about 46 to 51 FPS for any 60 FPS source, so
+  these say that eight overlays cost about four times one, not what a real PC will show.
+
+**For later phases:**
+- Phase 5: the backend already applies opacity, click-through, always on top and exclusion from
+  `SurfaceSpec`. Dragging and resizing must move the window ourselves and report
+  `SurfaceMoved`; `OverlayWindow` has no caption or sizing border. A DPI change no longer
+  resizes an overlay (it keeps its pixel rectangle), so what an overlay does when it moves to
+  a monitor with another scale is Phase 5's decision.
+- Phases 5 and 6: while any monitor is being captured, every overlay is excluded from all
+  captures, also those whose setting says otherwise, because an overlay inside its own source
+  would repeat itself. The setting applies again when the last monitor capture stops. The
+  interface should say so next to that setting.
+- Phase 6: before Windows 11 24H2 an overlay of a whole monitor draws all the time (see Phase
+  12 below). The interface should say so where a monitor is picked on those systems.
+- Phase 6: monitors are named "Display 1", "Display 2" in the system's order; a window's
+  `app_name` is the program's file name without ".exe". There is no event when the list of
+  sources changes, so the picker asks again when it opens. Window titles are in the source
+  list only and never in logs.
+- Phase 7: every backend call waits for the overlay thread. Shortcut and tray handlers run on
+  the main thread, so they must hand over to a worker before calling the engine (the commands
+  already do, as `#[tauri::command(async)]`).
+- Phase 12: before Windows 11 24H2 (this includes all of Windows 10) an overlay of a whole
+  monitor never goes idle: it draws at its refresh rate even when the screen stands still.
+  Window overlays are not affected. A fix needs a way to tell the overlay's own frames apart
+  without the system's help, and a real Windows 10 machine to check it on.
+- Phases 12 and 13: all numbers above are from software rendering. Open on real hardware: GPU
+  memory, whether `MinUpdateInterval` lowers capture cost for slow overlays, more than about
+  60 overlays drawing at once (past that the loop falls back to polling), and a real device
+  loss (only a simulated one is tested).
+
 ## Phase 4M: macOS capture engine (done)
 
 - `ulo_platform_macos::MacBackend` implements the Phase 4C contract, and the macOS app now
@@ -114,8 +179,8 @@ identifier. Window ids do not survive the window, so match windows by `app_key` 
   `overlay_list` once when it starts and follows the event from then on.
 - Tests: lifecycle, sharing, demand, pacing, pooling and every error path against the fake
   backend; the commands by name through Tauri's mock runtime.
-- Windows and macOS still run on `UnavailableBackend`: overlays cannot be created there until
-  4W and 4M land. Debug builds on Linux run on the fake backend.
+- Windows and macOS have their backends since 4W and 4M.
+  Debug builds on Linux run on the fake backend.
 
 **For 4W and 4M** (each track owns its platform crate and its one file in `src-tauri/src/platform/`):
 - Implement the three traits in the platform crate and return the backend from

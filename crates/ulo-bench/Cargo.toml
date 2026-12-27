@@ -18,6 +18,7 @@ ulo-core.workspace = true
 ulo-platform-macos.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+ulo-core.workspace = true
 ulo-platform-windows.workspace = true
 
 [lints]

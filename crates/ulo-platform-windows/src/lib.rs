@@ -7,6 +7,7 @@
 //! on that path. [`diagnostics`] can read pixels back, for tests only.
 #![cfg(windows)]
 
+pub mod backend;
 pub mod capture;
 pub mod diagnostics;
 mod error;
@@ -15,16 +16,20 @@ pub mod frame;
 pub mod gpu;
 pub mod metrics;
 pub mod overlay;
+mod runtime;
+mod sources;
 pub mod surface;
 pub mod synthetic;
 pub mod time;
 pub mod window;
 
+pub use backend::{WindowsBackend, WindowsSession, WindowsSurface};
 pub use capture::{CaptureOptions, CaptureTarget, WgcSession, is_capture_supported};
 pub use error::{PlatformError, Result};
 pub use frame::{Frame, FrameSource, PixelSize};
 pub use gpu::{AdapterKind, AdapterPreference, GpuDevice};
 pub use overlay::{Overlay, OverlayConfig, PresentedFrame};
+pub use runtime::{BackendStats, Presentation, SurfaceProbe};
 pub use surface::{OverlaySurface, SourceCrop};
 pub use synthetic::{SyntheticPattern, SyntheticSource};
 pub use time::QpcTime;

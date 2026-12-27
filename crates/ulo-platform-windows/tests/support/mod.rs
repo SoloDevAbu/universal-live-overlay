@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 
 use ulo_platform_windows::overlay::pump_messages;
 use ulo_platform_windows::{Frame, FrameSource, PlatformError};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, InvalidateRect, UpdateWindow};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, GetDC, InvalidateRect, ReleaseDC, UpdateWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, MWMO_INPUTAVAILABLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, QS_ALLINPUT, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
     WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
@@ -73,6 +75,31 @@ impl SourceWindow {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
             let _ = UpdateWindow(self.hwnd);
+        }
+    }
+
+    /// The window's handle value, as the engine names a window.
+    pub fn id(&self) -> u64 {
+        self.hwnd.0 as usize as u64
+    }
+
+    /// Paints the whole window in `color` (`[red, green, blue]`) right now.
+    /// The picture stays until the window is repainted.
+    pub fn fill(&self, color: [u8; 3]) {
+        let [red, green, blue] = color;
+        let color = COLORREF(u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16));
+        // SAFETY: the window is live and owned by this thread; the device
+        // context and the brush are released before returning.
+        unsafe {
+            let mut client = RECT::default();
+            if GetClientRect(self.hwnd, &mut client).is_err() {
+                return;
+            }
+            let brush = CreateSolidBrush(color);
+            let context = GetDC(Some(self.hwnd));
+            FillRect(context, &client, brush);
+            ReleaseDC(Some(self.hwnd), context);
+            let _ = DeleteObject(brush.into());
         }
     }
 
@@ -200,3 +227,5 @@ pub fn handle_census() -> BTreeMap<String, u32> {
     }
     census
 }
+
+pub mod rig;

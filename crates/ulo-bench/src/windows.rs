@@ -4,10 +4,16 @@
 //! code as the app. On a hosted runner the adapter is WARP, the software
 //! renderer, so drawing cost shows up as CPU time.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use ulo_core::engine::{
+    CaptureTarget as SourceTarget, CreateOverlay, Engine, EngineSettings, EventSink,
+};
+use ulo_core::{Rect, RefreshRate};
 
 use ulo_bench::metrics::{
     CPU_PERCENT, DROPPED_PERCENT, FPS, FRAME_INTERVAL_P95_MS, GPU_MEMORY_MB, LATENCY_P50_MS,
@@ -20,7 +26,7 @@ use ulo_platform_windows::metrics::ProcessSnapshot;
 use ulo_platform_windows::{
     AdapterKind, AdapterPreference, CaptureOptions, CaptureTarget, FrameSource, GpuDevice, Overlay,
     OverlayConfig, PixelSize, PlatformError, QpcTime, SyntheticPattern, SyntheticSource,
-    WgcSession, WindowRect, is_capture_supported,
+    WgcSession, WindowRect, WindowsBackend, is_capture_supported,
 };
 
 pub const PLATFORM: &str = "windows-x64";
@@ -58,6 +64,16 @@ pub fn run() -> Result<Report, String> {
             .push(format!("window capture was not measured: {reason}")),
     }
     report.scenarios.push(lifecycle(&gpu)?);
+    // The whole engine, as the app runs it, on its own device and thread.
+    drop(gpu);
+    for overlays in ENGINE_OVERLAY_COUNTS {
+        match engine_overlays(overlays) {
+            Ok(scenario) => report.scenarios.push(scenario),
+            Err(reason) => report.notes.push(format!(
+                "the engine with {overlays} overlays was not measured: {reason}"
+            )),
+        }
+    }
     Ok(report)
 }
 
@@ -99,14 +115,11 @@ fn synthetic(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
     Ok(scenario)
 }
 
-/// A real capture: a second thread shows an ordinary 720p window whose content
-/// changes 60 times per second, Windows Graphics Capture captures that window, and an
-/// overlay shows the captured frames. CPU and memory include the thread that
-/// animates the captured window.
-fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
-    if !is_capture_supported() {
-        return Err("Windows Graphics Capture is not supported on this machine".to_owned());
-    }
+/// Shows an ordinary 720p window whose content changes 60 times per second
+/// on a second thread, and runs `measure` with its handle. A capture only
+/// delivers frames when its source changes, so this is what gives a
+/// benchmark of real capture something to measure.
+fn with_animated_window<T>(measure: impl FnOnce(isize) -> Result<T, String>) -> Result<T, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (handle_sender, handle_receiver) = mpsc::channel::<Result<isize, String>>();
     let thread_stop = Arc::clone(&stop);
@@ -127,10 +140,25 @@ fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
         }
     });
 
-    let result = (|| {
-        let handle = handle_receiver
-            .recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "the captured window did not appear".to_owned())??;
+    let result = handle_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| "the captured window did not appear".to_owned())
+        .and_then(|handle| handle)
+        .and_then(measure);
+
+    stop.store(true, Ordering::Release);
+    let _ = animator.join();
+    result
+}
+
+/// A real capture: Windows Graphics Capture captures the animated window
+/// and an overlay shows the captured frames. CPU and memory include the
+/// thread that animates the captured window.
+fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
+    if !is_capture_supported() {
+        return Err("Windows Graphics Capture is not supported on this machine".to_owned());
+    }
+    with_animated_window(|handle| {
         let session = WgcSession::start(
             gpu,
             CaptureTarget::from_raw_window(handle),
@@ -148,11 +176,106 @@ fn window_capture(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
             return Err("the capture delivered no frames".to_owned());
         }
         Ok(scenario)
-    })();
+    })
+}
 
-    stop.store(true, Ordering::Release);
-    let _ = animator.join();
-    result
+/// How many overlays the engine scenarios show.
+const ENGINE_OVERLAY_COUNTS: [u32; 3] = [1, 4, 8];
+/// Size of one overlay in the engine scenarios, and how far apart they are
+/// placed. Eight of them fit side by side on the runner's 1024x768 screen,
+/// so none is covered and the compositor shows them all.
+const ENGINE_OVERLAY: (u32, u32) = (240, 135);
+const ENGINE_PITCH: (i32, i32) = (245, 145);
+const ENGINE_COLUMNS: u32 = 4;
+
+/// The engine as the app runs it: `count` overlays of the animated window
+/// at 60 FPS, every second one showing a cropped part, all on the one
+/// capture session the engine shares between them. This is the cost of a
+/// user's second, fourth and eighth overlay of a source.
+fn engine_overlays(count: u32) -> Result<ScenarioResult, String> {
+    if !is_capture_supported() {
+        return Err("Windows Graphics Capture is not supported on this machine".to_owned());
+    }
+    with_animated_window(|handle| {
+        // Nothing reported matters here: the source stays, the device stays.
+        let backend = WindowsBackend::new(EventSink::discard());
+        let mut engine = Engine::new(backend, EngineSettings::default());
+        let target = SourceTarget::window(handle as usize as u64);
+        for index in 0..count {
+            let (column, row) = (index % ENGINE_COLUMNS, index / ENGINE_COLUMNS);
+            let mut request = CreateOverlay::of(target);
+            request.frame = Some(Rect::new(
+                20 + column as i32 * ENGINE_PITCH.0,
+                HD.height as i32 / 2 + row as i32 * ENGINE_PITCH.1,
+                ENGINE_OVERLAY.0,
+                ENGINE_OVERLAY.1,
+            ));
+            request.refresh_rate = Some(RefreshRate::Fps60);
+            if index % 2 == 1 {
+                request.crop = Some(Rect::new(
+                    (index * 40) as i32,
+                    60,
+                    HD.width / 2,
+                    HD.height / 2,
+                ));
+            }
+            engine
+                .create_overlay(&request)
+                .map_err(|error| error.to_string())?;
+        }
+        let sessions = engine.stats().sessions;
+        if sessions != 1 {
+            return Err(format!(
+                "{count} overlays of one window ran on {sessions} sessions"
+            ));
+        }
+
+        std::thread::sleep(WARM_UP);
+        engine.backend().record_presentations(true);
+        let before = snapshot()?;
+        std::thread::sleep(MEASURE);
+        let after = snapshot()?;
+        let presentations = engine.backend().record_presentations(false);
+        let elapsed = after.taken_at.duration_since(before.taken_at);
+
+        let mut intervals = Samples::with_capacity(presentations.len());
+        let mut latencies = Samples::with_capacity(presentations.len());
+        let mut previous: BTreeMap<u32, QpcTime> = BTreeMap::new();
+        for presented in &presentations {
+            latencies.push(presented.latency());
+            if let Some(previous) = previous.insert(presented.overlay.0, presented.presented_at) {
+                intervals.push(presented.presented_at.saturating_since(previous));
+            }
+        }
+
+        let mut scenario = ScenarioResult::new(
+            &format!("engine_window_720p_60_x{count}"),
+            SourceKind::Window,
+        );
+        scenario.width = HD.width;
+        scenario.height = HD.height;
+        scenario.target_fps = TARGET_FPS;
+        scenario.overlays = count;
+        scenario.duration_ms = elapsed.as_millis() as u64;
+        // Per overlay, so the figure can be compared across the three counts.
+        let per_overlay = presentations.len() as f64 / f64::from(count);
+        scenario.set(&FPS, per_overlay / elapsed.as_secs_f64());
+        if scenario.value(FPS.name).unwrap_or(0.0) < 1.0 {
+            return Err("the overlays presented no frames".to_owned());
+        }
+        if let Some(value) = intervals.percentile_ms(95.0) {
+            scenario.set(&FRAME_INTERVAL_P95_MS, value);
+        }
+        if let Some(value) = latencies.percentile_ms(50.0) {
+            scenario.set(&LATENCY_P50_MS, value);
+        }
+        if let Some(value) = latencies.percentile_ms(95.0) {
+            scenario.set(&LATENCY_P95_MS, value);
+        }
+        scenario.set(&CPU_PERCENT, after.cpu_percent_since(&before));
+        scenario.set(&MEMORY_MB, bytes_to_mb(after.private_bytes));
+        Ok(scenario)
+    })
 }
 
 /// Overlays are created and destroyed in a loop. Memory must not grow.
