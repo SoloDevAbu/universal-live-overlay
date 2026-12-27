@@ -22,10 +22,19 @@ use crate::state::AppState;
 /// File name of the settings database inside the app data directory.
 const DATABASE_FILE: &str = "app.db";
 
+/// The app's configuration, embedded at build time.
+///
+/// This is the only place the macro may appear: on macOS it also embeds
+/// `Info.plist` under a fixed symbol name, so a second use (the tests build
+/// their own app) does not link.
+fn context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
 pub fn run() {
     with_commands(tauri::Builder::default())
         .setup(|app| install(app, None, platform::create_backend))
-        .run(tauri::generate_context!())
+        .run(context())
         .expect("failed to start Universal Live Overlay");
 }
 

@@ -40,7 +40,7 @@ impl TestApp {
         std::fs::create_dir_all(&directory).expect("create temp dir");
 
         let app = crate::with_commands(mock_builder())
-            .build(tauri::generate_context!())
+            .build(crate::context())
             .expect("build app");
         crate::install(&app, Some(directory.join("app.db")), create_backend)
             .expect("install state");
