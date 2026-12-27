@@ -3,8 +3,8 @@
 
 use std::time::Duration;
 
-use ulo_core::engine::fake::{FakeBackend, FakeCall, FakeHandle, FakeStats, sample_sources};
 use ulo_core::controls::OverlayControl;
+use ulo_core::engine::fake::{FakeBackend, FakeCall, FakeHandle, FakeStats, sample_sources};
 use ulo_core::engine::{
     BackendError, BackendEvent, CaptureTarget, Color, ConfigError, CreateOverlay, Engine,
     EngineError, EngineSettings, EngineStats, OverlayId, OverlayInfo, OverlayPatch, OverlayState,
@@ -1551,14 +1551,31 @@ fn sensitive(sensitive: bool) -> OverlayPatch {
 fn a_sensitive_overlay_is_kept_out_of_other_applications_captures() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);
-    assert!(!fake.surface(overlay.id).expect("surface").spec.exclude_from_capture);
+    assert!(
+        !fake
+            .surface(overlay.id)
+            .expect("surface")
+            .spec
+            .exclude_from_capture
+    );
     let marked = patch(&mut engine, overlay.id, sensitive(true));
     // The user's own setting is not rewritten; the window is told.
     assert!(!marked.config.exclude_from_capture);
-    assert!(fake.surface(overlay.id).expect("surface").spec.exclude_from_capture);
+    assert!(
+        fake.surface(overlay.id)
+            .expect("surface")
+            .spec
+            .exclude_from_capture
+    );
     assert_eq!(marked.state, OverlayState::Live);
     patch(&mut engine, overlay.id, sensitive(false));
-    assert!(!fake.surface(overlay.id).expect("surface").spec.exclude_from_capture);
+    assert!(
+        !fake
+            .surface(overlay.id)
+            .expect("surface")
+            .spec
+            .exclude_from_capture
+    );
 }
 
 #[test]
@@ -1690,8 +1707,19 @@ fn a_press_on_a_floating_control_does_what_the_control_stands_for() {
     );
 
     assert!(engine.handle_event(press(OverlayControl::EnableClickThrough)));
-    assert!(engine.overlay(overlay.id).expect("overlay").config.click_through);
-    assert!(fake.surface(overlay.id).expect("surface").spec.click_through);
+    assert!(
+        engine
+            .overlay(overlay.id)
+            .expect("overlay")
+            .config
+            .click_through
+    );
+    assert!(
+        fake.surface(overlay.id)
+            .expect("surface")
+            .spec
+            .click_through
+    );
 
     assert!(engine.handle_event(press(OverlayControl::Close)));
     nothing_left(&engine, &fake);
@@ -1713,7 +1741,10 @@ fn overlays_left_on_a_monitor_that_is_gone_come_back_on_screen() {
     let stranded = engine
         .create_overlay(&request(Rect::new(2500, 300, 400, 300)))
         .expect("create");
-    assert!(!engine.bring_on_screen().expect("monitors"), "all reachable");
+    assert!(
+        !engine.bring_on_screen().expect("monitors"),
+        "all reachable"
+    );
 
     // The second monitor is unplugged.
     let mut sources = sample_sources();
@@ -1722,7 +1753,10 @@ fn overlays_left_on_a_monitor_that_is_gone_come_back_on_screen() {
     assert!(engine.bring_on_screen().expect("monitors"));
     let moved = engine.overlay(stranded.id).expect("overlay").config.frame;
     assert_eq!(moved, Rect::new(1520, 300, 400, 300));
-    assert_eq!(fake.surface(stranded.id).expect("surface").spec.frame, moved);
+    assert_eq!(
+        fake.surface(stranded.id).expect("surface").spec.frame,
+        moved
+    );
     assert_eq!(
         engine.overlay(stays.id).expect("overlay").config.frame,
         Rect::new(100, 100, 400, 300)

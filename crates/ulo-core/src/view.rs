@@ -153,7 +153,8 @@ mod tests {
     #[test]
     fn the_same_proportions_fill_the_overlay_whatever_the_fit() {
         for fit in [ContentFit::Contain, ContentFit::Cover, ContentFit::Stretch] {
-            let layout = layout(SOURCE, Size::new(480, 270), &view(fit, 100, 0, 0)).expect("layout");
+            let layout =
+                layout(SOURCE, Size::new(480, 270), &view(fit, 100, 0, 0)).expect("layout");
             assert_eq!(layout.source, SOURCE);
             assert_eq!(layout.dest, Rect::new(0, 0, 480, 270));
         }
@@ -170,23 +171,38 @@ mod tests {
 
     #[test]
     fn cover_fills_the_overlay_and_cuts_the_source() {
-        let layout = layout(SOURCE, Size::new(400, 400), &view(ContentFit::Cover, 100, 0, 0))
-            .expect("layout");
+        let layout = layout(
+            SOURCE,
+            Size::new(400, 400),
+            &view(ContentFit::Cover, 100, 0, 0),
+        )
+        .expect("layout");
         assert_eq!(layout.dest, Rect::new(0, 0, 400, 400));
         assert_eq!(layout.source, Rect::new(420, 0, 1080, 1080));
     }
 
     #[test]
     fn stretch_fills_the_overlay_with_everything() {
-        let layout = layout(SOURCE, Size::new(400, 400), &view(ContentFit::Stretch, 100, 0, 0))
-            .expect("layout");
-        assert_eq!((layout.source, layout.dest), (SOURCE, Rect::new(0, 0, 400, 400)));
+        let layout = layout(
+            SOURCE,
+            Size::new(400, 400),
+            &view(ContentFit::Stretch, 100, 0, 0),
+        )
+        .expect("layout");
+        assert_eq!(
+            (layout.source, layout.dest),
+            (SOURCE, Rect::new(0, 0, 400, 400))
+        );
     }
 
     #[test]
     fn zoom_shows_a_smaller_part_from_the_middle() {
-        let layout =
-            layout(SOURCE, Size::new(480, 270), &view(ContentFit::Contain, 200, 0, 0)).expect("layout");
+        let layout = layout(
+            SOURCE,
+            Size::new(480, 270),
+            &view(ContentFit::Contain, 200, 0, 0),
+        )
+        .expect("layout");
         assert_eq!(layout.source, Rect::new(480, 270, 960, 540));
         assert_eq!(layout.dest, Rect::new(0, 0, 480, 270));
     }
@@ -194,32 +210,51 @@ mod tests {
     #[test]
     fn pan_moves_the_magnified_view_to_the_edges_and_no_further() {
         let at = |pan_x, pan_y| {
-            layout(SOURCE, Size::new(480, 270), &view(ContentFit::Contain, 400, pan_x, pan_y))
-                .expect("layout")
-                .source
+            layout(
+                SOURCE,
+                Size::new(480, 270),
+                &view(ContentFit::Contain, 400, pan_x, pan_y),
+            )
+            .expect("layout")
+            .source
         };
         assert_eq!(at(-1000, -1000), Rect::new(0, 0, 480, 270));
         assert_eq!(at(1000, 1000), Rect::new(1440, 810, 480, 270));
         assert_eq!(at(0, 0), Rect::new(720, 405, 480, 270));
         assert_eq!(at(500, 0), Rect::new(1080, 405, 480, 270));
         // Without zoom there is nowhere to pan to.
-        let unzoomed = layout(SOURCE, Size::new(480, 270), &view(ContentFit::Contain, 100, 1000, -1000))
-            .expect("layout");
+        let unzoomed = layout(
+            SOURCE,
+            Size::new(480, 270),
+            &view(ContentFit::Contain, 100, 1000, -1000),
+        )
+        .expect("layout");
         assert_eq!(unzoomed.source, SOURCE);
     }
 
     #[test]
     fn a_crop_is_the_area_that_is_fitted_and_zoomed() {
         let crop = Rect::new(100, 200, 800, 400);
-        let layout =
-            layout(crop, Size::new(400, 400), &view(ContentFit::Contain, 200, -1000, 1000)).expect("layout");
+        let layout = layout(
+            crop,
+            Size::new(400, 400),
+            &view(ContentFit::Contain, 200, -1000, 1000),
+        )
+        .expect("layout");
         assert_eq!(layout.source, Rect::new(100, 400, 400, 200));
         assert_eq!(layout.dest, Rect::new(0, 100, 400, 200));
     }
 
     #[test]
     fn nothing_can_be_laid_out_without_a_source_or_an_overlay() {
-        assert_eq!(layout(Rect::new(0, 0, 0, 10), Size::new(10, 10), &ViewSpec::default()), None);
+        assert_eq!(
+            layout(
+                Rect::new(0, 0, 0, 10),
+                Size::new(10, 10),
+                &ViewSpec::default()
+            ),
+            None
+        );
         assert_eq!(layout(SOURCE, Size::new(10, 0), &ViewSpec::default()), None);
     }
 

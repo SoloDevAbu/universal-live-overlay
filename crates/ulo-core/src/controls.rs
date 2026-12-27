@@ -106,8 +106,14 @@ mod tests {
     fn the_controls_sit_in_the_top_right_corner() {
         let layout = ControlLayout::for_surface(Size::new(480, 270), 100).expect("layout");
         assert_eq!(layout.bar, Rect::new(384, 8, 88, 32));
-        assert_eq!(layout.buttons[0], (OverlayControl::ToggleFrozen, Rect::new(388, 12, 24, 24)));
-        assert_eq!(layout.buttons[2], (OverlayControl::Close, Rect::new(444, 12, 24, 24)));
+        assert_eq!(
+            layout.buttons[0],
+            (OverlayControl::ToggleFrozen, Rect::new(388, 12, 24, 24))
+        );
+        assert_eq!(
+            layout.buttons[2],
+            (OverlayControl::Close, Rect::new(444, 12, 24, 24))
+        );
     }
 
     #[test]
@@ -120,9 +126,18 @@ mod tests {
     #[test]
     fn a_press_finds_its_control() {
         let layout = ControlLayout::for_surface(Size::new(480, 270), 100).expect("layout");
-        assert_eq!(layout.control_at(point(400, 20)), Some(OverlayControl::ToggleFrozen));
-        assert_eq!(layout.control_at(point(416, 12)), Some(OverlayControl::EnableClickThrough));
-        assert_eq!(layout.control_at(point(467, 35)), Some(OverlayControl::Close));
+        assert_eq!(
+            layout.control_at(point(400, 20)),
+            Some(OverlayControl::ToggleFrozen)
+        );
+        assert_eq!(
+            layout.control_at(point(416, 12)),
+            Some(OverlayControl::EnableClickThrough)
+        );
+        assert_eq!(
+            layout.control_at(point(467, 35)),
+            Some(OverlayControl::Close)
+        );
         // Between two controls, and on the bar's own edge.
         assert_eq!(layout.control_at(point(413, 20)), None);
         assert!(layout.is_on_bar(point(413, 20)));

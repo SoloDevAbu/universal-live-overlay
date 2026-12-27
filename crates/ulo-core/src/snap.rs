@@ -236,7 +236,10 @@ mod tests {
         let frame = Rect::new(13, 300, 320, 180);
         assert_eq!(snap_move(frame, &targets(), 12), frame);
         assert_eq!(snap_move(frame, &SnapTargets::default(), 12), frame);
-        assert_eq!(snap_move(Rect::new(5, 5, 50, 50), &targets(), 0), Rect::new(5, 5, 50, 50));
+        assert_eq!(
+            snap_move(Rect::new(5, 5, 50, 50), &targets(), 0),
+            Rect::new(5, 5, 50, 50)
+        );
     }
 
     #[test]
@@ -258,7 +261,13 @@ mod tests {
             top: false,
             bottom: false,
         };
-        let resized = snap_resize(Rect::new(200, 310, 395, 100), only_right, &targets(), 12, 32);
+        let resized = snap_resize(
+            Rect::new(200, 310, 395, 100),
+            only_right,
+            &targets(),
+            12,
+            32,
+        );
         assert_eq!(resized, Rect::new(200, 310, 400, 100));
         // The top is 10 away from the neighbour's top but is not being moved.
         assert_eq!(resized.y, 310);

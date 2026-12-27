@@ -209,8 +209,20 @@ fn resize_edges(frame: Rect, edges: Edges, dx: i64, dy: i64) -> Rect {
         }
         (start, end)
     };
-    let (left, right) = axis(i64::from(frame.x), frame.right(), edges.left, edges.right, dx);
-    let (top, bottom) = axis(i64::from(frame.y), frame.bottom(), edges.top, edges.bottom, dy);
+    let (left, right) = axis(
+        i64::from(frame.x),
+        frame.right(),
+        edges.left,
+        edges.right,
+        dx,
+    );
+    let (top, bottom) = axis(
+        i64::from(frame.y),
+        frame.bottom(),
+        edges.top,
+        edges.bottom,
+        dy,
+    );
     Rect::new(
         clamp_i32(left),
         clamp_i32(top),
@@ -224,7 +236,10 @@ fn resize_edges(frame: Rect, edges: Edges, dx: i64, dy: i64) -> Rect {
 /// the user does not hold stay where they are, and from an edge grip the
 /// other axis grows to the right or downwards.
 fn lock_aspect(start: Rect, edges: Edges, free: Rect) -> Rect {
-    let (w0, h0) = (u64::from(start.width.max(1)), u64::from(start.height.max(1)));
+    let (w0, h0) = (
+        u64::from(start.width.max(1)),
+        u64::from(start.height.max(1)),
+    );
     let horizontal = edges.left || edges.right;
     let vertical = edges.top || edges.bottom;
     // Compare the relative changes without division:
@@ -471,10 +486,7 @@ mod tests {
         let moved = drag.frame_at(point(2000, 400), &layout, FREE);
         assert_eq!(moved, Rect::new(1800, 200, 800, 400));
         // And back again.
-        assert_eq!(
-            drag.frame_at(point(1500, 400), &layout, FREE),
-            start
-        );
+        assert_eq!(drag.frame_at(point(1500, 400), &layout, FREE), start);
     }
 
     #[test]

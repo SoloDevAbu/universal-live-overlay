@@ -749,8 +749,7 @@ impl<B: CaptureBackend> Engine<B> {
             frozen: entry.lifecycle.is_frozen(),
             source_size: self.source_size(entry.session),
             lost_reason: entry.lost,
-            hidden_by_privacy_mode: entry.config.visible
-                && !entry.config.shown(self.privacy_mode),
+            hidden_by_privacy_mode: entry.config.visible && !entry.config.shown(self.privacy_mode),
         }
     }
 }

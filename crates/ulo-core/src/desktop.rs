@@ -104,7 +104,7 @@ impl DisplayPlace {
         self.logical
     }
 
-    fn to_pixels(&self, rect: LogicalRect) -> Rect {
+    fn pixels_of(&self, rect: LogicalRect) -> Rect {
         let x = f64::from(self.pixels.x) + (rect.x - self.logical.x) * self.scale;
         let y = f64::from(self.pixels.y) + (rect.y - self.logical.y) * self.scale;
         Rect::new(
@@ -115,7 +115,7 @@ impl DisplayPlace {
         )
     }
 
-    fn to_logical(&self, rect: Rect) -> LogicalRect {
+    fn logical_of(&self, rect: Rect) -> LogicalRect {
         LogicalRect {
             x: self.logical.x + (f64::from(rect.x) - f64::from(self.pixels.x)) / self.scale,
             y: self.logical.y + (f64::from(rect.y) - f64::from(self.pixels.y)) / self.scale,
@@ -233,10 +233,10 @@ impl DesktopLayout {
             );
             // Along the shared edge the offset is kept, in the pixels of the
             // display that is already placed.
-            let along_x = anchor.pixels.x
-                + round_i32((display.bounds.x - anchor.logical.x) * anchor.scale);
-            let along_y = anchor.pixels.y
-                + round_i32((display.bounds.y - anchor.logical.y) * anchor.scale);
+            let along_x =
+                anchor.pixels.x + round_i32((display.bounds.x - anchor.logical.x) * anchor.scale);
+            let along_y =
+                anchor.pixels.y + round_i32((display.bounds.y - anchor.logical.y) * anchor.scale);
             let mut origin = match side {
                 Side::Right => (clamp_i32(anchor.pixels.right()), along_y),
                 Side::Left => (
@@ -333,7 +333,7 @@ impl DesktopLayout {
     /// its centre.
     pub fn to_pixels(&self, rect: LogicalRect) -> Rect {
         match self.display_at_logical(rect.center()) {
-            Some(display) => display.to_pixels(rect),
+            Some(display) => display.pixels_of(rect),
             None => Rect::new(
                 round_i32(rect.x),
                 round_i32(rect.y),
@@ -353,7 +353,7 @@ impl DesktopLayout {
     /// centre, with that display's scale.
     pub fn to_logical(&self, frame: Rect) -> (LogicalRect, f64) {
         match self.display_for(frame) {
-            Some(display) => (display.to_logical(frame), display.scale),
+            Some(display) => (display.logical_of(frame), display.scale),
             None => (
                 LogicalRect::new(
                     f64::from(frame.x),
@@ -403,8 +403,12 @@ fn place(display: &LogicalDisplay, origin: (i32, i32)) -> DisplayPlace {
     );
     let work = display.work_area;
     let work_area = Rect::new(
-        origin.0.saturating_add(round_i32((work.x - display.bounds.x) * scale)),
-        origin.1.saturating_add(round_i32((work.y - display.bounds.y) * scale)),
+        origin
+            .0
+            .saturating_add(round_i32((work.x - display.bounds.x) * scale)),
+        origin
+            .1
+            .saturating_add(round_i32((work.y - display.bounds.y) * scale)),
         round_u32(work.width * scale),
         round_u32(work.height * scale),
     );
@@ -638,7 +642,12 @@ mod tests {
                 let frame = Rect::new(base.x + dx, base.y + dy, width, height);
                 let (logical, scale) = layout.to_logical(frame);
                 assert_eq!(scale, monitor.scale);
-                assert_eq!(layout.to_pixels(logical), frame, "on display {}", monitor.id);
+                assert_eq!(
+                    layout.to_pixels(logical),
+                    frame,
+                    "on display {}",
+                    monitor.id
+                );
             }
         }
         // The pixel that was ambiguous before: 1600 is on the first display.
@@ -760,7 +769,8 @@ mod tests {
         ]);
         assert_eq!(layout.displays().len(), 1);
         assert_eq!(layout.displays()[0].scale, 1.0);
-        let layout = DesktopLayout::from_pixels([(1, Rect::new(0, 0, 0, 10), Rect::default(), 100, true)]);
+        let layout =
+            DesktopLayout::from_pixels([(1, Rect::new(0, 0, 0, 10), Rect::default(), 100, true)]);
         assert!(layout.displays().is_empty());
     }
 }
