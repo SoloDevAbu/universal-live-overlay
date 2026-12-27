@@ -12,8 +12,9 @@
 //     the one under test.
 //   - On Windows the Tauri WebDriver (tauri-driver) is a thin proxy in front
 //     of Microsoft Edge WebDriver. This script uses Edge WebDriver itself,
-//     which saves compiling tauri-driver on every run. It starts the app with
-//     the webview's debugging port open and lets the driver attach to it, so
+//     which saves compiling tauri-driver on every run. The test build has
+//     the webview's debugging port open (see `--tauri-config` below); this
+//     script starts the app and lets the driver attach to that port, so
 //     the app's own output and exit are visible here when something fails.
 //     The driver must match the installed WebView2 runtime, so the matching
 //     one is downloaded when the runner's own differs.
@@ -23,11 +24,43 @@
 // macOS has no WebDriver for WKWebView, so its flows are covered by the
 // command tests in src-tauri/src/ipc_tests.rs.
 import { execFileSync, spawn } from "node:child_process";
-import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import process from "node:process";
+
+const FRONTEND_PORT = 1420;
+const DRIVER_PORT = 4445;
+/** Where the app's webview offers the debugging protocol the driver attaches to. */
+const DEBUG_PORT = 9515;
+
+// `--tauri-config` prints what the app under test is built with (through the
+// TAURI_CONFIG variable): the main window as configured, with the webview's
+// debugging port open. The webview takes its arguments from the app, and the
+// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS variable is not applied on top of
+// them, so the port has to be compiled into the test build. The release
+// build never has it.
+if (process.argv[2] === "--tauri-config") {
+  const config = JSON.parse(
+    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+  );
+  const [main, ...others] = config.app.windows;
+  const args =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection " +
+    `--remote-debugging-port=${DEBUG_PORT}`;
+  console.log(
+    JSON.stringify({ app: { windows: [{ ...main, additionalBrowserArgs: args }, ...others] } }),
+  );
+  process.exit(0);
+}
 
 const [appPath, distDir, outDir] = process.argv.slice(2).map((value) => resolve(value));
 if (!appPath || !distDir || !outDir) {
@@ -35,10 +68,6 @@ if (!appPath || !distDir || !outDir) {
   process.exit(2);
 }
 
-const FRONTEND_PORT = 1420;
-const DRIVER_PORT = 4445;
-/** Where the app's webview offers the debugging protocol the driver attaches to. */
-const DEBUG_PORT = 9515;
 const DRIVER_URL = `http://127.0.0.1:${DRIVER_PORT}`;
 const STEP_TIMEOUT_MS = 20_000;
 /** What WebDriver calls the id of an element in its answers. */
@@ -391,11 +420,7 @@ async function run() {
 async function startApp() {
   const app = spawn(appPath, [], {
     stdio: ["ignore", "inherit", "inherit"],
-    env: {
-      ...process.env,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}`,
-      RUST_BACKTRACE: "1",
-    },
+    env: { ...process.env, RUST_BACKTRACE: "1" },
   });
   let ended = "";
   app.on("error", (error) => {

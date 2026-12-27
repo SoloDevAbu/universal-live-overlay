@@ -193,9 +193,13 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec vite build --outDir e2e-dist
       # Same feature resolution as the steps above, so only the app is linked.
+      # The test build opens the webview's debugging port for the driver.
       - name: Build the app for the end-to-end test
         if: runner.os == 'Windows'
-        run: cargo build --workspace --bin universal-live-overlay --locked
+        shell: bash
+        run: |
+          TAURI_CONFIG="$(node scripts/e2e-smoke.mjs --tauri-config)" \
+            cargo build --workspace --bin universal-live-overlay --locked
       - name: End-to-end smoke test of the real app
         if: runner.os == 'Windows'
         run: node scripts/e2e-smoke.mjs target/debug/universal-live-overlay.exe e2e-dist e2e-out
