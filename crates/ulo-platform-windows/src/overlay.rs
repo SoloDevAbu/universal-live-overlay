@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::error::{PlatformError, Result};
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::GpuDevice;
-use crate::surface::{OverlaySurface, SourceCrop};
+use crate::surface::{DrawLook, OverlaySurface, SourceCrop};
 use crate::time::QpcTime;
 use crate::window::{OverlayWindow, WindowRect};
 
@@ -67,6 +67,7 @@ pub struct Overlay<'gpu, S: FrameSource> {
     pending: Option<Frame>,
     source: S,
     crop: Option<SourceCrop>,
+    look: DrawLook,
 }
 
 impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
@@ -87,6 +88,7 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
             pending: None,
             source,
             crop: config.crop,
+            look: DrawLook::stretched(),
         })
     }
 
@@ -108,6 +110,12 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
     /// Changes the part of the source that is shown, from the next frame on.
     pub fn set_crop(&mut self, crop: Option<SourceCrop>) {
         self.crop = crop;
+    }
+
+    /// Changes how frames are laid out and dressed, from the next frame on.
+    /// A new overlay stretches the bare picture over its window.
+    pub fn set_look(&mut self, look: DrawLook) {
+        self.look = look;
     }
 
     /// Draws the source's newest frame into the back buffer without showing
@@ -147,7 +155,7 @@ impl<'gpu, S: FrameSource> Overlay<'gpu, S> {
     fn draw(&mut self, frame: &Frame) -> Result<Option<QpcTime>> {
         let size: PixelSize = self.window.client_size()?;
         self.surface.resize(self.gpu, size)?;
-        let drawn = self.surface.draw(self.gpu, frame, self.crop)?;
+        let drawn = self.surface.draw(self.gpu, frame, self.crop, &self.look)?;
         Ok(drawn.then_some(frame.timestamp))
     }
 

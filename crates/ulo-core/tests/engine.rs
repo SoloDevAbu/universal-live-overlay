@@ -996,6 +996,9 @@ fn a_resized_source_and_a_moved_window_update_the_record() {
         engine.overlay(overlay.id).expect("overlay").config.frame,
         frame
     );
+    // The backend is told the frame as well: a description that was on its
+    // way while the user let go would otherwise leave the window elsewhere.
+    assert_eq!(fake.surface(overlay.id).expect("surface").spec.frame, frame);
 
     assert!(!engine.handle_event(BackendEvent::SurfaceMoved {
         overlay: OverlayId(999),

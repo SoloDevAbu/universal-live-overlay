@@ -64,7 +64,7 @@ pub struct GpuDevice {
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
-    crop_buffer: ID3D11Buffer,
+    draw_buffer: ID3D11Buffer,
 }
 
 impl GpuDevice {
@@ -92,7 +92,7 @@ impl GpuDevice {
         let mut vertex_shader = None;
         let mut pixel_shader = None;
         let mut sampler = None;
-        let mut crop_buffer = None;
+        let mut draw_buffer = None;
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -103,7 +103,7 @@ impl GpuDevice {
             ..Default::default()
         };
         let buffer_desc = D3D11_BUFFER_DESC {
-            ByteWidth: size_of::<[f32; 4]>() as u32,
+            ByteWidth: size_of::<[f32; DRAW_CONSTANTS]>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
@@ -121,7 +121,7 @@ impl GpuDevice {
                 .CreateSamplerState(&sampler_desc, Some(&mut sampler))
                 .context("create sampler")?;
             device
-                .CreateBuffer(&buffer_desc, None, Some(&mut crop_buffer))
+                .CreateBuffer(&buffer_desc, None, Some(&mut draw_buffer))
                 .context("create constant buffer")?;
         }
 
@@ -135,7 +135,7 @@ impl GpuDevice {
             vertex_shader: created(vertex_shader, "create vertex shader")?,
             pixel_shader: created(pixel_shader, "create pixel shader")?,
             sampler: created(sampler, "create sampler")?,
-            crop_buffer: created(crop_buffer, "create constant buffer")?,
+            draw_buffer: created(draw_buffer, "create constant buffer")?,
         })
     }
 
@@ -197,8 +197,8 @@ impl GpuDevice {
         &self.sampler
     }
 
-    pub(crate) fn crop_buffer(&self) -> &ID3D11Buffer {
-        &self.crop_buffer
+    pub(crate) fn draw_buffer(&self) -> &ID3D11Buffer {
+        &self.draw_buffer
     }
 
     /// The device as the WinRT object Windows Graphics Capture asks for.
@@ -301,23 +301,50 @@ pub(crate) fn created<T>(value: Option<T>, context: &'static str) -> Result<T> {
     })
 }
 
-/// One full-window triangle. The vertex shader maps the window to the crop
-/// rectangle of the source texture; the pixel shader samples it. Output alpha
-/// is forced to 1 because captured frames can carry alpha that means nothing.
+/// How many floats the draw call's constants are, see [`SHADER_SOURCE`].
+pub(crate) const DRAW_CONSTANTS: usize = 20;
+
+/// One full-window triangle. The pixel shader finds, for the pixel it is
+/// asked for, what the overlay shows there: the part of the source texture
+/// that is drawn into `dest_rect`, the background around it, the border
+/// along the edge, and nothing outside the round corners. Colours leave
+/// premultiplied. Alpha of the picture is forced to 1 because captured
+/// frames can carry alpha that means nothing.
+///
+/// Without corners and border the shape code is skipped, so a bare overlay
+/// costs one texture read a pixel, as before.
 const SHADER_SOURCE: &str = r"
-cbuffer Crop : register(b0) { float4 uv_rect; };
+cbuffer Draw : register(b0) {
+    float4 uv_rect;      // part of the texture: offset xy, extent zw
+    float4 dest_rect;    // where it goes on the target, pixels: origin xy, size zw
+    float4 shape;        // target width, height, corner radius, border width
+    float4 border_color; // premultiplied
+    float4 background;   // premultiplied
+};
 Texture2D source_texture : register(t0);
 SamplerState source_sampler : register(s0);
-struct VsOut { float4 position : SV_Position; float2 uv : TEXCOORD0; };
-VsOut vs_main(uint id : SV_VertexID) {
-    VsOut o;
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
     float2 t = float2((id << 1) & 2, id & 2);
-    o.position = float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    o.uv = uv_rect.xy + t * uv_rect.zw;
-    return o;
+    return float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
-float4 ps_main(VsOut i) : SV_Target {
-    return float4(source_texture.Sample(source_sampler, i.uv).rgb, 1.0);
+float4 ps_main(float4 position : SV_Position) : SV_Target {
+    float2 p = position.xy;
+    float2 rel = (p - dest_rect.xy) / dest_rect.zw;
+    float4 color = background;
+    if (rel.x >= 0.0 && rel.y >= 0.0 && rel.x <= 1.0 && rel.y <= 1.0) {
+        float2 uv = uv_rect.xy + rel * uv_rect.zw;
+        color = float4(source_texture.SampleLevel(source_sampler, uv, 0.0).rgb, 1.0);
+    }
+    if (shape.z > 0.0 || shape.w > 0.0) {
+        float2 half_size = shape.xy * 0.5;
+        float2 q = abs(p - half_size) - (half_size - shape.z);
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - shape.z;
+        if (shape.w > 0.0) {
+            color = lerp(border_color, color, saturate(0.5 - (d + shape.w)));
+        }
+        color *= saturate(0.5 - d);
+    }
+    return color;
 }
 ";
 

@@ -339,14 +339,24 @@ impl<B: CaptureBackend> Engine<B> {
                     frame.width.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
                     frame.height.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
                 );
-                match self.overlays.get_mut(&overlay) {
-                    // The window is already there. Only the record follows.
-                    Some(entry) if entry.config.frame != frame => {
-                        entry.config.frame = frame;
-                        true
-                    }
-                    _ => false,
+                let privacy_mode = self.privacy_mode;
+                let Some(entry) = self.overlays.get_mut(&overlay) else {
+                    return false;
+                };
+                let changed = entry.config.frame != frame;
+                entry.config.frame = frame;
+                // The window is already there, so this changes nothing on
+                // screen. It is sent all the same: a description that was
+                // on its way while the user let go still had the old frame
+                // and took the window back there, and a frame outside the
+                // limits must not stay either.
+                let spec = entry
+                    .config
+                    .surface_spec(entry.lifecycle.is_frozen(), privacy_mode);
+                if let Err(error) = entry.surface.apply(&spec) {
+                    tracing::warn!(%error, overlay = overlay.0, "could not confirm an overlay's place");
                 }
+                changed
             }
             BackendEvent::ControlPressed { overlay, control } => {
                 let done = match control {

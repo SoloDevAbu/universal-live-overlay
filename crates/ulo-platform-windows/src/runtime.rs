@@ -27,12 +27,16 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ulo_core::controls::{self, ControlLayout, OverlayControl};
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, BackendEvent, CaptureTarget as SourceTarget, EventSink,
     FramePacer, OverlayId, SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo,
     SourceList, SurfacePool, SurfaceSpec,
 };
-use ulo_core::{Rect, RefreshRate, Size};
+use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, grip_at, scaled};
+use ulo_core::shadow::ShadowLayout;
+use ulo_core::{Point, Rect, RefreshRate, Size};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -50,9 +54,12 @@ use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
 use crate::overlay::pump_messages;
 use crate::sources;
-use crate::surface::{OverlaySurface, SourceCrop};
+use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
 use crate::time::QpcTime;
-use crate::window::{OverlayWindow, WindowRect, use_physical_pixels_on_this_thread};
+use crate::window::{
+    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, drag_keys,
+    show_cursor_for, take_pointer_events, use_physical_pixels_on_this_thread,
+};
 
 /// Work for the overlay thread.
 pub(crate) type Job = Box<dyn FnOnce(&mut Runtime) + Send>;
@@ -90,6 +97,8 @@ const POOLED_SIDE: u32 = 8;
 /// A limit below the rate asked for leaves room for the jitter of the
 /// system's own frame timing; the overlay's pacer makes the rate exact.
 const UPDATE_INTERVAL_PERCENT: u32 = 80;
+/// Dots per inch at 100 % scaling.
+const BASE_DPI: u32 = 96;
 
 /// How the handles in [`crate::backend`] reach the overlay thread.
 #[derive(Debug, Clone)]
@@ -238,6 +247,20 @@ pub struct SurfaceProbe {
     pub connected: bool,
     /// Frames presented since the window was handed out.
     pub frames_presented: u64,
+    /// Scale of the monitor the window is on, in percent.
+    pub scale_percent: u32,
+    /// Where the overlay's shadow is, when it has one that is shown.
+    pub shadow: Option<Rect>,
+    /// Whether the shadow is right below the overlay in the stacking order.
+    pub shadow_below: bool,
+    /// Whether the shadow is kept out of screen captures right now.
+    pub shadow_excluded_from_capture: bool,
+    /// Whether the floating controls are shown.
+    pub controls_shown: bool,
+    /// Whether the user is moving or resizing the overlay right now.
+    pub dragging: bool,
+    /// Whether the overlay holds a copy of the picture it is frozen on.
+    pub holds_still: bool,
 }
 
 /// One frame an overlay presented, for benchmarks.
@@ -265,6 +288,8 @@ struct NativeSurface {
     // `None` only after a lost device could not be replaced yet.
     swap: Option<OverlaySurface>,
     window: OverlayWindow,
+    /// The overlay's shadow, while its style asks for one. Never pooled.
+    shadow: Option<ShadowWindow>,
     /// The swap chain's ready signal has been taken and no frame was
     /// presented since, so the next present does not have to wait.
     owed: bool,
@@ -279,7 +304,13 @@ struct Pending {
     admitted: bool,
     /// When to ask the pacer again.
     retry_at: Duration,
+    /// A picture the overlay showed before, drawn again because its size
+    /// or look changed. Not a frame the source just produced.
+    replay: bool,
 }
+
+/// What the floating controls were last painted for.
+type ControlsKey = (ControlLayout, bool, Option<OverlayControl>);
 
 #[derive(Debug)]
 struct SurfaceState {
@@ -289,6 +320,26 @@ struct SurfaceState {
     overlay: OverlayId,
     /// The description as far as it has been applied to the window.
     spec: SurfaceSpec,
+    /// Where the window really is. Differs from the description's frame
+    /// only while the user drags the overlay.
+    placed: Rect,
+    /// The move or resize the user is in the middle of.
+    drag: Option<Drag>,
+    /// The control the button went down on and has not come up from.
+    pressed: Option<OverlayControl>,
+    /// The pointer is on the window.
+    hover: bool,
+    /// The control under the pointer.
+    hot: Option<OverlayControl>,
+    /// What the controls on screen were painted for; `None` without any.
+    controls_for: Option<ControlsKey>,
+    /// While frozen: the overlay's own copy of the picture it is frozen on,
+    /// to draw it again when the size or look changes.
+    still: Option<Rc<Frame>>,
+    /// The monitor scale the last frame was drawn for.
+    drawn_scale: u32,
+    /// The shadow could not be shown and the failure has been logged.
+    shadow_failing: bool,
     session: Option<SessionId>,
     pacer: FramePacer,
     last_admitted: Option<Duration>,
@@ -308,6 +359,11 @@ struct SurfaceState {
 struct SessionState {
     /// Dropped as soon as the session has ended.
     capture: Option<WgcSession>,
+    /// The newest frame taken from the capture, kept so an overlay that
+    /// freezes can copy the picture it is showing. One buffer of the
+    /// capture's two stays with it; the other is free for the next frame,
+    /// and this one goes back the moment that frame is taken.
+    last: Option<Rc<Frame>>,
     monitor: bool,
     demand: Option<RefreshRate>,
     source_size: Size,
@@ -471,6 +527,7 @@ impl Runtime {
                 }
             } else if index == handles.len() {
                 pump_messages();
+                self.handle_pointer();
             } else if index >= FIXED_HANDLES
                 && index < handles.len()
                 && let Some(state) = waiting
@@ -577,6 +634,7 @@ impl Runtime {
                     .send(BackendEvent::SourceResized { session: id, size });
             }
             let frame = Rc::new(frame);
+            session.last = Some(Rc::clone(&frame));
             for state in self.surfaces.values_mut() {
                 if state.session != Some(id)
                     || !state.spec.visible
@@ -591,6 +649,7 @@ impl Runtime {
                     frame: Rc::clone(&frame),
                     admitted,
                     retry_at: Duration::ZERO,
+                    replay: false,
                 });
             }
         }
@@ -694,12 +753,19 @@ impl Runtime {
             let Some(pending) = state.pending.take() else {
                 continue;
             };
+            let look = DrawLook {
+                view: state.spec.view,
+                style: state.spec.style,
+                scale_percent: scale_of(&state.native.window),
+            };
             let drawn = state
                 .native
                 .window
                 .client_size()
                 .and_then(|size| swap.resize(gpu, size))
-                .and_then(|()| swap.draw(gpu, &pending.frame, state.spec.crop.map(source_crop)))
+                .and_then(|()| {
+                    swap.draw(gpu, &pending.frame, state.spec.crop.map(source_crop), &look)
+                })
                 .and_then(|drawn| {
                     if drawn {
                         swap.present()?;
@@ -713,8 +779,16 @@ impl Runtime {
                     state.blank = false;
                     state.last_present = Some(now);
                     state.frames_presented += 1;
+                    state.drawn_scale = look.scale_percent;
                     stats.frames_presented += 1;
-                    if let Some(recorder) = recorder {
+                    // An overlay that got its picture while frozen (after a
+                    // lost device) keeps a copy like any frozen one.
+                    if state.spec.frozen && state.still.is_none() && !pending.replay {
+                        state.still = copy_frame(gpu, &pending.frame).ok().map(Rc::new);
+                    }
+                    if let Some(recorder) = recorder
+                        && !pending.replay
+                    {
                         recorder.push(Presentation {
                             overlay: state.overlay,
                             source_time: pending.frame.timestamp,
@@ -841,6 +915,7 @@ impl Runtime {
             id,
             SessionState {
                 capture: Some(capture),
+                last: None,
                 monitor,
                 demand: tuning.demand,
                 source_size: size,
@@ -885,6 +960,7 @@ impl Runtime {
         if resumed {
             // What waited in the pool is as old as the moment the last
             // overlay stopped looking. The source must send what it shows now.
+            session.last = None;
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
@@ -922,6 +998,7 @@ impl Runtime {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
+        session.last = None;
         if session.capture.take().is_some() && session.monitor {
             self.monitor_sessions = self.monitor_sessions.saturating_sub(1);
             if let Err(error) = self.apply_exclusion() {
@@ -977,6 +1054,13 @@ impl Runtime {
                     .set_excluded_from_capture(excluded)
                     .map_err(backend_error)?;
             }
+            if let Some(shadow) = state.native.shadow.as_ref()
+                && shadow.is_excluded_from_capture() != excluded
+            {
+                shadow
+                    .set_excluded_from_capture(excluded)
+                    .map_err(backend_error)?;
+            }
         }
         Ok(())
     }
@@ -1023,6 +1107,7 @@ impl Runtime {
                     Ok(NativeSurface {
                         swap: Some(swap),
                         window,
+                        shadow: None,
                         owed: false,
                     })
                 });
@@ -1066,6 +1151,15 @@ impl Runtime {
                 native,
                 overlay,
                 spec: *spec,
+                placed: spec.frame,
+                drag: None,
+                pressed: None,
+                hover: false,
+                hot: None,
+                controls_for: None,
+                still: None,
+                drawn_scale: 0,
+                shadow_failing: false,
                 session: None,
                 pacer: FramePacer::new(spec.refresh_rate),
                 last_admitted: None,
@@ -1076,6 +1170,9 @@ impl Runtime {
                 blank: false,
             },
         );
+        if let Some(state) = self.surfaces.get_mut(&key) {
+            sync_shadow(state, excluded);
+        }
         Ok(key)
     }
 
@@ -1091,6 +1188,14 @@ impl Runtime {
         } = state;
         drop(pending);
         native.owed = ready;
+        // Nothing of the overlay that had the window stays with it: not the
+        // pointer, not its controls, not its shadow. Corners, border and
+        // background are part of each drawn frame, and the frame goes below.
+        native.window.release_pointer();
+        native.shadow = None;
+        if let Some(swap) = native.swap.as_mut() {
+            swap.hide_controls();
+        }
         native.window.hide();
         // An idle window keeps no overlay-sized buffers and nothing of the
         // source it showed. A window whose buffers cannot be shrunk is not
@@ -1119,11 +1224,17 @@ impl Runtime {
         // Each field is recorded as soon as the window has it, so that after
         // a failure the next description is compared with what is really there.
         if spec.frame != old.frame {
+            // The description wins over the user's hand.
+            if state.drag.take().is_some() {
+                window.release_pointer();
+            }
+            let resized = spec.frame.size() != state.placed.size();
             window
                 .set_rect(window_rect(spec.frame))
                 .map_err(backend_error)?;
             state.spec.frame = spec.frame;
-            if spec.frame.size() != old.frame.size() {
+            state.placed = spec.frame;
+            if resized {
                 // The picture on screen is stretched until a frame is drawn
                 // at the new size.
                 if let (Some(swap), Ok(size)) = (state.native.swap.as_mut(), window.client_size()) {
@@ -1134,6 +1245,12 @@ impl Runtime {
         }
         if spec.crop != old.crop {
             state.spec.crop = spec.crop;
+            wants_frame = true;
+        }
+        if spec.style != old.style || spec.view != old.view {
+            // Both are part of every drawn frame.
+            state.spec.style = spec.style;
+            state.spec.view = spec.view;
             wants_frame = true;
         }
         if spec.opacity_percent != old.opacity_percent {
@@ -1170,11 +1287,26 @@ impl Runtime {
         if spec.frozen != old.frozen {
             state.spec.frozen = spec.frozen;
             if spec.frozen {
+                // The picture the overlay stops on is the newest the source
+                // has delivered. The overlay copies it, so it can draw it
+                // again at another size or with another look after the
+                // source has taken its buffer back.
                 state.pending = None;
+                let last = state
+                    .session
+                    .and_then(|id| self.sessions.get(&id))
+                    .and_then(|session| session.last.as_ref());
+                state.still = match (last, self.gpu.as_ref()) {
+                    (Some(last), Some(gpu)) if !state.blank => {
+                        copy_frame(gpu, last).ok().map(Rc::new)
+                    }
+                    _ => None,
+                };
             } else {
+                state.still = None;
                 state.pacer.reset();
-                wants_frame = true;
             }
+            wants_frame = true;
         }
         if spec.visible != old.visible {
             state.spec.visible = spec.visible;
@@ -1189,14 +1321,255 @@ impl Runtime {
         }
         // Anything a later version of the description adds is at least recorded.
         state.spec = *spec;
+        if spec.click_through || !spec.visible {
+            // The pointer no longer reaches the window, and nothing says so.
+            state.hover = false;
+            state.hot = None;
+            state.pressed = None;
+            if state.drag.take().is_some() {
+                state.native.window.release_pointer();
+            }
+        }
+        sync_shadow(state, excluded);
+        sync_controls(state, self.gpu.as_ref());
 
-        let session = state.session;
-        if wants_frame && spec.visible && (!spec.frozen || state.blank) {
-            // A source that stands still sends nothing by itself, and the
-            // overlay would keep its old picture.
-            self.want_fresh_frame(session);
+        if wants_frame {
+            self.refresh_picture(key);
         }
         Ok(())
+    }
+
+    /// Has the overlay draw its picture again, because its size or look
+    /// changed: a frozen overlay from the copy it keeps, any other from a
+    /// current frame of its source, which a source that stands still does
+    /// not send by itself.
+    fn refresh_picture(&mut self, key: u32) {
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        if !state.spec.visible {
+            return;
+        }
+        if state.spec.frozen && !state.blank {
+            if let Some(still) = state.still.as_ref() {
+                state.pending = Some(Pending {
+                    frame: Rc::clone(still),
+                    admitted: true,
+                    retry_at: Duration::ZERO,
+                    replay: true,
+                });
+            }
+            return;
+        }
+        let session = state.session;
+        self.want_fresh_frame(session);
+    }
+
+    // ---- The user's hands -----------------------------------------------
+
+    /// Acts on what the pointer did on the overlay windows.
+    fn handle_pointer(&mut self) {
+        // The monitors are read at most once for everything that is queued.
+        let mut layout: Option<DesktopLayout> = None;
+        loop {
+            // Letting go of the pointer below makes the system say so at
+            // once, which queues another event: look again until none is left.
+            let events = take_pointer_events();
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                self.pointer_event(event, &mut layout);
+            }
+        }
+    }
+
+    fn pointer_event(&mut self, event: PointerEvent, layout: &mut Option<DesktopLayout>) {
+        let Some(key) = self
+            .surfaces
+            .iter()
+            .find(|(_, state)| state.native.window.raw_handle() == event.window)
+            .map(|(key, _)| *key)
+        else {
+            return;
+        };
+        match event.action {
+            PointerAction::Down => self.pointer_down(key, event.at, layout),
+            PointerAction::Move => self.pointer_move(key, event.at, layout),
+            PointerAction::Up => self.pointer_up(key, Some(event.at)),
+            PointerAction::CaptureLost => self.pointer_up(key, None),
+            PointerAction::Leave => {
+                let gpu = self.gpu.as_ref();
+                if let Some(state) = self.surfaces.get_mut(&key) {
+                    state.hover = false;
+                    state.hot = None;
+                    sync_controls(state, gpu);
+                }
+            }
+        }
+    }
+
+    fn pointer_down(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
+        let others: Vec<Rect> = self
+            .surfaces
+            .iter()
+            .filter(|(other, state)| **other != key && state.spec.visible)
+            .map(|(_, state)| state.placed)
+            .collect();
+        let excluded = self
+            .surfaces
+            .get(&key)
+            .is_some_and(|state| self.excluded(&state.spec));
+        let gpu = self.gpu.as_ref();
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        if state.spec.click_through || state.drag.is_some() || state.pressed.is_some() {
+            return;
+        }
+        let local = local_point(state.placed, at);
+        if let Some((controls, ..)) = state.controls_for {
+            if let Some(control) = controls.control_at(local) {
+                state.pressed = Some(control);
+                state.native.window.capture_pointer();
+                return;
+            }
+            if controls.is_on_bar(local) {
+                return;
+            }
+        }
+        let band = scaled(GRIP_WIDTH, scale_of(&state.native.window));
+        let grip = grip_at(state.placed.size(), local.x, local.y, band);
+        let layout = layout.get_or_insert_with(sources::desktop_layout);
+        state.drag = Some(Drag::begin(grip, state.placed, at, layout, others));
+        state.native.window.capture_pointer();
+        // The overlay the user takes hold of comes to the front.
+        state.native.window.raise();
+        show_cursor_for(grip);
+        sync_controls(state, gpu);
+        sync_shadow(state, excluded);
+    }
+
+    fn pointer_move(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
+        let excluded = self
+            .surfaces
+            .get(&key)
+            .is_some_and(|state| self.excluded(&state.spec));
+        let gpu = self.gpu.as_ref();
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        if !state.hover {
+            state.hover = true;
+            state.native.window.watch_pointer();
+        }
+        if state.pressed.is_some() {
+            return;
+        }
+        let Some(drag) = state.drag.as_ref() else {
+            let local = local_point(state.placed, at);
+            let scale = scale_of(&state.native.window);
+            let controls = controls_layout(state, scale);
+            state.hot = controls.and_then(|controls| controls.control_at(local));
+            let on_bar = controls.is_some_and(|controls| controls.is_on_bar(local));
+            show_cursor_for(if on_bar {
+                Grip::Move
+            } else {
+                grip_at(
+                    state.placed.size(),
+                    local.x,
+                    local.y,
+                    scaled(GRIP_WIDTH, scale),
+                )
+            });
+            sync_controls(state, gpu);
+            return;
+        };
+        let keys = drag_keys();
+        let options = DragOptions {
+            snap: state.spec.snap && !keys.no_snap,
+            lock_aspect: state.spec.aspect_locked != keys.flip_aspect_lock,
+        };
+        let layout = layout.get_or_insert_with(sources::desktop_layout);
+        let frame = drag.frame_at(at, layout, options);
+        if frame == state.placed {
+            return;
+        }
+        let window = &state.native.window;
+        if let Err(error) = window.set_rect(window_rect(frame)) {
+            tracing::debug!(%error, "an overlay could not follow the pointer");
+            return;
+        }
+        let resized = frame.size() != state.placed.size();
+        state.placed = frame;
+        if resized
+            && let (Some(swap), Ok(size)) = (state.native.swap.as_mut(), window.client_size())
+        {
+            // Stretched until the next frame is drawn at the new size.
+            let _ = swap.stretch_to(size);
+        }
+        sync_shadow(state, excluded);
+        if resized {
+            self.refresh_picture(key);
+        }
+    }
+
+    /// The button came up at `at`, or the pointer was taken away (`None`).
+    fn pointer_up(&mut self, key: u32, at: Option<Point>) {
+        let excluded = self
+            .surfaces
+            .get(&key)
+            .is_some_and(|state| self.excluded(&state.spec));
+        let gpu = self.gpu.as_ref();
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        if let Some(control) = state.pressed.take() {
+            state.native.window.release_pointer();
+            // A press counts when the button comes up on the same control.
+            let released_on = at.and_then(|at| {
+                let (controls, ..) = state.controls_for?;
+                controls.control_at(local_point(state.placed, at))
+            });
+            if released_on == Some(control) {
+                self.events.send(BackendEvent::ControlPressed {
+                    overlay: state.overlay,
+                    control,
+                });
+            }
+            return;
+        }
+        let Some(drag) = state.drag.take() else {
+            return;
+        };
+        state.native.window.release_pointer();
+        if let Some(at) = at {
+            // Nothing says that the pointer left while it was held.
+            state.hover = state.placed.contains(at);
+            if state.hover {
+                state.native.window.watch_pointer();
+            } else {
+                state.hot = None;
+            }
+        }
+        let start = drag.start_frame();
+        let moved = state.placed != start;
+        let redraw = state.placed.size() != start.size()
+            || scale_of(&state.native.window) != state.drawn_scale;
+        if moved {
+            // The engine's record follows; its next description has this
+            // frame, and the window is already there.
+            state.spec.frame = state.placed;
+            self.events.send(BackendEvent::SurfaceMoved {
+                overlay: state.overlay,
+                frame: state.placed,
+            });
+        }
+        sync_shadow(state, excluded);
+        sync_controls(state, gpu);
+        if redraw {
+            self.refresh_picture(key);
+        }
     }
 
     pub(crate) fn connect(&mut self, session: SessionId, key: u32) -> Result<(), BackendError> {
@@ -1267,6 +1640,9 @@ impl Runtime {
             state.pending = None;
             state.ready = false;
             state.blank = true;
+            // Both were made on the device that is going.
+            state.still = None;
+            state.controls_for = None;
             state.native.swap = None;
             state.native.owed = false;
         }
@@ -1385,6 +1761,30 @@ impl Runtime {
             opacity_percent: (shown * 100.0).round() as u8,
             connected: state.session.is_some(),
             frames_presented: state.frames_presented,
+            scale_percent: scale_of(window),
+            shadow: state
+                .native
+                .shadow
+                .as_ref()
+                .filter(|shadow| shadow.is_visible())
+                .and_then(ShadowWindow::rect),
+            shadow_below: state
+                .native
+                .shadow
+                .as_ref()
+                .is_some_and(|shadow| shadow.is_below(window)),
+            shadow_excluded_from_capture: state
+                .native
+                .shadow
+                .as_ref()
+                .is_some_and(ShadowWindow::is_excluded_from_capture),
+            controls_shown: state
+                .native
+                .swap
+                .as_ref()
+                .is_some_and(OverlaySurface::shows_controls),
+            dragging: state.drag.is_some(),
+            holds_still: state.still.is_some(),
         })
     }
 
@@ -1469,7 +1869,7 @@ fn only_own_presents(
                     .last_present
                     .is_some_and(|at| now.saturating_sub(at) <= OWN_PRESENT_WINDOW)
         })
-        .filter_map(|state| place_on_monitor(state.spec.frame, origin, size))
+        .filter_map(|state| place_on_monitor(state.placed, origin, size))
         .collect();
     changed.iter().all(|region| presenting.contains(region))
 }
@@ -1497,6 +1897,116 @@ fn has_blank(surfaces: &BTreeMap<u32, SurfaceState>, session: SessionId) -> bool
     surfaces
         .values()
         .any(|state| state.session == Some(session) && state.blank && state.spec.visible)
+}
+
+/// Scale of the monitor a window is on, in percent.
+fn scale_of(window: &OverlayWindow) -> u32 {
+    (window.dpi() * 100 / BASE_DPI).max(1)
+}
+
+/// A desktop pixel as a point of the overlay at `placed`.
+fn local_point(placed: Rect, at: Point) -> Point {
+    Point {
+        x: at.x.saturating_sub(placed.x),
+        y: at.y.saturating_sub(placed.y),
+    }
+}
+
+/// Where the floating controls of an overlay are, when it may show any.
+fn controls_layout(state: &SurfaceState, scale_percent: u32) -> Option<ControlLayout> {
+    let spec = &state.spec;
+    if !spec.show_controls || !spec.visible || spec.click_through {
+        return None;
+    }
+    ControlLayout::for_surface(state.placed.size(), scale_percent)
+}
+
+/// Shows, repaints or takes away the floating controls of an overlay so
+/// they match its state: there while the pointer is on the overlay and the
+/// user is not dragging it.
+fn sync_controls(state: &mut SurfaceState, gpu: Option<&GpuDevice>) {
+    let wanted = state.hover && state.drag.is_none();
+    let key: Option<ControlsKey> = wanted
+        .then(|| controls_layout(state, scale_of(&state.native.window)))
+        .flatten()
+        .map(|layout| (layout, state.spec.frozen, state.hot));
+    if key == state.controls_for {
+        return;
+    }
+    state.controls_for = None;
+    let Some(swap) = state.native.swap.as_mut() else {
+        return;
+    };
+    match (key, gpu) {
+        (Some((layout, frozen, hot)), Some(gpu)) => {
+            let image = controls::paint(&layout, frozen, hot);
+            match swap.show_controls(gpu, &image, (layout.bar.x, layout.bar.y)) {
+                Ok(()) => state.controls_for = key,
+                Err(error) => {
+                    // A lost device is noticed by the next frame.
+                    tracing::debug!(%error, "an overlay could not show its controls");
+                    swap.hide_controls();
+                }
+            }
+        }
+        _ => swap.hide_controls(),
+    }
+}
+
+/// Brings the shadow of an overlay in line with its state: there while the
+/// style asks for one and the overlay is shown, right below the overlay,
+/// and away while the user resizes (its picture is painted for one size).
+fn sync_shadow(state: &mut SurfaceState, excluded: bool) {
+    if !state.spec.style.shadow {
+        state.native.shadow = None;
+        return;
+    }
+    let resizing = state
+        .drag
+        .as_ref()
+        .is_some_and(|drag| matches!(drag.grip(), Grip::Resize(_)));
+    if !state.spec.visible || resizing {
+        if let Some(shadow) = state.native.shadow.as_ref() {
+            shadow.hide();
+        }
+        return;
+    }
+    let layout = ShadowLayout::for_overlay(
+        state.placed,
+        u32::from(state.spec.style.corner_radius),
+        scale_of(&state.native.window),
+    );
+    let opacity = state.spec.opacity_percent;
+    let window = &state.native.window;
+    let slot = &mut state.native.shadow;
+    let placed = (|| -> crate::Result<()> {
+        let shadow = match slot {
+            Some(shadow) => shadow,
+            None => slot.insert(ShadowWindow::new()?),
+        };
+        shadow.place(&layout, opacity)?;
+        if shadow.is_excluded_from_capture() != excluded {
+            shadow.set_excluded_from_capture(excluded)?;
+        }
+        if !shadow.is_below(window) {
+            shadow.put_below(window);
+        }
+        if !shadow.is_visible() {
+            shadow.show();
+        }
+        Ok(())
+    })();
+    match placed {
+        Ok(()) => state.shadow_failing = false,
+        Err(error) => {
+            // The overlay works without its shadow.
+            *slot = None;
+            if !state.shadow_failing {
+                state.shadow_failing = true;
+                tracing::warn!(%error, "an overlay could not show its shadow");
+            }
+        }
+    }
 }
 
 fn update_interval(demand: Option<RefreshRate>) -> Option<Duration> {

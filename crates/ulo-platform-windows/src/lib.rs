@@ -30,7 +30,7 @@ pub use frame::{Frame, FrameSource, PixelSize};
 pub use gpu::{AdapterKind, AdapterPreference, GpuDevice};
 pub use overlay::{Overlay, OverlayConfig, PresentedFrame};
 pub use runtime::{BackendStats, Presentation, SurfaceProbe};
-pub use surface::{OverlaySurface, SourceCrop};
+pub use surface::{DrawLook, OverlaySurface, SourceCrop};
 pub use synthetic::{SyntheticPattern, SyntheticSource};
 pub use time::QpcTime;
 pub use window::{OverlayWindow, WindowRect};

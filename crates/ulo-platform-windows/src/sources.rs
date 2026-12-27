@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::path::Path;
 
 use ulo_core::Rect;
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{MonitorInfo, SensitiveText, SourceList, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, MAX_PATH, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -101,6 +102,31 @@ pub(crate) fn monitor_info(id: u64) -> Option<MonitorInfo> {
         scale_percent: dpi_x.max(1) * 100 / BASE_DPI,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
     })
+}
+
+/// Where every monitor is on the desktop, with the part of it that the
+/// taskbar leaves free and its scale. For moving overlays by hand.
+pub(crate) fn desktop_layout() -> DesktopLayout {
+    DesktopLayout::from_pixels(monitor_handles().into_iter().filter_map(|monitor| {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` has its size set and is valid for the call.
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return None;
+        }
+        let (mut dpi_x, mut dpi_y) = (BASE_DPI, BASE_DPI);
+        // SAFETY: both out pointers refer to locals.
+        let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        Some((
+            monitor_id(monitor),
+            rect_of(info.rcMonitor),
+            rect_of(info.rcWork),
+            dpi_x.max(1) * 100 / BASE_DPI,
+            info.dwFlags & MONITORINFOF_PRIMARY != 0,
+        ))
+    }))
 }
 
 /// Describes one window, or `None` when the id is not a window. Unlike

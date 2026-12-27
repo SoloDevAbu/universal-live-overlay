@@ -1,20 +1,36 @@
 //! The native window an overlay is shown in.
 
+use std::cell::RefCell;
+use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use ulo_core::interact::Grip;
+use ulo_core::shadow::ShadowLayout;
+use ulo_core::{Point, Rect};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, ClientToScreen,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetClientRect,
-    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsWindowVisible, LWA_ALPHA, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DPICHANGED,
-    WM_ERASEBKGND, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE, GetClientRect,
+    GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -22,6 +38,108 @@ use crate::error::{Context, PlatformError, Result};
 use crate::frame::PixelSize;
 
 const CLASS_NAME: PCWSTR = w!("UniversalLiveOverlay.Overlay");
+const SHADOW_CLASS_NAME: PCWSTR = w!("UniversalLiveOverlay.Shadow");
+/// The pointer left the window. Sent after [`OverlayWindow::watch_pointer`].
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// What the pointer did on an overlay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerAction {
+    /// The main button went down.
+    Down,
+    /// The pointer moved.
+    Move,
+    /// The main button came up.
+    Up,
+    /// The pointer left the window.
+    Leave,
+    /// The window no longer gets the pointer's moves outside itself: it let
+    /// go, or the system took the pointer away.
+    CaptureLost,
+}
+
+/// Something the pointer did, as the window procedure saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerEvent {
+    /// The window's handle value, see [`OverlayWindow::raw_handle`].
+    pub(crate) window: isize,
+    pub(crate) action: PointerAction,
+    /// Where the pointer was, in desktop pixels. Meaningless for
+    /// [`PointerAction::Leave`] and [`PointerAction::CaptureLost`].
+    pub(crate) at: Point,
+}
+
+thread_local! {
+    /// What the window procedure saw and the overlay thread has not handled
+    /// yet. The procedure runs inside the thread's message pump and cannot
+    /// reach the thread's state, so it leaves a note here.
+    static POINTER_EVENTS: RefCell<Vec<PointerEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Takes what the pointer did on this thread's overlay windows since the
+/// last call, oldest first.
+pub(crate) fn take_pointer_events() -> Vec<PointerEvent> {
+    POINTER_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
+}
+
+fn note_pointer(hwnd: HWND, action: PointerAction, at: Point) {
+    POINTER_EVENTS.with(|events| {
+        events.borrow_mut().push(PointerEvent {
+            window: hwnd.0 as isize,
+            action,
+            at,
+        });
+    });
+}
+
+/// Keys that change what a drag does, as they are held right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DragKeys {
+    /// Alt: do not snap.
+    pub(crate) no_snap: bool,
+    /// Shift: keep the proportions if they are free, free them if they are kept.
+    pub(crate) flip_aspect_lock: bool,
+}
+
+/// Reads the keys as of the last message this thread took from its queue.
+pub(crate) fn drag_keys() -> DragKeys {
+    // SAFETY: the call takes any key code and has no other requirements.
+    let held = |key: u16| unsafe { GetKeyState(i32::from(key)) } < 0;
+    DragKeys {
+        no_snap: held(VK_MENU.0),
+        flip_aspect_lock: held(VK_SHIFT.0),
+    }
+}
+
+/// Shows the pointer that tells what pressing the button here would do:
+/// the arrow on the body and the controls, a resize arrow along the edges.
+pub(crate) fn show_cursor_for(grip: Grip) {
+    let shape = match grip {
+        Grip::Move => IDC_ARROW,
+        Grip::Resize(edges) => {
+            let horizontal = edges.left || edges.right;
+            let vertical = edges.top || edges.bottom;
+            if horizontal && vertical {
+                if edges.left == edges.top {
+                    IDC_SIZENWSE
+                } else {
+                    IDC_SIZENESW
+                }
+            } else if horizontal {
+                IDC_SIZEWE
+            } else {
+                IDC_SIZENS
+            }
+        }
+    };
+    // SAFETY: a system cursor needs no module, and showing it has no
+    // requirements. A cursor that cannot be loaded leaves the pointer as it is.
+    unsafe {
+        if let Ok(cursor) = LoadCursorW(None, shape) {
+            SetCursor(Some(cursor));
+        }
+    }
+}
 
 /// Position and size of a window in physical pixels of the virtual screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +254,53 @@ impl OverlayWindow {
             width: u32::try_from(rect.right - rect.left).unwrap_or(0),
             height: u32::try_from(rect.bottom - rect.top).unwrap_or(0),
         })
+    }
+
+    /// Makes every move of the pointer come to this window, also outside
+    /// it, until [`OverlayWindow::release_pointer`]. For a drag.
+    pub(crate) fn capture_pointer(&self) {
+        // SAFETY: the window is live and owned by this thread.
+        unsafe { SetCapture(self.hwnd) };
+    }
+
+    /// Ends [`OverlayWindow::capture_pointer`], if this window has the pointer.
+    pub(crate) fn release_pointer(&self) {
+        // SAFETY: plain calls; releasing affects only this thread's capture.
+        unsafe {
+            if GetCapture() == self.hwnd {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    /// Asks the system to say when the pointer leaves the window. It says
+    /// so once; ask again when the pointer is back.
+    pub(crate) fn watch_pointer(&self) {
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: `track` is fully initialised and valid for the call.
+        let _ = unsafe { TrackMouseEvent(&mut track) };
+    }
+
+    /// Puts the window above the others of its kind (always-on-top or not)
+    /// without giving it focus.
+    pub(crate) fn raise(&self) {
+        // SAFETY: the window is live and owned by this thread.
+        let _ = unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+        };
     }
 
     /// Whether the window is shown.
@@ -283,22 +448,354 @@ fn register_class() -> Result<()> {
     }
 }
 
+/// A point of the window's client area, from a mouse message, in desktop pixels.
+fn desktop_point(hwnd: HWND, lparam: LPARAM) -> Point {
+    // The two low words, each signed: the pointer can be left of or above
+    // the window while it is captured.
+    let mut point = POINT {
+        x: i32::from(lparam.0 as u16 as i16),
+        y: i32::from((lparam.0 >> 16) as u16 as i16),
+    };
+    // SAFETY: `point` is valid for the call.
+    let _ = unsafe { ClientToScreen(hwnd, &mut point) };
+    Point {
+        x: point.x,
+        y: point.y,
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let nowhere = Point { x: 0, y: 0 };
     match message {
         // Nothing is ever painted into the window itself.
         WM_ERASEBKGND => LRESULT(1),
         // The window moved to a monitor with another scale factor. It keeps
-        // the rectangle it was given: positions and sizes are physical
-        // pixels all the way up to the engine, which is the one to decide
-        // whether an overlay should change size on another monitor.
+        // the rectangle it was given: the overlay thread decides what size
+        // an overlay has on another monitor (`ulo_core::interact`).
         WM_DPICHANGED => LRESULT(0),
+        // The pointer is only noted here; the overlay thread acts on it
+        // after the message pump. The position is turned into desktop
+        // pixels now, while the window is where the message found it.
+        WM_LBUTTONDOWN => {
+            note_pointer(hwnd, PointerAction::Down, desktop_point(hwnd, lparam));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            note_pointer(hwnd, PointerAction::Move, desktop_point(hwnd, lparam));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            note_pointer(hwnd, PointerAction::Up, desktop_point(hwnd, lparam));
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            note_pointer(hwnd, PointerAction::Leave, nowhere);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            note_pointer(hwnd, PointerAction::CaptureLost, nowhere);
+            LRESULT(0)
+        }
+        // A click never takes focus from the application the user works in.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Inside the window the overlay thread picks the pointer's shape
+        // with every move; the system must not put its own back.
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => LRESULT(1),
         // SAFETY: forwarding the unchanged arguments of this message.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+/// The soft shadow under an overlay: a window of its own right below the
+/// overlay's, which the mouse passes through. Its picture is painted once
+/// for a size and then only moved, so a shadow costs nothing while the
+/// overlay shows frames.
+#[derive(Debug)]
+pub(crate) struct ShadowWindow {
+    hwnd: HWND,
+    /// What the picture was painted for.
+    painted: Option<(ShadowLayout, u8)>,
+}
+
+impl ShadowWindow {
+    /// Creates the window, hidden and without a picture.
+    pub(crate) fn new() -> Result<Self> {
+        use_physical_pixels_on_this_thread();
+        register_shadow_class()?;
+        // SAFETY: the class is registered, the strings are static and no
+        // creation parameter is passed.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                SHADOW_CLASS_NAME,
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(module_instance()?.into()),
+                None,
+            )
+        }
+        .context("create shadow window")?;
+        Ok(Self {
+            hwnd,
+            painted: None,
+        })
+    }
+
+    /// Puts the shadow where `layout` says, painting it anew only when its
+    /// size, shape or `opacity_percent` changed.
+    pub(crate) fn place(&mut self, layout: &ShadowLayout, opacity_percent: u8) -> Result<()> {
+        let same_picture = self.painted.is_some_and(|(painted, opacity)| {
+            opacity == opacity_percent
+                && painted.frame.size() == layout.frame.size()
+                && (painted.reach, painted.drop, painted.radius)
+                    == (layout.reach, layout.drop, layout.radius)
+        });
+        if same_picture {
+            // SAFETY: the window is live and owned by this thread.
+            unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    None,
+                    layout.frame.x,
+                    layout.frame.y,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                )
+            }
+            .context("move shadow window")?;
+        } else {
+            self.paint(layout, opacity_percent)?;
+        }
+        self.painted = Some((*layout, opacity_percent));
+        Ok(())
+    }
+
+    fn paint(&self, layout: &ShadowLayout, opacity_percent: u8) -> Result<()> {
+        let (width, height) = (layout.frame.width, layout.frame.height);
+        let (Ok(bitmap_width), Ok(bitmap_height)) = (i32::try_from(width), i32::try_from(height))
+        else {
+            return Err(PlatformError::InvalidArgument("the shadow is too large"));
+        };
+        if width == 0 || height == 0 {
+            return Err(PlatformError::InvalidArgument("the shadow has no size"));
+        }
+        let alpha = layout.paint();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bitmap_width,
+                // Negative: rows from the top.
+                biHeight: -bitmap_height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let position = POINT {
+            x: layout.frame.x,
+            y: layout.frame.y,
+        };
+        let size = SIZE {
+            cx: bitmap_width,
+            cy: bitmap_height,
+        };
+        let origin = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (u32::from(opacity_percent.min(100)) * 255 / 100) as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: every pointer refers to a local that outlives the calls.
+        // The bitmap's memory is `width * height` pixels of four bytes, as
+        // asked for, and is written only while the bitmap exists. Everything
+        // created here is deleted before returning.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return Err(PlatformError::Os {
+                    context: "create shadow drawing context",
+                    source: windows::core::Error::from_thread(),
+                });
+            }
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+            let result = match bitmap {
+                Ok(bitmap) if !bits.is_null() => {
+                    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), alpha.len());
+                    // Black, so the premultiplied colour is zero: only alpha.
+                    for (pixel, value) in pixels.iter_mut().zip(&alpha) {
+                        *pixel = u32::from(*value) << 24;
+                    }
+                    let before = SelectObject(dc, bitmap.into());
+                    let updated = UpdateLayeredWindow(
+                        self.hwnd,
+                        None,
+                        Some(&position),
+                        Some(&size),
+                        Some(dc),
+                        Some(&origin),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                    .context("show shadow picture");
+                    SelectObject(dc, before);
+                    let _ = DeleteObject(bitmap.into());
+                    updated
+                }
+                Ok(bitmap) => {
+                    let _ = DeleteObject(bitmap.into());
+                    Err(PlatformError::InvalidArgument("no shadow bitmap"))
+                }
+                Err(error) => Err(PlatformError::Os {
+                    context: "create shadow bitmap",
+                    source: error,
+                }),
+            };
+            let _ = DeleteDC(dc);
+            result
+        }
+    }
+
+    /// Puts the shadow right below `overlay` in the stacking order, in the
+    /// always-on-top group or out of it like the overlay.
+    pub(crate) fn put_below(&self, overlay: &OverlayWindow) {
+        // SAFETY: both windows are live and owned by this thread.
+        unsafe {
+            if !overlay.is_always_on_top() {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(overlay.hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+
+    /// Whether the shadow is the next window below `overlay`.
+    pub(crate) fn is_below(&self, overlay: &OverlayWindow) -> bool {
+        // SAFETY: the window is live.
+        unsafe { GetWindow(overlay.hwnd, GW_HWNDNEXT) }.is_ok_and(|next| next == self.hwnd)
+    }
+
+    pub(crate) fn show(&self) {
+        // SAFETY: the window is live and owned by this thread.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+    }
+
+    pub(crate) fn hide(&self) {
+        // SAFETY: as above.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        // SAFETY: the window is live.
+        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// Where the shadow's window is, in desktop pixels.
+    pub(crate) fn rect(&self) -> Option<Rect> {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is valid for the call.
+        unsafe { GetWindowRect(self.hwnd, &mut rect) }.ok()?;
+        Some(Rect::new(
+            rect.left,
+            rect.top,
+            u32::try_from(rect.right - rect.left).unwrap_or(0),
+            u32::try_from(rect.bottom - rect.top).unwrap_or(0),
+        ))
+    }
+
+    /// Keeps the shadow out of screen captures, like its overlay.
+    pub(crate) fn set_excluded_from_capture(&self, excluded: bool) -> Result<()> {
+        let affinity = if excluded {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        // SAFETY: the window is live and owned by this thread.
+        unsafe { SetWindowDisplayAffinity(self.hwnd, affinity) }.context("set capture exclusion")
+    }
+
+    pub(crate) fn is_excluded_from_capture(&self) -> bool {
+        let mut affinity = 0u32;
+        // SAFETY: `affinity` is valid for the call.
+        unsafe { GetWindowDisplayAffinity(self.hwnd, &mut affinity) }.is_ok()
+            && affinity == WDA_EXCLUDEFROMCAPTURE.0
+    }
+}
+
+impl Drop for ShadowWindow {
+    fn drop(&mut self) {
+        // SAFETY: the window is owned by this value and destroyed once.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+extern "system" fn shadow_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // SAFETY: forwarding the unchanged arguments of this message.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn register_shadow_class() -> Result<()> {
+    static REGISTERED: OnceLock<bool> = OnceLock::new();
+    let registered = *REGISTERED.get_or_init(|| {
+        let Ok(instance) = module_instance() else {
+            return false;
+        };
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(shadow_proc),
+            hInstance: instance.into(),
+            lpszClassName: SHADOW_CLASS_NAME,
+            ..Default::default()
+        };
+        // SAFETY: `class` is fully initialised and outlives the call.
+        unsafe { RegisterClassExW(&class) != 0 }
+    });
+    if registered {
+        Ok(())
+    } else {
+        Err(PlatformError::Os {
+            context: "register shadow window class",
+            source: windows::core::Error::from_thread(),
+        })
     }
 }
 
