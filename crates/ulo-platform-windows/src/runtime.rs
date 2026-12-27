@@ -76,6 +76,11 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(50);
 /// How long to wait before asking again after the source could not be made
 /// to deliver a current frame.
 const FRESH_FRAME_RETRY: Duration = Duration::from_secs(1);
+
+/// How long an overlay that is owed a picture waits for the frame it asked
+/// for before it asks again, and how often it does.
+const FRESH_FRAME_AGAIN: Duration = Duration::from_millis(250);
+const FRESH_FRAME_TRIES: u8 = 5;
 /// How long after an overlay presented a frame a change of the screen at
 /// its place is taken for that frame becoming visible. A present reaches
 /// the screen within a few refreshes.
@@ -373,6 +378,9 @@ struct SessionState {
     ended: Arc<AtomicU8>,
     /// When to make the source deliver a current frame, unless one arrived.
     fresh_due: Option<Duration>,
+    /// How often the source was asked for a current frame without one
+    /// coming, for an overlay that is owed a picture.
+    fresh_asked: u8,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
     /// For a monitor: where its top left corner is on the desktop.
@@ -633,6 +641,7 @@ impl Runtime {
                     changed.as_deref().and_then(|c| c.first().copied());
             }
             session.fresh_due = None;
+            session.fresh_asked = 0;
             let size = Size::new(frame.content_size.width, frame.content_size.height);
             if size != session.source_size {
                 session.source_size = size;
@@ -683,6 +692,13 @@ impl Runtime {
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     stats.fresh_frames_asked += 1;
+                    // The system does not always answer with a frame. An
+                    // overlay that is owed its picture cannot do without:
+                    // ask again, a few times.
+                    if has_blank(surfaces, *id) && session.fresh_asked < FRESH_FRAME_TRIES {
+                        session.fresh_asked += 1;
+                        session.fresh_due = Some(now + FRESH_FRAME_AGAIN);
+                    }
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
@@ -929,6 +945,7 @@ impl Runtime {
                 source_size: size,
                 ended: Arc::clone(&ended),
                 fresh_due: None,
+                fresh_asked: 0,
                 renew_failing: false,
                 origin,
                 accept_all_until,
