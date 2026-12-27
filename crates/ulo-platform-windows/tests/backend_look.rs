@@ -49,6 +49,20 @@ fn wait_for_pixel(
     )
 }
 
+/// Waits until the overlay's picture is opaque at a point.
+fn wait_until_opaque(
+    rig: &mut Rig,
+    window: &SourceWindow,
+    overlay: OverlayId,
+    at: (u32, u32),
+) -> bool {
+    rig.wait_until(
+        PATIENCE,
+        || window.repaint(),
+        |rig| pixel(rig, overlay, at.0, at.1).is_some_and(|actual| actual[3] == 255),
+    )
+}
+
 #[test]
 fn corners_border_and_background_are_part_of_the_picture() {
     if !capture_available() {
@@ -78,8 +92,11 @@ fn corners_border_and_background_are_part_of_the_picture() {
     assert_eq!(pixel(&rig, id, 239, 179), Some([0, 0, 0, 0]));
     assert_eq!(pixel(&rig, id, 120, 0), Some([255, 0, 0, 255]));
     assert_eq!(pixel(&rig, id, 120, border - 1), Some([255, 0, 0, 255]));
+    assert_eq!(pixel(&rig, id, border - 1, 90), Some([255, 0, 0, 255]));
+    // Past the border comes the picture (the captured window's own frame
+    // and title bar here, whatever colour the system gives them).
     let inside = pixel(&rig, id, 120, border + 1).expect("pixel");
-    assert!(close_to(inside, SOURCE_COLOR, 3), "{inside:?}");
+    assert!(inside != [255, 0, 0, 255] && inside[3] == 255, "{inside:?}");
 
     // The style changes while the source stands still: the overlay draws
     // again by itself.
@@ -90,11 +107,12 @@ fn corners_border_and_background_are_part_of_the_picture() {
             ..Default::default()
         },
     );
-    let [red, green, blue] = SOURCE_COLOR;
     assert!(
-        wait_for_pixel(&mut rig, &window, id, (0, 0), [red, green, blue, 255]),
+        wait_until_opaque(&mut rig, &window, id, (0, 0)),
         "a bare overlay is opaque to its corner"
     );
+    let edge = pixel(&rig, id, 120, 0).expect("pixel");
+    assert!(edge != [255, 0, 0, 255], "the border is gone");
 
     // A tall overlay of a wide window: the background shows above and below.
     rig.update(
@@ -240,13 +258,13 @@ fn a_reused_window_has_nothing_of_the_dress_of_the_overlay_before_it() {
     assert_eq!(probe.shadow, None);
     assert!(!probe.click_through && !probe.excluded_from_capture && !probe.controls_shown);
     assert_eq!(probe.opacity_percent, 100);
-    let [red, green, blue] = SOURCE_COLOR;
     assert!(
-        wait_for_pixel(&mut rig, &window, second, (0, 0), [red, green, blue, 255]),
-        "no round corner and no border are left"
+        wait_until_opaque(&mut rig, &window, second, (0, 0)),
+        "no round corner is left"
     );
     let edge = pixel(&rig, second, 120, 1).expect("pixel");
-    assert!(close_to(edge, SOURCE_COLOR, 3), "{edge:?}");
+    assert!(edge != [255, 0, 0, 255], "no border is left: {edge:?}");
+    assert!(rig.shows(second, SOURCE_COLOR));
 }
 
 #[test]
