@@ -45,7 +45,7 @@ use crate::diagnostics::{Image, read_texture};
 use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
 use crate::frame::{Frame, FrameSource, PixelSize};
-use crate::gpu::{AdapterPreference, GpuDevice};
+use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
 use crate::overlay::pump_messages;
 use crate::sources;
 use crate::surface::{OverlaySurface, SourceCrop};
@@ -67,6 +67,9 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(50);
 /// How long to wait before asking again after the source could not be made
 /// to deliver a current frame.
 const FRESH_FRAME_RETRY: Duration = Duration::from_secs(1);
+/// How often at most a real GPU is looked for while the overlays run on the
+/// software renderer after a device loss.
+const HARDWARE_PROBE_EVERY: Duration = Duration::from_secs(5);
 /// Buffer size of a window while it waits in the pool, so an idle window
 /// holds no overlay-sized memory.
 const POOLED_SIDE: u32 = 8;
@@ -242,6 +245,9 @@ struct NativeSurface {
     // `None` only after a lost device could not be replaced yet.
     swap: Option<OverlaySurface>,
     window: OverlayWindow,
+    /// The swap chain's ready signal has been taken and no frame was
+    /// presented since, so the next present does not have to wait.
+    owed: bool,
 }
 
 /// A frame an overlay has yet to draw.
@@ -271,6 +277,9 @@ struct SurfaceState {
     frames_presented: u64,
     /// A draw failed and the failure has been logged.
     failing: bool,
+    /// The picture went with a lost device. Such an overlay takes one frame
+    /// even while frozen, or it would stay an empty window.
+    blank: bool,
 }
 
 #[derive(Debug)]
@@ -285,6 +294,10 @@ struct SessionState {
     fresh_due: Option<Duration>,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
+    /// The frames in the pool are from before the session was last without
+    /// demand, and the source could not be asked for a current one yet.
+    /// None of them is handed out; the loop keeps asking.
+    stale: bool,
 }
 
 /// Everything the overlay thread owns.
@@ -309,6 +322,10 @@ pub(crate) struct Runtime {
     next_surface: u32,
     stats: BackendStats,
     recorder: Option<Vec<Presentation>>,
+    /// A device on a real GPU has been in use. If the device in use now is
+    /// a software one, it is a stand-in after a loss.
+    had_hardware: bool,
+    last_hardware_probe: Option<Duration>,
     quit: bool,
 }
 
@@ -337,6 +354,8 @@ impl Runtime {
             next_surface: 0,
             stats: BackendStats::default(),
             recorder: None,
+            had_hardware: false,
+            last_hardware_probe: None,
             quit: false,
         })
     }
@@ -473,7 +492,8 @@ impl Runtime {
             }
             // Nobody wants frames: they stay in the pool, which is full
             // after two, and from then on the system copies nothing.
-            if session.demand.is_none() || !capture.take_arrived() {
+            let wanted = session.demand.is_some() || has_blank(&self.surfaces, id);
+            if !wanted || session.stale || !capture.take_arrived() {
                 continue;
             }
             let frame = match capture.next_frame() {
@@ -503,7 +523,10 @@ impl Runtime {
             }
             let frame = Rc::new(frame);
             for state in self.surfaces.values_mut() {
-                if state.session != Some(id) || !state.spec.visible || state.spec.frozen {
+                if state.session != Some(id)
+                    || !state.spec.visible
+                    || (state.spec.frozen && !state.blank)
+                {
                     continue;
                 }
                 // A frame the pacer already let through keeps its turn: the
@@ -532,12 +555,13 @@ impl Runtime {
             let Some(capture) = session.capture.as_mut() else {
                 continue;
             };
-            if session.demand.is_none() {
+            if session.demand.is_none() && !has_blank(surfaces, *id) {
                 continue;
             }
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     session.renew_failing = false;
+                    session.stale = false;
                     forget_textures(surfaces, *id);
                 }
                 Err(PlatformError::DeviceLost) => {
@@ -630,6 +654,7 @@ impl Runtime {
                 Ok(true) => {
                     state.ready = false;
                     state.failing = false;
+                    state.blank = false;
                     state.frames_presented += 1;
                     stats.frames_presented += 1;
                     if let Some(recorder) = recorder {
@@ -700,6 +725,7 @@ impl Runtime {
         // Whether the source exists is asked first, so that a failure to
         // capture one that does can be told apart: the system refused it.
         self.source_info(key.target)?;
+        self.return_to_hardware();
         let (target, monitor) = match key.target {
             SourceTarget::Monitor { id } => {
                 (CaptureTarget::Monitor(sources::monitor_handle(id)), true)
@@ -758,6 +784,7 @@ impl Runtime {
                 ended: Arc::clone(&ended),
                 fresh_due: None,
                 renew_failing: false,
+                stale: false,
             },
         );
         Ok((size, ended))
@@ -778,12 +805,13 @@ impl Runtime {
         id: SessionId,
         tuning: &SessionTuning,
     ) -> Result<(), BackendError> {
+        let now = self.now();
         let Some(session) = self.sessions.get_mut(&id) else {
             return Ok(());
         };
         let resumed = session.demand.is_none() && tuning.demand.is_some();
+        session.demand = tuning.demand;
         let Some(capture) = session.capture.as_mut() else {
-            session.demand = tuning.demand;
             return Ok(());
         };
         if tuning.demand.is_some() {
@@ -791,23 +819,26 @@ impl Runtime {
         }
         if resumed {
             // What waited in the pool is as old as the moment the last
-            // overlay stopped looking. The source must send what it shows
-            // now. Until it has been asked, the session stays without
-            // demand, so that none of the old frames is handed out and the
-            // next call asks again.
+            // overlay stopped looking. The source must send what it shows now.
             match capture.request_fresh_frame() {
-                Ok(()) => {}
+                Ok(()) => {
+                    session.fresh_due = None;
+                    session.renew_failing = false;
+                    session.stale = false;
+                    forget_textures(&mut self.surfaces, id);
+                }
                 Err(PlatformError::DeviceLost) => {
                     self.device_lost();
                     return Err(BackendError::DeviceLost);
                 }
-                Err(error) => return Err(backend_error(error)),
+                Err(error) => {
+                    // The old frames are held back and the loop asks again.
+                    session.stale = true;
+                    session.fresh_due = Some(now + FRESH_FRAME_RETRY);
+                    return Err(backend_error(error));
+                }
             }
-            session.fresh_due = None;
-            session.renew_failing = false;
-            forget_textures(&mut self.surfaces, id);
         }
-        session.demand = tuning.demand;
         Ok(())
     }
 
@@ -900,12 +931,19 @@ impl Runtime {
             // Anything that goes wrong with a used window is answered with
             // a new one.
             let swap = native.swap.as_mut()?;
+            // Clearing presents, and a present without the swap chain's
+            // ready signal can wait for a refresh. A window that is still
+            // showing its last frame is not reused.
+            if !native.owed && !swap.take_ready() {
+                return None;
+            }
             native.window.set_rect(rect).ok()?;
             let size = native.window.client_size().ok()?;
             swap.resize(gpu, size).ok()?;
             swap.stretch_to(size).ok()?;
             // Nothing of the overlay that had the window before.
             swap.clear(gpu).ok()?;
+            native.owed = false;
             Some(native)
         });
         let native = match reused {
@@ -917,6 +955,7 @@ impl Runtime {
                     Ok(NativeSurface {
                         swap: Some(swap),
                         window,
+                        owed: false,
                     })
                 });
                 match built {
@@ -965,6 +1004,7 @@ impl Runtime {
                 ready: false,
                 frames_presented: 0,
                 failing: false,
+                blank: false,
             },
         );
         Ok(key)
@@ -977,9 +1017,11 @@ impl Runtime {
         let SurfaceState {
             pending,
             mut native,
+            ready,
             ..
         } = state;
         drop(pending);
+        native.owed = ready;
         native.window.hide();
         // An idle window keeps no overlay-sized buffers and nothing of the
         // source it showed. A window whose buffers cannot be shrunk is not
@@ -1080,7 +1122,7 @@ impl Runtime {
         state.spec = *spec;
 
         let session = state.session;
-        if wants_frame && spec.visible && !spec.frozen {
+        if wants_frame && spec.visible && (!spec.frozen || state.blank) {
             // A source that stands still sends nothing by itself, and the
             // overlay would keep its old picture.
             self.want_fresh_frame(session);
@@ -1104,7 +1146,7 @@ impl Runtime {
         }
         state.session = Some(session);
         state.pacer.reset();
-        let wants_frame = state.spec.visible && !state.spec.frozen;
+        let wants_frame = state.spec.visible && (!state.spec.frozen || state.blank);
         if wants_frame {
             self.want_fresh_frame(Some(session));
         }
@@ -1132,20 +1174,7 @@ impl Runtime {
     /// swap chain, empty until the first frame of the restarted capture.
     pub(crate) fn device_lost(&mut self) {
         self.stats.device_losses += 1;
-        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
-        for id in ids {
-            self.end_session(id, SessionEndReason::DeviceLost);
-        }
-        for state in self.surfaces.values_mut() {
-            state.pending = None;
-            state.ready = false;
-            state.native.swap = None;
-        }
-        let pooled = self.pool.drain().count();
-        self.stats.surfaces_destroyed += pooled as u64;
-        // Everything made on the old device is gone before the device goes.
-        self.gpu = None;
-        self.stats.has_device = false;
+        self.drop_device();
         if self.surfaces.is_empty() {
             // The next overlay or capture creates a device.
             return;
@@ -1158,6 +1187,57 @@ impl Runtime {
         }
     }
 
+    /// Ends every capture with [`SessionEndReason::DeviceLost`] and gives up
+    /// the device with everything made on it.
+    fn drop_device(&mut self) {
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for id in ids {
+            self.end_session(id, SessionEndReason::DeviceLost);
+        }
+        for state in self.surfaces.values_mut() {
+            state.pending = None;
+            state.ready = false;
+            state.blank = true;
+            state.native.swap = None;
+            state.native.owed = false;
+        }
+        let pooled = self.pool.drain().count();
+        self.stats.surfaces_destroyed += pooled as u64;
+        // Everything made on the old device is gone before the device goes.
+        self.gpu = None;
+        self.stats.has_device = false;
+    }
+
+    /// Moves back to a real GPU when the overlays run on the software
+    /// renderer only because the GPU was away when its device was lost (a
+    /// driver update takes it away for a few seconds). Nothing reports that
+    /// the GPU is back, so this is asked when a capture starts, which the
+    /// user causes, and not more often than [`HARDWARE_PROBE_EVERY`].
+    fn return_to_hardware(&mut self) {
+        let on_software = self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.kind() == AdapterKind::Software);
+        if !self.had_hardware || !on_software {
+            return;
+        }
+        let now = self.now();
+        if self
+            .last_hardware_probe
+            .is_some_and(|last| now < last + HARDWARE_PROBE_EVERY)
+        {
+            return;
+        }
+        self.last_hardware_probe = Some(now);
+        if let Ok(gpu) = GpuDevice::new(AdapterPreference::Auto)
+            && gpu.kind() == AdapterKind::Hardware
+        {
+            tracing::info!("the GPU is back: moving the overlays to it");
+            self.drop_device();
+            self.install_device(gpu);
+        }
+    }
+
     /// Takes a new device into use: watches it for removal and gives every
     /// overlay that is without a swap chain a new one.
     fn install_device(&mut self, gpu: GpuDevice) {
@@ -1165,6 +1245,7 @@ impl Runtime {
             // A removal is then noticed at the next draw or frame only.
             tracing::debug!("the graphics device cannot report its removal");
         }
+        self.had_hardware |= gpu.kind() == AdapterKind::Hardware;
         self.gpu = Some(gpu);
         self.stats.has_device = true;
         self.restore_surfaces();
@@ -1295,6 +1376,13 @@ fn forget_textures(surfaces: &mut BTreeMap<u32, SurfaceState>, session: SessionI
             swap.forget_source_textures();
         }
     }
+}
+
+/// Whether a visible overlay of the session lost its picture with a device.
+fn has_blank(surfaces: &BTreeMap<u32, SurfaceState>, session: SessionId) -> bool {
+    surfaces
+        .values()
+        .any(|state| state.session == Some(session) && state.blank && state.spec.visible)
 }
 
 fn update_interval(demand: Option<RefreshRate>) -> Option<Duration> {

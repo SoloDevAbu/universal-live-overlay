@@ -465,3 +465,43 @@ fn a_lost_graphics_device_is_replaced_and_the_overlays_run_again() {
     assert_eq!(rig.engine.stats().sessions, 1);
     assert_eq!(stats.live_surfaces, 2);
 }
+
+#[test]
+fn a_frozen_overlay_has_a_picture_again_after_a_device_loss() {
+    if !capture_available() {
+        return;
+    }
+    let window = SourceWindow::show();
+    let mut rig = Rig::new();
+    let id = rig.overlay_of(&window, FRAME).id;
+    assert!(rig.wait_until(
+        PATIENCE,
+        || window.repaint(),
+        |rig| rig.shows(id, SOURCE_COLOR)
+    ));
+    rig.update(
+        id,
+        OverlayPatch {
+            frozen: Some(true),
+            ..Default::default()
+        },
+    );
+    rig.run_for(Duration::from_millis(300), || {});
+    let before = rig.presented(id);
+
+    // The picture was in the swap chain that went with the device.
+    rig.engine.backend().simulate_device_loss();
+    let back = rig.wait_until(PATIENCE, || {}, |rig| rig.shows(id, SOURCE_COLOR));
+    assert!(
+        back,
+        "a frozen overlay stayed empty after the device was lost"
+    );
+    let presented = rig.presented(id);
+    assert_eq!(presented, before + 1, "one frame fills the new swap chain");
+
+    // And it is frozen as before.
+    rig.run_for(Duration::from_millis(500), || window.repaint());
+    assert_eq!(rig.presented(id), presented);
+    let overlay = rig.engine.overlays().into_iter().find(|o| o.id == id);
+    assert!(overlay.is_some_and(|overlay| overlay.frozen));
+}
