@@ -18,6 +18,11 @@ export interface IpcEventMap {
   "overlays:changed": OverlayInfo[];
   /** Every shortcut, sent after any of them was changed, reset or dropped with its overlay. */
   "shortcuts:changed": ShortcutInfo[];
+  /**
+   * A combination the app has registered, pressed while the shortcut editor
+   * records (see `setShortcutRecording`), in its canonical spelling.
+   */
+  "shortcuts:recorded": string;
   /** The path of a screen to open, such as "/capture". Sent by the tray menu and shortcuts. */
   "app:navigate": string;
 }

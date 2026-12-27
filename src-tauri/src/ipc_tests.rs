@@ -487,7 +487,7 @@ fn the_startup_setting_changes_the_systems_entry_or_is_not_saved() {
     );
     assert!(enabled());
 
-    // The system refuses: the switch goes back, the rest of the patch stays.
+    // The system refuses: the command fails and nothing of it is saved.
     let error = app
         .invoke(
             "settings_update",
@@ -495,12 +495,51 @@ fn the_startup_setting_changes_the_systems_entry_or_is_not_saved() {
         )
         .expect_err("refused");
     assert_eq!(error["code"], "internal");
+    let error = app
+        .invoke("settings_reset", json!({}))
+        .expect_err("refused");
+    assert_eq!(error["code"], "internal");
     let settings = app.ok("settings_get", json!({}));
     assert_eq!(settings["launchAtStartup"], true);
-    assert_eq!(settings["closeToTray"], false);
+    assert_eq!(settings["closeToTray"], true);
+    assert_eq!(settings["startMinimized"], true);
+    assert!(enabled());
 
     entry.fail.store(false, Ordering::SeqCst);
     let settings = app.ok("settings_reset", json!({}));
     assert_eq!(settings["launchAtStartup"], false);
     assert!(!enabled());
+}
+
+#[test]
+fn a_rejected_setting_leaves_the_startup_entry_alone() {
+    use std::sync::atomic::Ordering;
+
+    use crate::startup::testing::FakeAutoLaunch;
+    use tauri::Manager;
+
+    let app = TestApp::start("startup-rejected");
+    let entry = app._app.state::<FakeAutoLaunch>().inner().clone();
+    let error = app
+        .invoke(
+            "settings_update",
+            json!({ "patch": { "launchAtStartup": true, "snapDistancePx": 0 } }),
+        )
+        .expect_err("out of range");
+    assert_eq!(error["code"], "invalidInput");
+    assert!(!entry.enabled.load(Ordering::SeqCst));
+    assert_eq!(app.ok("settings_get", json!({}))["launchAtStartup"], false);
+}
+
+#[test]
+fn recording_can_be_switched_through_ipc() {
+    let app = TestApp::start("recording");
+    assert_eq!(
+        app.ok("shortcuts_set_recording", json!({ "active": true })),
+        Value::Null
+    );
+    assert_eq!(
+        app.ok("shortcuts_set_recording", json!({ "active": false })),
+        Value::Null
+    );
 }

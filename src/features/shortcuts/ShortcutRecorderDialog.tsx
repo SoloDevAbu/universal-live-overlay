@@ -1,7 +1,12 @@
-import { type KeyboardEvent, useState } from "react";
+import { type KeyboardEvent, useEffect, useState } from "react";
 import { Button, Dialog, ShortcutKeys } from "@/components/ui";
 import { type Shortcut, shortcutFromEvent } from "@/lib/shortcut";
-import { EMERGENCY_ACTION_ID, findConflict, type ShortcutAction } from "@/stores/shortcuts";
+import {
+  EMERGENCY_ACTION_ID,
+  findConflict,
+  recordShortcuts,
+  type ShortcutAction,
+} from "@/stores/shortcuts";
 
 export interface ShortcutRecorderDialogProps {
   /** The action whose shortcut is being changed. */
@@ -21,7 +26,8 @@ export interface ShortcutRecorderDialogProps {
 }
 
 /**
- * Records a new shortcut by pressing it. Tab and Escape keep their normal
+ * Records a new shortcut by pressing it. While it is open, the app's own
+ * global shortcuts do not run, so they can be pressed to move them. Tab and Escape keep their normal
  * meaning inside the dialog, so the keyboard can always leave the field.
  */
 export function ShortcutRecorderDialog({
@@ -36,6 +42,17 @@ export function ShortcutRecorderDialog({
   const [saving, setSaving] = useState(false);
   /** Why the last save was refused, until other keys are pressed. */
   const [failure, setFailure] = useState<string>();
+
+  // Keys that are already a shortcut of the app do not reach this window;
+  // the native side passes them on while the dialog is open.
+  useEffect(
+    () =>
+      recordShortcuts((shortcut) => {
+        setRecorded(shortcut);
+        setFailure(undefined);
+      }),
+    [],
+  );
 
   const conflictId = recorded ? findConflict(bindings, recorded, action.id) : undefined;
   const conflictLabel = actions.find((candidate) => candidate.id === conflictId)?.label;

@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
@@ -33,6 +34,7 @@ function mockShortcuts(options: { unavailable?: string[]; refused?: string[] } =
       if (command === "app_info") return APP_INFO;
       calls.push({ command, args });
       if (command === "shortcuts_list") return list();
+      if (command === "shortcuts_set_recording") return null;
       if (command === "shortcuts_reset_all") {
         held.clear();
         for (const [action, accelerator] of Object.entries(defaults)) held.set(action, accelerator);
@@ -157,6 +159,27 @@ describe("Keyboard shortcuts", () => {
         args: { action: "newCapture", accelerator: "Ctrl+Alt+Shift+H", takeOver: true },
       },
     ]);
+  });
+
+  it("records the app's own shortcuts, which only the native side sees", async () => {
+    const { calls } = mockShortcuts();
+    const recording = () =>
+      calls.filter((call) => call.command === "shortcuts_set_recording").map((call) => call.args);
+    const { user } = renderApp("/shortcuts");
+    await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
+    await waitFor(() => expect(recording()).toEqual([{ active: true }]));
+
+    // The system took the key press; the native side passes it on.
+    await emit("shortcuts:recorded", "Ctrl+Alt+Shift+H");
+    expect(
+      await screen.findByText(/Already used by "Hide or show all overlays"/),
+    ).toBeInTheDocument();
+    await emit("shortcuts:recorded", "Ctrl+Alt+Shift+Backspace");
+    expect(await screen.findByText(/belongs to Emergency recovery/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(recording()).toEqual([{ active: true }, { active: false }]));
   });
 
   it("keeps the dialog open and says why when the system refuses the keys", async () => {

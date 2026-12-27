@@ -132,6 +132,7 @@ describe("navigation", () => {
       (command, args) => {
         if (command === "app_info") return APP_INFO;
         if (command === "shortcuts_list") return [];
+        if (command === "shortcuts_set_recording") return null;
         if (command === "shortcut_set") {
           const { action, accelerator } = args as { action: string; accelerator: string };
           return [{ action, accelerator, defaultAccelerator: null, status: "active" }];

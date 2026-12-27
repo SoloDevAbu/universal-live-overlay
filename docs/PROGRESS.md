@@ -8,7 +8,8 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Global shortcuts through the global-shortcut plugin: emergency recovery, hide or show all,
   new capture, click-through and freeze for the overlay under the pointer, and one optional
   shortcut per overlay. Commands `shortcuts_list`, `shortcut_set`, `shortcut_reset`,
-  `shortcuts_reset_all`, event `shortcuts:changed`, and the Shortcuts screen on top of them.
+  `shortcuts_reset_all`, `shortcuts_set_recording`, events `shortcuts:changed` and
+  `shortcuts:recorded`, and the Shortcuts screen on top of them.
 - Final spelling and defaults (see ARCHITECTURE.md, "Shortcuts, tray and startup"):
   Ctrl+Alt+Shift with Backspace, H, N, T, F.
 - Emergency recovery as one engine-level step, from the shortcut, the tray and the command

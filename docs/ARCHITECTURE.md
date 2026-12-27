@@ -459,7 +459,13 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   "close to tray" is on and the tray icon exists; otherwise it quits. Quitting always goes
   through `Job::Quit`: the actions thread closes every overlay (`OverlayService::shutdown`),
   then exits. A watchdog ends the process after eight seconds if that hangs.
-- **Launch at startup.** `settings_update` and `settings_reset` change the system's entry when
-  `launchAtStartup` changes, and put the setting back when the system refuses. At start the
-  entry is made to match the setting.
-
+- **Launch at startup.** `settings_update` and `settings_reset` change the system's entry
+  before they save, so a change the system refuses fails with nothing saved. At a start with
+  real settings (not the stand-ins of an unreadable database): setting and entry both on, the
+  entry is written again for the current path; setting on but entry off, the setting goes off,
+  because the user switched the app off in the system; setting off, the entry is removed.
+- **Recording a shortcut.** A combination the app has registered never reaches the webview.
+  While the editor is open it calls `shortcuts_set_recording`, and the actions thread sends
+  such a press to it as `shortcuts:recorded` instead of running the action. That includes the
+  emergency keys, so recording ends by itself after a minute and the editor renews it; the
+  tray is not affected.

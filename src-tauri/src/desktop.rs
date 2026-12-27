@@ -17,7 +17,7 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt as _, Modifiers, Shortcut};
 use ulo_core::Point;
 use ulo_core::ipc::NAVIGATE_EVENT;
-use ulo_core::shortcuts::{Accelerator, Key, NamedKey, ShortcutAction};
+use ulo_core::shortcuts::{Accelerator, Key, NamedKey, SHORTCUT_RECORDED_EVENT, ShortcutAction};
 
 use crate::actions::{ActionQueue, Job, Shell};
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
@@ -193,6 +193,12 @@ pub struct DesktopShell<R: Runtime>(pub AppHandle<R>);
 impl<R: Runtime> Shell for DesktopShell<R> {
     fn show_main_window(&self, path: Option<&str>) {
         show_main_window(&self.0, path);
+    }
+
+    fn key_recorded(&self, accelerator: &str) {
+        if let Err(error) = self.0.emit(SHORTCUT_RECORDED_EVENT, accelerator) {
+            tracing::warn!(%error, "could not pass a key press to the shortcut editor");
+        }
     }
 
     fn exit(&self) {

@@ -106,6 +106,7 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
     struct NoShell;
     impl Shell for NoShell {
         fn show_main_window(&self, _path: Option<&str>) {}
+        fn key_recorded(&self, _accelerator: &str) {}
         fn exit(&self) {}
     }
     // Also kept as state under their own types, so a test can steer them.
@@ -137,7 +138,26 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     };
     let state = AppState::open(&database)?;
     // Settings that cannot be read must not keep the app from starting.
-    let settings = state.storage().settings().load().unwrap_or_default();
+    let loaded = state.storage().settings().load();
+    let settings_are_real = loaded.is_ok() && state.storage_status().persistent;
+    let mut settings = loaded.unwrap_or_default();
+    // With stand-in settings the startup entry is left as it is: they say
+    // "off" for a user who may have it on.
+    if settings_are_real {
+        let wanted = startup::reconcile(services.auto_launch.as_ref(), settings.launch_at_startup);
+        if wanted != settings.launch_at_startup {
+            let patch = ulo_core::SettingsPatch {
+                launch_at_startup: Some(wanted),
+                ..Default::default()
+            };
+            match state.storage().settings().update(&patch) {
+                Ok(saved) => settings = saved,
+                Err(error) => {
+                    tracing::warn!(error = %error.log_safe(), "could not save the startup setting");
+                }
+            }
+        }
+    }
 
     let handle = app.handle().clone();
     let host: Arc<dyn OverlayService> = EngineHost::start(
@@ -150,8 +170,7 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
             // Shortcuts of overlays that are gone are dropped on the actions
             // thread, not here: this runs under the engine's lock.
             if let Some(queue) = handle.try_state::<ActionQueue>() {
-                let existing = overlays.iter().map(|overlay| overlay.id).collect();
-                queue.send(Job::OverlaysChanged(existing));
+                queue.send(Job::OverlaysChanged);
             }
         }),
     )?;
@@ -172,7 +191,6 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     // from the last one would attach itself to a stranger.
     shortcuts.retain_overlays(&[]);
     let queue = ActionQueue::start(host.clone(), shortcuts.clone(), services.shell)?;
-    startup::reconcile(services.auto_launch.as_ref(), settings.launch_at_startup);
 
     app.manage(host);
     app.manage(shortcuts);
@@ -203,5 +221,6 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::shortcut_set,
         commands::shortcut_reset,
         commands::shortcuts_reset_all,
+        commands::shortcuts_set_recording,
     ])
 }

@@ -190,3 +190,13 @@ export function resetAllShortcuts(): Promise<ShortcutInfo[]> {
 export function emergencyRecover(): Promise<void> {
   return invoke<void>("overlays_emergency_recover");
 }
+
+/**
+ * Tells the native side that the shortcut editor waits for keys (or stopped
+ * waiting). A combination the app has registered never reaches this window,
+ * so while recording it arrives as "shortcuts:recorded" and its action does
+ * not run. Recording ends by itself after a minute; ask again to keep it.
+ */
+export function setShortcutRecording(active: boolean): Promise<void> {
+  return invoke<void>("shortcuts_set_recording", { active });
+}

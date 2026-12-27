@@ -192,15 +192,36 @@ impl ShortcutService {
 
     /// Puts every action back to its default and removes the shortcuts of
     /// single overlays. A default the system refuses is reported as
-    /// unavailable instead of failing the reset.
+    /// unavailable instead of failing the reset, with one exception: the
+    /// emergency action keeps a working combination rather than trade it for
+    /// a default that does not work.
     pub fn reset_all(&self) -> Result<Vec<ShortcutInfo>, CommandError> {
         let mut state = self.state();
-        self.commit(
-            &mut state,
-            ShortcutMap::with_defaults(),
-            Stored::Nothing,
-            false,
-        )?;
+        let mut next = ShortcutMap::with_defaults();
+        let mut kept = Vec::new();
+
+        let emergency = ShortcutAction::Emergency;
+        if let Some(current) = state.map.accelerator(emergency)
+            && let Some(default) = emergency.default_accelerator()
+            && current != default
+            && state.registered.contains(&current)
+            && !state.registered.contains(&default)
+        {
+            if self.registrar.register(default).is_ok() {
+                state.registered.insert(default);
+            } else {
+                kept = next
+                    .assign(emergency, Some(current), true)
+                    .map_err(shortcut_error)?;
+            }
+        }
+
+        if let Err(error) = self.commit(&mut state, next, Stored::Fresh(kept), false) {
+            // The emergency default may have been registered above.
+            let current = state.map.clone();
+            self.release_unused(&mut state, &current);
+            return Err(error);
+        }
         Ok(self.announce(&state))
     }
 
@@ -246,7 +267,10 @@ impl ShortcutService {
         (self.storage)(&mut |storage| {
             let written = match &stored {
                 Stored::Changes(changes) => write_changes(storage, changes),
-                Stored::Nothing => storage.shortcuts().reset_all().map(|_| ()),
+                Stored::Fresh(changes) => storage
+                    .shortcuts()
+                    .reset_all()
+                    .and_then(|_| write_changes(storage, changes)),
             };
             failure = written.err();
         });
@@ -315,8 +339,8 @@ impl ShortcutService {
 /// What a change puts into the database.
 enum Stored {
     Changes(Vec<StoredChange>),
-    /// No stored choice is left at all.
-    Nothing,
+    /// Every stored choice is dropped, then these are written.
+    Fresh(Vec<StoredChange>),
 }
 
 /// Writes the changes in their order, which frees a combination before it
@@ -739,6 +763,52 @@ mod tests {
             active("Ctrl+Alt+Shift+N")
         );
         assert_eq!(rig.hotkeys.registered().len(), 4);
+    }
+
+    #[test]
+    fn reset_all_keeps_a_working_emergency_shortcut_when_its_default_is_refused() {
+        let hotkeys = FakeHotkeys::default();
+        hotkeys.refuse("Ctrl+Alt+Shift+Backspace");
+        let rig = Rig::on(
+            Arc::new(Mutex::new(Storage::open_in_memory().expect("open"))),
+            hotkeys,
+        );
+        // The user moved it to keys another action had by default.
+        rig.service
+            .set(
+                ShortcutAction::Emergency,
+                Some(keys("Ctrl+Alt+Shift+H")),
+                true,
+            )
+            .expect("moved");
+
+        rig.service.reset_all().expect("reset");
+        assert_eq!(
+            rig.shortcut(ShortcutAction::Emergency),
+            active("Ctrl+Alt+Shift+H"),
+            "the way out of click-through still works"
+        );
+        assert_eq!(
+            rig.shortcut(ShortcutAction::ToggleAll),
+            (None, ShortcutStatus::Off)
+        );
+        let rig = rig.restarted();
+        assert_eq!(
+            rig.shortcut(ShortcutAction::Emergency),
+            active("Ctrl+Alt+Shift+H")
+        );
+
+        // Once the default is free again, a reset returns to it.
+        rig.service
+            .set(ShortcutAction::Emergency, Some(keys("Ctrl+F12")), false)
+            .expect("moved");
+        rig.service.reset_all().expect("reset");
+        assert_eq!(
+            rig.shortcut(ShortcutAction::Emergency),
+            active("Ctrl+Alt+Shift+Backspace")
+        );
+        assert_eq!(rig.hotkeys.registered(), DEFAULTS);
+        assert!(rig.stored().is_empty());
     }
 
     #[test]

@@ -13,6 +13,7 @@ import {
   type ShortcutInfo,
   type ShortcutStatus,
   setShortcut,
+  setShortcutRecording,
 } from "@/ipc/commands";
 import { onIpcEvent } from "@/ipc/events";
 import type { Shortcut } from "@/lib/shortcut";
@@ -156,6 +157,33 @@ export const useShortcutsStore = create<ShortcutsStore>()((set, get) => ({
     set({ bindings: defaultBindings(), statuses: {} });
   },
 }));
+
+/** The native side stops recording by itself after a minute, so it is asked again before that. */
+const RECORDING_RENEWAL_MS = 30_000;
+
+/**
+ * For the shortcut editor while it waits for keys. A combination that is
+ * already one of the app's shortcuts is taken by the system before the
+ * window sees the key press; this hands such presses to `onPressed` instead
+ * of running their actions. Returns a function that ends it. Does nothing
+ * outside the desktop app, where every key reaches the window.
+ */
+export function recordShortcuts(onPressed: (shortcut: Shortcut) => void): () => void {
+  if (!hasNativeSide()) return () => {};
+  const ask = (active: boolean) => {
+    setShortcutRecording(active).catch(() => {
+      // Without it the editor still records every key that is not taken.
+    });
+  };
+  ask(true);
+  const renewal = setInterval(() => ask(true), RECORDING_RENEWAL_MS);
+  const stopListening = onIpcEvent("shortcuts:recorded", onPressed);
+  return () => {
+    clearInterval(renewal);
+    stopListening();
+    ask(false);
+  };
+}
 
 /** The action that already uses `shortcut`, other than `exceptActionId`. */
 export function findConflict(

@@ -89,9 +89,13 @@ pub fn settings_update(
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
-    change_settings(&state, &host, auto_launch.as_ref(), |storage| {
-        storage.settings().update(&patch)
-    })
+    change_settings(
+        &state,
+        &host,
+        auto_launch.as_ref(),
+        patch.launch_at_startup,
+        |storage| storage.settings().update(&patch),
+    )
 }
 
 /// Puts every setting back to its default and returns the defaults.
@@ -102,44 +106,58 @@ pub fn settings_reset(
     auto_launch: State<'_, Arc<dyn AutoLaunch>>,
 ) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
-    change_settings(&state, &host, auto_launch.as_ref(), |storage| {
-        storage.settings().reset()
-    })
+    change_settings(
+        &state,
+        &host,
+        auto_launch.as_ref(),
+        Some(Settings::default().launch_at_startup),
+        |storage| storage.settings().reset(),
+    )
 }
 
 /// Saves changed settings and applies them where they take effect outside
-/// the database: the capture engine and the system's startup entry. The
-/// caller holds `AppState::settings_order`.
+/// the database: the capture engine and the system's startup entry.
+/// `launch_at_startup` is what the change makes of that setting, if it
+/// touches it. The caller holds `AppState::settings_order`.
+///
+/// The system's entry is changed first, because that is the step that can
+/// be refused: a refused change then fails with nothing saved, as every
+/// other failure of these commands does.
 fn change_settings(
     state: &AppState,
     host: &Arc<dyn OverlayService>,
     auto_launch: &dyn AutoLaunch,
+    launch_at_startup: Option<bool>,
     change: impl FnOnce(&Storage) -> Result<Settings, StorageError>,
 ) -> CommandResult<Settings> {
-    let (before, settings) = {
-        let storage = state.storage();
-        let before = storage.settings().load().map_err(storage_error)?;
-        (before, change(&storage).map_err(storage_error)?)
+    let before = state
+        .storage()
+        .settings()
+        .load()
+        .map_err(storage_error)?
+        .launch_at_startup;
+    let entry_change = launch_at_startup.filter(|wanted| *wanted != before);
+    if let Some(wanted) = entry_change
+        && auto_launch.set(wanted).is_err()
+    {
+        return Err(CommandError::new(
+            ErrorCode::Internal,
+            "The system did not let the app change whether it starts at sign-in.",
+        ));
+    }
+    let saved = change(&state.storage());
+    let settings = match saved {
+        Ok(settings) => settings,
+        Err(error) => {
+            // Nothing was saved, so the entry goes back too.
+            if entry_change.is_some() && auto_launch.set(before).is_err() {
+                tracing::warn!("could not put the startup entry back");
+            }
+            return Err(storage_error(error));
+        }
     };
     host.apply_settings(&settings);
-    if settings.launch_at_startup == before.launch_at_startup
-        || auto_launch.set(settings.launch_at_startup).is_ok()
-    {
-        return Ok(settings);
-    }
-    // The system refused. The switch must not show something that is not
-    // true, so it goes back; everything else in the change stays.
-    let undo = SettingsPatch {
-        launch_at_startup: Some(before.launch_at_startup),
-        ..Default::default()
-    };
-    if let Err(error) = state.storage().settings().update(&undo) {
-        tracing::error!(error = %error.log_safe(), "could not undo the startup setting");
-    }
-    Err(CommandError::new(
-        ErrorCode::Internal,
-        "The system did not let the app change whether it starts at sign-in.",
-    ))
+    Ok(settings)
 }
 
 // Everything below reaches the capture engine. These commands are `async` so
@@ -249,7 +267,20 @@ pub fn shortcut_set(
         .map(|text| text.parse::<Accelerator>())
         .transpose()
         .map_err(|error| CommandError::new(ErrorCode::InvalidInput, error.to_string()))?;
-    shortcuts.set(action, accelerator, take_over.unwrap_or(false))
+    let list = shortcuts.set(action, accelerator, take_over.unwrap_or(false))?;
+    // The overlay may have closed while its shortcut was being saved, after
+    // the check above and after the clean-up its closing asked for.
+    if let ShortcutAction::ToggleOverlay(overlay) = action {
+        let existing: Vec<OverlayId> = host.overlays().iter().map(|info| info.id).collect();
+        if !existing.contains(&overlay) {
+            shortcuts.retain_overlays(&existing);
+            return Err(CommandError::new(
+                ErrorCode::NotFound,
+                "This overlay no longer exists.",
+            ));
+        }
+    }
+    Ok(list)
 }
 
 /// Puts one action back to its default shortcut. An overlay has none.
@@ -318,4 +349,15 @@ mod tests {
         }));
         assert_eq!(err.code, ErrorCode::InvalidInput);
     }
+}
+
+/// Turns recording on while the shortcut editor waits for keys, and off when
+/// it closes. A combination the app has registered never reaches the
+/// window: the system hands it to the app instead. So while recording, such
+/// a press is sent to the editor as the `shortcuts:recorded` event and its
+/// action does not run. Recording ends by itself after a short time, so a
+/// window that hangs cannot keep the emergency shortcut switched off.
+#[tauri::command]
+pub fn shortcuts_set_recording(actions: State<'_, ActionQueue>, active: bool) {
+    actions.send(Job::Recording(active));
 }

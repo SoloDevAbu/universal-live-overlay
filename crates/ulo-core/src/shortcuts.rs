@@ -26,6 +26,11 @@ use crate::engine::OverlayId;
 /// frontend after any of them changed.
 pub const SHORTCUTS_CHANGED_EVENT: &str = "shortcuts:changed";
 
+/// Name of the event that carries a registered combination (its canonical
+/// spelling) to the shortcut editor when it was pressed while the editor
+/// records.
+pub const SHORTCUT_RECORDED_EVENT: &str = "shortcuts:recorded";
+
 /// A key that can end a shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Key {
