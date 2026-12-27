@@ -3,11 +3,12 @@ import { clearMocks } from "@tauri-apps/api/mocks";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
 import { useAppInfoStore } from "@/stores/appInfo";
+import { useCaptureStore } from "@/stores/capture";
 import { useLayoutsStore } from "@/stores/layouts";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
 import { useShortcutsStore } from "@/stores/shortcuts";
-import { useSourcesStore } from "@/stores/sources";
+import { useStorageStore } from "@/stores/storage";
 import { useToastsStore } from "@/stores/toasts";
 
 // Browser APIs the UI primitives use and jsdom does not have.
@@ -24,11 +25,12 @@ Element.prototype.releasePointerCapture ??= () => {};
 
 const STORES = [
   useAppInfoStore,
+  useCaptureStore,
   useLayoutsStore,
   useOverlaysStore,
   useSettingsStore,
   useShortcutsStore,
-  useSourcesStore,
+  useStorageStore,
   useToastsStore,
 ];
 
@@ -43,5 +45,6 @@ afterEach(() => {
     );
   }
   localStorage.clear();
+  sessionStorage.clear();
   document.documentElement.removeAttribute("data-theme");
 });

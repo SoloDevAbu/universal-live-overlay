@@ -5,6 +5,7 @@ import { isMac } from "@/lib/platform";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { APP_NAME, APP_ROUTES } from "./routes";
+import { StorageNotice } from "./StorageNotice";
 
 /** The route a Ctrl / Cmd + digit press asks for, if any. */
 function routeForKey(event: KeyboardEvent) {
@@ -83,6 +84,7 @@ export function AppShell() {
         ) : null}
       </nav>
       <main ref={mainRef} className="min-w-0 flex-1 overflow-y-auto">
+        <StorageNotice />
         <div className="mx-auto max-w-4xl px-8 py-7">
           <ErrorBoundary key={location.pathname}>
             <Outlet />

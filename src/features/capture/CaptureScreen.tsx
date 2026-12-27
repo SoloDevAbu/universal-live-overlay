@@ -1,20 +1,28 @@
-import { ScanEye, Unplug } from "lucide-react";
-import { useId, useState } from "react";
+import { RefreshCw, ScanEye, ShieldAlert, TriangleAlert, Unplug } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { Button, EmptyState, PageHeader, SegmentedControl } from "@/components/ui";
-import { SOURCE_KIND_ICONS } from "@/features/overlays/presentation";
-import type { Overlay, SourceKind } from "@/ipc/models";
+import {
+  SOURCE_KIND_ICONS,
+  SOURCE_KIND_LABELS,
+  type SourceKind,
+} from "@/features/overlays/presentation";
+import type { CaptureTarget } from "@/ipc/bindings/CaptureTarget";
+import type { Rect } from "@/ipc/bindings/Rect";
+import type { Size } from "@/ipc/bindings/Size";
+import type { SourceList as Sources } from "@/ipc/commands";
 import { cn } from "@/lib/cn";
+import { describeError, errorCode } from "@/lib/errors";
 import { useAppInfoStore } from "@/stores/appInfo";
-import { useOverlaysStore } from "@/stores/overlays";
-import { useSettingsStore } from "@/stores/settings";
-import { type CaptureSource, useSourcesStore } from "@/stores/sources";
+import { useCaptureStore } from "@/stores/capture";
+import { OVERLAY_NAME_MAX_LENGTH, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
+import { useNativePreview } from "./useNativePreview";
 
 const SOURCE_OPTIONS: ReadonlyArray<{ value: SourceKind; label: string }> = [
-  { value: "window", label: "Window" },
-  { value: "region", label: "Screen region" },
-  { value: "monitor", label: "Monitor" },
+  { value: "window", label: SOURCE_KIND_LABELS.window },
+  { value: "region", label: SOURCE_KIND_LABELS.region },
+  { value: "monitor", label: SOURCE_KIND_LABELS.monitor },
 ];
 
 const LIST_TITLES: Record<SourceKind, string> = {
@@ -26,7 +34,7 @@ const LIST_TITLES: Record<SourceKind, string> = {
 const EMPTY_TEXT: Record<SourceKind, { title: string; description: string }> = {
   window: {
     title: "No windows to show",
-    description: "Windows you can capture are listed here. Minimized windows may not appear.",
+    description: "Open the window you want to capture, then refresh the list.",
   },
   region: {
     title: "No monitors to show",
@@ -38,38 +46,134 @@ const EMPTY_TEXT: Record<SourceKind, { title: string; description: string }> = {
   },
 };
 
+/** The smallest crop side the fields accept, in source pixels. */
+const MIN_CROP_SIDE = 16;
+
 function parseSourceKind(value: string | null): SourceKind {
   return value === "region" || value === "monitor" ? value : "window";
 }
 
-interface Crop {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+/** One row of the list: a window or a monitor, with what the screens need to show and capture it. */
+interface SourceRow {
+  target: CaptureTarget;
+  label: string;
+  detail: string;
+  /** Name given to an overlay made from it. */
+  overlayName: string;
+  size: Size;
+  minimized: boolean;
 }
 
-const DEFAULT_CROP: Crop = { x: 0, y: 0, width: 1280, height: 720 };
+function rowsOf(sources: Sources, kind: SourceKind): SourceRow[] {
+  if (kind === "window") {
+    return sources.windows.map((window) => {
+      const label = window.title || window.appName || "Untitled window";
+      return {
+        target: { kind: "window", id: window.id },
+        label,
+        detail: [window.title ? window.appName : "", window.minimized ? "Minimized" : ""]
+          .filter(Boolean)
+          .join(" · "),
+        overlayName: label,
+        size: { width: window.bounds.width, height: window.bounds.height },
+        minimized: window.minimized,
+      };
+    });
+  }
+  return sources.monitors.map((monitor) => {
+    const { width, height } = monitor.bounds;
+    return {
+      target: { kind: "monitor", id: monitor.id },
+      label: monitor.name,
+      detail: [
+        `${width} × ${height}`,
+        monitor.primary ? "main" : "",
+        monitor.scalePercent === 100 ? "" : `${monitor.scalePercent}% scaling`,
+      ]
+        .filter(Boolean)
+        .join(", "),
+      overlayName: kind === "region" ? `${monitor.name} region` : monitor.name,
+      size: { width, height },
+      minimized: false,
+    };
+  });
+}
+
+/** The crop moved and shrunk as little as needed to lie inside the source. */
+export function fitCrop(crop: Rect, source: Size): Rect {
+  const width = Math.min(Math.max(crop.width, MIN_CROP_SIDE), Math.max(source.width, 1));
+  const height = Math.min(Math.max(crop.height, MIN_CROP_SIDE), Math.max(source.height, 1));
+  return {
+    x: Math.min(Math.max(crop.x, 0), Math.max(source.width - width, 0)),
+    y: Math.min(Math.max(crop.y, 0), Math.max(source.height - height, 0)),
+    width,
+    height,
+  };
+}
+
+const DEFAULT_CROP: Rect = { x: 0, y: 0, width: 1280, height: 720 };
 
 export function CaptureScreen() {
   const [searchParams, setSearchParams] = useSearchParams();
   const kind = parseSourceKind(searchParams.get("source"));
-  const [selectedId, setSelectedId] = useState<string>();
-  const [crop, setCrop] = useState<Crop>(DEFAULT_CROP);
+  const [selectedId, setSelectedId] = useState<number>();
+  const [crop, setCrop] = useState<Rect>(DEFAULT_CROP);
   const [cropEnabled, setCropEnabled] = useState(false);
+  const [creating, setCreating] = useState(false);
   const navigate = useNavigate();
+  const previewBoxRef = useRef<HTMLDivElement>(null);
 
   const appInfo = useAppInfoStore((store) => store.state);
-  const allSources = useSourcesStore((store) => store.sources);
-  const defaultRefreshRate = useSettingsStore((store) => store.settings.defaultRefreshRate);
+  const sources = useCaptureStore((store) => store.sources);
+  const sourcesState = useCaptureStore((store) => store.sourcesState);
+  const refreshSources = useCaptureStore((store) => store.refreshSources);
+  const previewOverlay = useOverlaysStore((store) =>
+    store.overlays.find((overlay) => overlay.id === store.previewId),
+  );
 
-  // A region is drawn on a monitor, so that mode lists monitors too.
-  const listedKind = kind === "window" ? "window" : "monitor";
-  const sources = allSources.filter((source) => source.kind === listedKind);
-  const selected = sources.find((source) => source.id === selectedId);
+  const unsupported = appInfo.status === "ready" && !appInfo.info.captureSupported;
+  const platform = appInfo.status === "ready" ? appInfo.info.platform : undefined;
+
+  // No event says when a window opens or closes, so the list is read each time the screen opens.
+  useEffect(() => {
+    if (!unsupported) void refreshSources();
+  }, [refreshSources, unsupported]);
+
+  const rows = useMemo(() => rowsOf(sources, kind), [sources, kind]);
+  const selected = rows.find((row) => row.target.id === selectedId);
   const usesCrop = kind === "region" || cropEnabled;
+  // The preview overlay of the row that is chosen now (it can still be the last choice's for a moment).
+  const selectedPreview =
+    selected &&
+    previewOverlay?.config.source.target.kind === selected.target.kind &&
+    previewOverlay.config.source.target.id === selected.target.id
+      ? previewOverlay
+      : undefined;
+  const sourceLost = selectedPreview?.state === "sourceLost";
+  // The engine knows the exact size once the preview runs; the list's size is close enough before.
+  const sourceSize = selectedPreview?.sourceSize ?? selected?.size;
+  const effectiveCrop = selected && sourceSize && usesCrop ? fitCrop(crop, sourceSize) : null;
 
-  if (appInfo.status === "ready" && !appInfo.info.captureSupported) {
+  const preview = useNativePreview(
+    previewBoxRef,
+    selected && sourceSize && !sourceLost
+      ? { target: selected.target, crop: effectiveCrop, sourceSize }
+      : undefined,
+  );
+
+  // The chosen window was closed, or its display unplugged, while it was being previewed.
+  useEffect(() => {
+    if (!sourceLost) return;
+    setSelectedId(undefined);
+    showToast({
+      tone: "error",
+      title: "That source is no longer available",
+      description: "Choose another one from the list.",
+    });
+    void refreshSources();
+  }, [sourceLost, refreshSources]);
+
+  if (unsupported) {
     return (
       <>
         <PageHeader title="New capture" />
@@ -82,23 +186,33 @@ export function CaptureScreen() {
     );
   }
 
-  function createOverlay(source: CaptureSource) {
-    const overlay: Overlay = {
-      id: crypto.randomUUID(),
-      name: source.label,
-      sourceKind: kind,
-      sourceLabel: usesCrop ? `${source.label}, ${crop.width} × ${crop.height}` : source.label,
-      state: "live",
-      opacity: 100,
-      clickThrough: false,
-      alwaysOnTop: true,
-      refreshRate: defaultRefreshRate,
-    };
-    const { overlays, replaceAll } = useOverlaysStore.getState();
-    replaceAll([...overlays, overlay]);
-    showToast({ tone: "success", title: "Overlay created" });
-    navigate("/overlays");
+  async function createFromSelection(row: SourceRow) {
+    setCreating(true);
+    try {
+      await useOverlaysStore.getState().create({
+        target: row.target,
+        ...(effectiveCrop ? { crop: effectiveCrop } : {}),
+        name: row.overlayName.slice(0, OVERLAY_NAME_MAX_LENGTH),
+      });
+      showToast({ tone: "success", title: "Overlay created" });
+      navigate("/overlays");
+    } catch (error) {
+      setCreating(false);
+      showToast({
+        tone: "error",
+        title: "The overlay could not be created",
+        description: describeError(error),
+      });
+      // The list was out of date, or the permission is missing: show what is true now.
+      const code = errorCode(error);
+      if (code === "sourceUnavailable" || code === "permissionDenied") {
+        setSelectedId(undefined);
+        void refreshSources();
+      }
+    }
   }
+
+  const listError = sourcesState.status === "error" ? sourcesState : undefined;
 
   return (
     <>
@@ -108,8 +222,8 @@ export function CaptureScreen() {
         actions={
           <Button
             variant="primary"
-            disabled={!selected}
-            onClick={() => selected && createOverlay(selected)}
+            disabled={!selected || creating}
+            onClick={() => selected && void createFromSelection(selected)}
           >
             Create overlay
           </Button>
@@ -127,93 +241,228 @@ export function CaptureScreen() {
         className="mb-5"
       />
 
-      <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-5">
-        <SourceList
-          title={LIST_TITLES[kind]}
-          empty={EMPTY_TEXT[kind]}
-          sources={sources}
-          selectedId={selected?.id}
-          onSelect={setSelectedId}
+      {listError?.code === "permissionDenied" ? (
+        <PermissionNeeded />
+      ) : listError ? (
+        <EmptyState
+          tone="error"
+          icon={<TriangleAlert />}
+          title="The windows and displays could not be listed"
+          description={listError.message}
+          action={<Button onClick={() => void refreshSources()}>Try again</Button>}
         />
-        <div>
-          <h2 className="mb-2.5 font-semibold text-sm">Preview</h2>
-          <div
-            className="flex aspect-video items-center justify-center rounded-xl border border-border bg-surface-sunken text-center text-muted text-sm"
-            data-testid="capture-preview"
-          >
-            {selected ? (
-              <p className="max-w-xs px-4">
-                A live preview of <span className="font-medium text-text">{selected.label}</span>{" "}
-                appears here.
+      ) : (
+        <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-5">
+          <div>
+            <SourceList
+              title={LIST_TITLES[kind]}
+              empty={EMPTY_TEXT[kind]}
+              rows={rows}
+              loading={sourcesState.status !== "ready"}
+              selectedId={selected?.target.id}
+              onSelect={(id) => {
+                setSelectedId(id);
+                const row = rows.find((candidate) => candidate.target.id === id);
+                if (row) setCrop((current) => fitCrop(current, row.size));
+              }}
+              onRefresh={() => void refreshSources()}
+            />
+            {kind !== "window" && platform === "windows" ? (
+              <p className="mt-3 text-muted text-xs">
+                On Windows 10, and on Windows 11 before version 24H2, an overlay of a monitor keeps
+                redrawing even when the screen is still, so it uses more power than an overlay of a
+                window.
               </p>
-            ) : (
-              <p className="flex flex-col items-center gap-2">
-                <ScanEye className="size-6" aria-hidden="true" />
-                Select a source to preview it.
-              </p>
-            )}
+            ) : null}
           </div>
-          <CropFields
-            mode={kind}
-            enabled={usesCrop}
-            disabled={!selected}
-            onEnabledChange={setCropEnabled}
-            crop={crop}
-            onCropChange={setCrop}
-          />
+          <div>
+            <h2 className="mb-2.5 font-semibold text-sm">Preview</h2>
+            <div
+              ref={previewBoxRef}
+              className="flex aspect-video items-center justify-center rounded-xl border border-border bg-surface-sunken text-center text-muted text-sm"
+              data-testid="capture-preview"
+            >
+              <PreviewText
+                selected={selected}
+                status={preview.status}
+                message={preview.status === "error" ? preview.message : undefined}
+              />
+            </div>
+            {selected?.minimized ? (
+              <p className="mt-2 text-muted text-xs">
+                This window is minimized. It may stay blank until it is shown again.
+              </p>
+            ) : null}
+            <CropFields
+              mode={kind}
+              enabled={usesCrop}
+              disabled={!selected}
+              onEnabledChange={setCropEnabled}
+              crop={effectiveCrop ?? crop}
+              sourceSize={sourceSize}
+              onCropChange={setCrop}
+            />
+          </div>
         </div>
-      </div>
+      )}
     </>
+  );
+}
+
+interface PreviewTextProps {
+  selected: SourceRow | undefined;
+  status: "off" | "starting" | "live" | "error";
+  message: string | undefined;
+}
+
+/**
+ * What the preview box says. While the preview runs, the live picture is a
+ * native window lying over this box, so the text is what shows when it is not.
+ */
+function PreviewText({ selected, status, message }: PreviewTextProps) {
+  if (!selected) {
+    return (
+      <p className="flex flex-col items-center gap-2">
+        <ScanEye className="size-6" aria-hidden="true" />
+        Select a source to preview it.
+      </p>
+    );
+  }
+  if (status === "error") {
+    return (
+      <p role="alert" className="max-w-xs px-4">
+        {message}
+      </p>
+    );
+  }
+  return (
+    <p role="status" className="max-w-xs px-4">
+      {status === "live" ? "Live preview of " : "Starting the preview of "}
+      <span className="font-medium text-text">{selected.label}</span>
+      {status === "live" ? "." : "…"}
+    </p>
+  );
+}
+
+/** Shown in place of the list while the system has not allowed screen capture (macOS). */
+function PermissionNeeded() {
+  const refused = useCaptureStore((store) => store.permissionRefused);
+  const requestPermission = useCaptureStore((store) => store.requestPermission);
+  const refreshSources = useCaptureStore((store) => store.refreshSources);
+  const [asking, setAsking] = useState(false);
+
+  async function run(action: () => Promise<void>) {
+    setAsking(true);
+    try {
+      await action();
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  return (
+    <EmptyState
+      icon={<ShieldAlert />}
+      title="Allow screen recording to continue"
+      description={
+        refused ? (
+          <>
+            Open System Settings, then Privacy &amp; Security, then Screen &amp; System Audio
+            Recording, and turn on Universal Live Overlay. macOS applies the change only after you
+            quit the app and open it again.
+          </>
+        ) : (
+          <>
+            The system needs your permission before the app can show your windows and displays.
+            Everything stays on this computer: nothing is recorded, saved or sent anywhere.
+          </>
+        )
+      }
+      action={
+        refused ? (
+          <Button disabled={asking} onClick={() => void run(refreshSources)}>
+            Check again
+          </Button>
+        ) : (
+          <Button variant="primary" disabled={asking} onClick={() => void run(requestPermission)}>
+            Allow screen recording
+          </Button>
+        )
+      }
+    />
   );
 }
 
 interface SourceListProps {
   title: string;
   empty: { title: string; description: string };
-  sources: CaptureSource[];
-  selectedId: string | undefined;
-  onSelect: (id: string) => void;
+  rows: SourceRow[];
+  loading: boolean;
+  selectedId: number | undefined;
+  onSelect: (id: number) => void;
+  onRefresh: () => void;
 }
 
 /** A single-choice list. Arrow keys move the choice, as in a radio group. */
-function SourceList({ title, empty, sources, selectedId, onSelect }: SourceListProps) {
+function SourceList({
+  title,
+  empty,
+  rows,
+  loading,
+  selectedId,
+  onSelect,
+  onRefresh,
+}: SourceListProps) {
   const headingId = useId();
 
   function onKeyDown(event: React.KeyboardEvent, index: number) {
     const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
     if (step === 0) return;
     event.preventDefault();
-    const next = sources[(index + step + sources.length) % sources.length];
+    const nextIndex = (index + step + rows.length) % rows.length;
+    const next = rows[nextIndex];
     if (!next) return;
-    onSelect(next.id);
+    onSelect(next.target.id);
     const buttons =
       event.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role="radio"]');
-    buttons?.[sources.indexOf(next)]?.focus();
+    buttons?.[nextIndex]?.focus();
   }
 
   return (
     <div>
-      <h2 id={headingId} className="mb-2.5 font-semibold text-sm">
-        {title}
-      </h2>
-      {sources.length === 0 ? (
-        <EmptyState title={empty.title} description={empty.description} />
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <h2 id={headingId} className="font-semibold text-sm">
+          {title}
+        </h2>
+        <Button variant="ghost" size="sm" disabled={loading} onClick={onRefresh}>
+          <RefreshCw className={cn(loading && "animate-spin")} aria-hidden="true" />
+          Refresh
+        </Button>
+      </div>
+      {rows.length === 0 ? (
+        loading ? (
+          <p role="status" className="px-1 py-6 text-center text-muted text-sm">
+            Looking for windows and displays…
+          </p>
+        ) : (
+          <EmptyState title={empty.title} description={empty.description} />
+        )
       ) : (
         <div role="radiogroup" aria-labelledby={headingId} className="flex flex-col gap-1.5">
-          {sources.map((source, index) => {
-            const Icon = SOURCE_KIND_ICONS[source.kind];
-            const checked = source.id === selectedId;
+          {rows.map((row, index) => {
+            const Icon = SOURCE_KIND_ICONS[row.target.kind];
+            const checked = row.target.id === selectedId;
             // One tab stop for the group: the chosen row, or the first when nothing is chosen.
             const tabbable = checked || (selectedId === undefined && index === 0);
             return (
               // biome-ignore lint/a11y/useSemanticElements: rows hold two lines and an icon, which a native radio cannot
               <button
-                key={source.id}
+                key={row.target.id}
                 type="button"
                 role="radio"
                 aria-checked={checked}
                 tabIndex={tabbable ? 0 : -1}
-                onClick={() => onSelect(source.id)}
+                onClick={() => onSelect(row.target.id)}
                 onKeyDown={(event) => onKeyDown(event, index)}
                 className={cn(
                   "flex items-center gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors",
@@ -224,8 +473,10 @@ function SourceList({ title, empty, sources, selectedId, onSelect }: SourceListP
               >
                 <Icon className="size-4 shrink-0 text-muted" aria-hidden="true" />
                 <span className="min-w-0">
-                  <span className="block truncate font-medium">{source.label}</span>
-                  <span className="block truncate text-muted text-xs">{source.detail}</span>
+                  <span className="block truncate font-medium">{row.label}</span>
+                  {row.detail ? (
+                    <span className="block truncate text-muted text-xs">{row.detail}</span>
+                  ) : null}
                 </span>
               </button>
             );
@@ -241,15 +492,16 @@ interface CropFieldsProps {
   enabled: boolean;
   disabled: boolean;
   onEnabledChange: (enabled: boolean) => void;
-  crop: Crop;
-  onCropChange: (crop: Crop) => void;
+  crop: Rect;
+  sourceSize: Size | undefined;
+  onCropChange: (crop: Rect) => void;
 }
 
-const CROP_FIELDS: ReadonlyArray<{ key: keyof Crop; label: string; min: number }> = [
+const CROP_FIELDS: ReadonlyArray<{ key: keyof Rect; label: string; min: number }> = [
   { key: "x", label: "Left", min: 0 },
   { key: "y", label: "Top", min: 0 },
-  { key: "width", label: "Width", min: 16 },
-  { key: "height", label: "Height", min: 16 },
+  { key: "width", label: "Width", min: MIN_CROP_SIDE },
+  { key: "height", label: "Height", min: MIN_CROP_SIDE },
 ];
 
 /** Exact numbers for the captured rectangle, in pixels of the source. */
@@ -259,6 +511,7 @@ function CropFields({
   disabled,
   onEnabledChange,
   crop,
+  sourceSize,
   onCropChange,
 }: CropFieldsProps) {
   const id = useId();
@@ -267,7 +520,10 @@ function CropFields({
     <fieldset className="mt-4" disabled={disabled}>
       <legend className="mb-2 font-semibold text-sm">
         {isRegion ? "Region" : "Crop"}
-        <span className="ml-1.5 font-normal text-muted text-xs">pixels</span>
+        <span className="ml-1.5 font-normal text-muted text-xs">
+          pixels
+          {sourceSize && !disabled ? ` of ${sourceSize.width} × ${sourceSize.height}` : ""}
+        </span>
       </legend>
       {isRegion ? null : (
         <label className="mb-2.5 flex items-center gap-2 text-sm">
@@ -308,7 +564,8 @@ interface CropInputProps {
 
 /**
  * A whole-number field. What is typed is kept as text while the field has
- * focus, so it can be emptied and retyped; the minimum is applied on leaving.
+ * focus, so it can be emptied and retyped; on leaving, the field shows the
+ * value that is really used, which is kept inside the source.
  */
 function CropInput({ id, label, min, disabled, value, onChange }: CropInputProps) {
   const [draft, setDraft] = useState<string>();
@@ -330,10 +587,7 @@ function CropInput({ id, label, min, disabled, value, onChange }: CropInputProps
           const typed = event.target.valueAsNumber;
           if (Number.isFinite(typed)) onChange(Math.max(0, Math.round(typed)));
         }}
-        onBlur={() => {
-          setDraft(undefined);
-          if (value < min) onChange(min);
-        }}
+        onBlur={() => setDraft(undefined)}
         className="h-8 w-full cursor-text rounded-md border border-border-strong bg-surface px-2 text-sm disabled:opacity-50"
       />
     </div>

@@ -1,0 +1,369 @@
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { APP_INFO, makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
+import { useAppInfoStore } from "./appInfo";
+import { useCaptureStore } from "./capture";
+import { useLayoutsStore } from "./layouts";
+import { OVERLAY_NAME_MAX_LENGTH, useOverlaysStore } from "./overlays";
+import {
+  APPEARANCE_HINT_KEY,
+  DEFAULT_SETTINGS,
+  readAppearanceHint,
+  useSettingsStore,
+} from "./settings";
+import { defaultBindings, findConflict, useShortcutsStore } from "./shortcuts";
+import { useStorageStore } from "./storage";
+import { useToastsStore } from "./toasts";
+
+describe("overlays store", () => {
+  it("asks the engine to change one overlay and shows what the engine reports", async () => {
+    const backend = mockBackend();
+    renderApp();
+    const store = useOverlaysStore.getState();
+    const first = await store.create({ target: { kind: "window", id: 101 } });
+    const second = await store.create({ target: { kind: "window", id: 103 } });
+
+    expect(await store.update(second.id, { opacityPercent: 40 })).toBe(true);
+
+    await waitFor(() => {
+      const [a, b] = useOverlaysStore.getState().overlays;
+      expect(a?.config.opacityPercent).toBe(100);
+      expect(b?.config.opacityPercent).toBe(40);
+    });
+    expect(backend.callsOf("overlay_update")).toEqual([
+      { id: second.id, patch: { opacityPercent: 40 } },
+    ]);
+    expect(first.id).not.toBe(second.id);
+  });
+
+  it("tells the user when a change is refused, and drops an overlay that is gone", async () => {
+    const backend = mockBackend();
+    useOverlaysStore.setState({ overlays: [makeOverlayInfo("Gone", 9)] });
+
+    expect(await useOverlaysStore.getState().update(9, { visible: false })).toBe(false);
+
+    expect(backend.callsOf("overlay_update")).toHaveLength(1);
+    expect(useOverlaysStore.getState().overlays).toEqual([]);
+    expect(useToastsStore.getState().toasts[0]).toMatchObject({
+      tone: "error",
+      description: "That overlay no longer exists.",
+    });
+  });
+
+  it("duplicates an overlay with its settings, moved a little, under a new id", async () => {
+    const backend = mockBackend();
+    const store = useOverlaysStore.getState();
+    const original = await store.create({
+      target: { kind: "monitor", id: 2 },
+      crop: { x: 10, y: 20, width: 300, height: 200 },
+      name: "First",
+      opacityPercent: 60,
+      clickThrough: true,
+    });
+    store.replaceAll(backend.overlays());
+
+    const copyId = await store.duplicate(original.id);
+
+    expect(copyId).not.toBe(original.id);
+    const copy = backend.overlays().find((overlay) => overlay.id === copyId);
+    expect(copy?.config).toMatchObject({
+      name: "First copy",
+      crop: { x: 10, y: 20, width: 300, height: 200 },
+      opacityPercent: 60,
+      clickThrough: true,
+      frame: { x: original.config.frame.x + 32, y: original.config.frame.y + 32 },
+    });
+  });
+
+  it("keeps a duplicate's name inside the engine's limit", async () => {
+    const backend = mockBackend();
+    const store = useOverlaysStore.getState();
+    const original = await store.create({
+      target: { kind: "window", id: 101 },
+      name: "n".repeat(OVERLAY_NAME_MAX_LENGTH),
+    });
+    store.replaceAll(backend.overlays());
+
+    const copyId = await store.duplicate(original.id);
+
+    const name = backend.overlays().find((overlay) => overlay.id === copyId)?.config.name ?? "";
+    expect(name).toHaveLength(OVERLAY_NAME_MAX_LENGTH);
+    expect(name.endsWith(" copy")).toBe(true);
+  });
+
+  it("ignores a duplicate request for an overlay that is gone", async () => {
+    const backend = mockBackend();
+    expect(await useOverlaysStore.getState().duplicate(404)).toBeUndefined();
+    expect(backend.callsOf("overlay_create")).toEqual([]);
+  });
+
+  it("removes an overlay, and takes one that is already gone as removed", async () => {
+    const backend = mockBackend();
+    const store = useOverlaysStore.getState();
+    const overlay = await store.create({ target: { kind: "window", id: 101 } });
+    store.replaceAll([...backend.overlays(), makeOverlayInfo("Gone", 77)]);
+
+    expect(await store.remove(overlay.id)).toBe(true);
+    expect(backend.overlays()).toEqual([]);
+
+    expect(await store.remove(77)).toBe(true);
+    expect(useOverlaysStore.getState().overlays.map((entry) => entry.id)).not.toContain(77);
+    expect(useToastsStore.getState().toasts).toEqual([]);
+  });
+
+  it("says so when an overlay cannot be removed", async () => {
+    const backend = mockBackend();
+    const overlay = await useOverlaysStore
+      .getState()
+      .create({ target: { kind: "window", id: 101 } });
+    backend.failNext("overlay_close", { code: "internal", message: "The overlay is busy." });
+
+    expect(await useOverlaysStore.getState().remove(overlay.id)).toBe(false);
+    expect(useToastsStore.getState().toasts[0]).toMatchObject({
+      tone: "error",
+      description: "The overlay is busy.",
+    });
+  });
+});
+
+describe("layouts store", () => {
+  it("puts a new layout first, renames and removes it", () => {
+    const store = useLayoutsStore.getState();
+    store.save("Old", 1);
+    const id = store.save("New", 3);
+    expect(useLayoutsStore.getState().layouts.map((layout) => layout.name)).toEqual(["New", "Old"]);
+
+    store.rename(id, "Renamed");
+    expect(useLayoutsStore.getState().layouts[0]).toMatchObject({
+      name: "Renamed",
+      overlayCount: 3,
+    });
+
+    store.remove(id);
+    expect(useLayoutsStore.getState().layouts.map((layout) => layout.name)).toEqual(["Old"]);
+  });
+});
+
+describe("settings store", () => {
+  it("shows the stored settings once they are loaded", async () => {
+    mockBackend({ settings: { appearance: "dark", resolutionScalePercent: 50 } });
+
+    await useSettingsStore.getState().load();
+
+    expect(useSettingsStore.getState()).toMatchObject({
+      status: "ready",
+      settings: { ...DEFAULT_SETTINGS, appearance: "dark", resolutionScalePercent: 50 },
+    });
+  });
+
+  it("shows a change at once and saves only what changed", async () => {
+    const backend = mockBackend();
+    const release = backend.hold("settings_update");
+
+    const saving = useSettingsStore.getState().update({ adaptiveRefresh: false });
+    expect(useSettingsStore.getState().settings.adaptiveRefresh).toBe(false);
+    release();
+    await saving;
+
+    expect(backend.callsOf("settings_update")).toEqual([{ patch: { adaptiveRefresh: false } }]);
+    expect(backend.settings().adaptiveRefresh).toBe(false);
+    expect(localStorage.getItem("ulo.settings")).toBeNull();
+  });
+
+  it("goes back to the stored values and says so when saving fails", async () => {
+    const backend = mockBackend();
+    await useSettingsStore.getState().load();
+    backend.failNext("settings_update", { code: "storage", message: "disk full" });
+
+    await useSettingsStore.getState().update({ closeToTray: false });
+
+    expect(useSettingsStore.getState().settings.closeToTray).toBe(true);
+    expect(useToastsStore.getState().toasts[0]).toMatchObject({
+      tone: "error",
+      title: "The setting could not be saved",
+      description: "The change could not be saved to disk.",
+    });
+  });
+
+  it("lets only the newest answer decide what is shown", async () => {
+    const backend = mockBackend();
+    const release = backend.hold("settings_update");
+    const store = useSettingsStore.getState();
+
+    const first = store.update({ resolutionScalePercent: 50 });
+    const second = store.update({ resolutionScalePercent: 75 });
+    release();
+    await Promise.all([first, second]);
+
+    expect(useSettingsStore.getState().settings.resolutionScalePercent).toBe(75);
+  });
+
+  it("keeps the defaults and reports an error when the settings cannot be read", async () => {
+    const backend = mockBackend();
+    backend.failNext("settings_get", { code: "storage", message: "unreadable" });
+
+    await useSettingsStore.getState().load();
+    expect(useSettingsStore.getState()).toMatchObject({
+      status: "error",
+      settings: DEFAULT_SETTINGS,
+    });
+
+    await useSettingsStore.getState().load();
+    expect(useSettingsStore.getState().status).toBe("ready");
+  });
+
+  it("remembers only the appearance in the webview, for the first paint", async () => {
+    mockBackend();
+    await useSettingsStore.getState().update({ appearance: "dark" });
+    expect(localStorage.getItem(APPEARANCE_HINT_KEY)).toBe("dark");
+    expect(readAppearanceHint()).toBe("dark");
+
+    localStorage.setItem(APPEARANCE_HINT_KEY, "{not a choice");
+    expect(readAppearanceHint()).toBe("system");
+  });
+
+  it("resets through the native side", async () => {
+    const backend = mockBackend({ settings: { snapDistancePx: 40 } });
+    await useSettingsStore.getState().load();
+
+    await useSettingsStore.getState().reset();
+
+    expect(backend.callsOf("settings_reset")).toHaveLength(1);
+    expect(useSettingsStore.getState().settings).toEqual(DEFAULT_SETTINGS);
+  });
+});
+
+describe("capture store", () => {
+  it("lists the sources and reads the capture status with them", async () => {
+    mockBackend();
+    await useCaptureStore.getState().refreshSources();
+
+    const state = useCaptureStore.getState();
+    expect(state.sourcesState).toEqual({ status: "ready" });
+    expect(state.sources.windows).toHaveLength(3);
+    expect(state.status?.permission).toBe("granted");
+  });
+
+  it("keeps the reason when the list is refused", async () => {
+    mockBackend({ permission: "denied", appInfo: { platform: "macos" } });
+    await useCaptureStore.getState().refreshSources();
+
+    expect(useCaptureStore.getState().sourcesState).toMatchObject({
+      status: "error",
+      code: "permissionDenied",
+    });
+    expect(useCaptureStore.getState().status?.permission).toBe("denied");
+  });
+
+  it("lets a slow earlier answer not replace a newer list", async () => {
+    const backend = mockBackend();
+    const release = backend.hold("sources_list");
+    const first = useCaptureStore.getState().refreshSources();
+    const second = useCaptureStore.getState().refreshSources();
+    release();
+    await Promise.all([first, second]);
+    expect(useCaptureStore.getState().sourcesState).toEqual({ status: "ready" });
+  });
+
+  it("notes a permission that is still refused after asking", async () => {
+    mockBackend({ permission: "denied" });
+    await useCaptureStore.getState().requestPermission();
+    expect(useCaptureStore.getState().permissionRefused).toBe(true);
+  });
+
+  it("lists the sources after the permission was given", async () => {
+    mockBackend({ permission: "denied", permissionAfterRequest: "granted" });
+    await useCaptureStore.getState().requestPermission();
+    expect(useCaptureStore.getState()).toMatchObject({
+      permissionRefused: false,
+      sourcesState: { status: "ready" },
+    });
+  });
+});
+
+describe("storage store", () => {
+  it("records that a recovery was read", async () => {
+    const backend = mockBackend({
+      storage: { health: "recoveredFromCorruption", persistent: true },
+    });
+    await useStorageStore.getState().load();
+    expect(useStorageStore.getState().status?.health).toBe("recoveredFromCorruption");
+
+    await useStorageStore.getState().acknowledgeRecovery();
+
+    expect(backend.callsOf("storage_acknowledge_recovery")).toHaveLength(1);
+    expect(useStorageStore.getState().status).toEqual({ health: "ok", persistent: true });
+  });
+});
+
+describe("shortcuts store", () => {
+  it("gives every default action a different shortcut", () => {
+    const shortcuts = Object.values(defaultBindings());
+    expect(new Set(shortcuts).size).toBe(shortcuts.length);
+  });
+
+  it("finds the action that already uses a shortcut", () => {
+    const bindings = defaultBindings();
+    const taken = bindings.toggleAll ?? "";
+    expect(findConflict(bindings, taken, "newCapture")).toBe("toggleAll");
+    expect(findConflict(bindings, taken, "toggleAll")).toBeUndefined();
+    expect(findConflict(bindings, "Ctrl+F1", "newCapture")).toBeUndefined();
+  });
+
+  it("assigns, clears and resets", () => {
+    const store = useShortcutsStore.getState();
+    store.assign("newCapture", "Ctrl+F1");
+    store.assign("toggleAll", null);
+    expect(useShortcutsStore.getState().bindings).toMatchObject({
+      newCapture: "Ctrl+F1",
+      toggleAll: null,
+    });
+
+    store.resetAll();
+    expect(useShortcutsStore.getState().bindings).toEqual(defaultBindings());
+  });
+});
+
+describe("toasts store", () => {
+  it("keeps only the three newest messages", () => {
+    const { show } = useToastsStore.getState();
+    for (const title of ["one", "two", "three", "four"]) show({ title });
+    expect(useToastsStore.getState().toasts.map((toast) => toast.title)).toEqual([
+      "two",
+      "three",
+      "four",
+    ]);
+  });
+});
+
+describe("app info store", () => {
+  it("asks the native side once, however often it is loaded", async () => {
+    let calls = 0;
+    mockIPC(() => {
+      calls += 1;
+      return APP_INFO;
+    });
+
+    await Promise.all([useAppInfoStore.getState().load(), useAppInfoStore.getState().load()]);
+    await useAppInfoStore.getState().load();
+
+    expect(calls).toBe(1);
+    expect(useAppInfoStore.getState().state).toEqual({ status: "ready", info: APP_INFO });
+  });
+
+  it("keeps the native error message, and can retry", async () => {
+    mockIPC(() => {
+      throw { code: "storage", message: "Could not read the settings database." };
+    });
+    await useAppInfoStore.getState().load();
+    expect(useAppInfoStore.getState().state).toEqual({
+      status: "error",
+      message: "Could not read the settings database.",
+    });
+
+    mockIPC(() => APP_INFO);
+    await useAppInfoStore.getState().load();
+    expect(useAppInfoStore.getState().state.status).toBe("ready");
+  });
+});

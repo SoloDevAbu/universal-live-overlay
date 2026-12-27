@@ -2,7 +2,7 @@ import { fireEvent, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { useOverlaysStore } from "@/stores/overlays";
 import { defaultBindings, overlayActionId, useShortcutsStore } from "@/stores/shortcuts";
-import { makeOverlay, mockAppInfo, renderApp } from "@/test/render";
+import { makeOverlayInfo, mockAppInfo, renderApp } from "@/test/render";
 
 const bindings = () => useShortcutsStore.getState().bindings;
 
@@ -121,7 +121,7 @@ describe("Keyboard shortcuts", () => {
 
   it("gives each overlay its own shortcut row", async () => {
     mockAppInfo();
-    useOverlaysStore.setState({ overlays: [makeOverlay({ id: "a", name: "Tutorial video" })] });
+    useOverlaysStore.setState({ overlays: [{ ...makeOverlayInfo("Tutorial video"), id: 7 }] });
     const { user } = renderApp("/shortcuts");
 
     const list = screen.getByRole("list", { name: "Overlay shortcuts" });
@@ -132,7 +132,7 @@ describe("Keyboard shortcuts", () => {
     await user.keyboard("{Control>}{Alt>}1{/Alt}{/Control}");
     await user.click(screen.getByRole("button", { name: "Save" }));
 
-    expect(bindings()[overlayActionId("a")]).toBe("Ctrl+Alt+1");
+    expect(bindings()[overlayActionId("7")]).toBe("Ctrl+Alt+1");
   });
 
   it("resets everything after confirmation", async () => {

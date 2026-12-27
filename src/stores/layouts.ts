@@ -1,4 +1,4 @@
-/** Saved layouts. Local until the layouts commands exist (see stores/settings.ts for the pattern). */
+/** Saved layouts. Local until the layouts commands exist in Phase 8. */
 import { create } from "zustand";
 import type { Layout } from "@/ipc/models";
 

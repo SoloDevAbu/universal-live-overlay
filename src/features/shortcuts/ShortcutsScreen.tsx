@@ -10,7 +10,7 @@ import {
   Section,
   ShortcutKeys,
 } from "@/components/ui";
-import { useOverlaysStore } from "@/stores/overlays";
+import { useOverlayList } from "@/stores/overlays";
 import {
   EMERGENCY_ACTION_ID,
   GLOBAL_ACTIONS,
@@ -25,13 +25,13 @@ export function ShortcutsScreen() {
   const bindings = useShortcutsStore((store) => store.bindings);
   const assign = useShortcutsStore((store) => store.assign);
   const resetAll = useShortcutsStore((store) => store.resetAll);
-  const overlays = useOverlaysStore((store) => store.overlays);
+  const overlays = useOverlayList();
   const [editing, setEditing] = useState<ShortcutAction>();
   const [confirmingReset, setConfirmingReset] = useState(false);
 
   const overlayActions: ShortcutAction[] = overlays.map((overlay) => ({
-    id: overlayActionId(overlay.id),
-    label: overlay.name,
+    id: overlayActionId(String(overlay.id)),
+    label: overlay.config.name,
     description: "Hide or show this overlay.",
   }));
   const allActions = [...GLOBAL_ACTIONS, ...overlayActions];

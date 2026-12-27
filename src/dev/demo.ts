@@ -1,69 +1,68 @@
 /**
- * Sample data for working on the screens before the native engine exists.
- * Loaded only in development, by opening the app with "?demo" (see main.tsx),
- * so none of it is part of a release build.
+ * Lets the screens run in a plain browser: the commands are answered from
+ * memory, with a few overlays and layouts already there. Loaded only in
+ * development, by opening the app with "?demo" (see main.tsx), so none of it
+ * is part of a release build. Add "&platform=macos", "&permission=denied" or
+ * "&storage=recoveredFromCorruption" to see those states.
  */
+import { invoke } from "@tauri-apps/api/core";
+import type { AppInfo, PermissionState, StorageStatus } from "@/ipc/commands";
 import { useLayoutsStore } from "@/stores/layouts";
-import { useOverlaysStore } from "@/stores/overlays";
-import { useSourcesStore } from "@/stores/sources";
+import { installFakeBackend, SAMPLE_SOURCES } from "./fakeBackend";
 
 export function loadDemoData(): void {
-  useOverlaysStore.getState().replaceAll([
-    {
-      id: "demo-1",
-      name: "Tutorial video",
-      sourceKind: "window",
-      sourceLabel: "Browser",
-      state: "live",
-      opacity: 100,
-      clickThrough: false,
-      alwaysOnTop: true,
-      refreshRate: "fps30",
-    },
-    {
-      id: "demo-2",
-      name: "Build output",
-      sourceKind: "region",
-      sourceLabel: "Display 2, 960 × 320",
-      state: "live",
-      opacity: 80,
-      clickThrough: true,
-      alwaysOnTop: true,
-      refreshRate: "fps15",
-    },
-    {
-      id: "demo-3",
-      name: "Design reference",
-      sourceKind: "window",
-      sourceLabel: "Image viewer",
-      state: "frozen",
-      opacity: 100,
-      clickThrough: false,
-      alwaysOnTop: true,
-      refreshRate: "fps30",
-    },
-    {
-      id: "demo-4",
-      name: "Stock chart",
-      sourceKind: "monitor",
-      sourceLabel: "Display 2",
-      state: "sourceLost",
-      opacity: 90,
-      clickThrough: false,
-      alwaysOnTop: false,
-      refreshRate: "fps60",
-    },
-  ]);
+  const params = new URLSearchParams(window.location.search);
+  const platform = (params.get("platform") ?? "windows") as AppInfo["platform"];
+  const permission = (params.get("permission") ?? "granted") as PermissionState;
+  const health = (params.get("storage") ?? "ok") as StorageStatus["health"];
+  const empty = params.has("empty");
+
+  const backend = installFakeBackend({
+    appInfo: { platform, arch: platform === "macos" ? "aarch64" : "x86_64" },
+    permission,
+    capture: { canExcludeFromCapture: platform !== "macos" },
+    storage: { health, persistent: !health.startsWith("temporary") },
+    sources: empty ? { monitors: SAMPLE_SOURCES.monitors, windows: [] } : SAMPLE_SOURCES,
+  });
+  if (empty) return;
+
+  // Created through the stand-in's own commands, so they behave like any overlay.
+  void (async () => {
+    await invoke("overlay_create", {
+      request: { target: { kind: "window", id: 101 }, name: "Tutorial video" },
+    });
+    await invoke("overlay_create", {
+      request: {
+        target: { kind: "monitor", id: 2 },
+        crop: { x: 0, y: 760, width: 960, height: 320 },
+        name: "Build output",
+        opacityPercent: 80,
+        clickThrough: true,
+        refreshRate: "fps15",
+      },
+    });
+    await invoke("overlay_create", {
+      request: { target: { kind: "window", id: 103 }, name: "Design reference" },
+    });
+    await invoke("overlay_update", { id: 3, patch: { frozen: true } });
+    await invoke("overlay_create", {
+      request: {
+        target: { kind: "monitor", id: 2 },
+        name: "Stock chart",
+        opacityPercent: 90,
+        alwaysOnTop: false,
+        refreshRate: "fps60",
+      },
+    });
+    await backend.loseSource(4);
+    backend.calls.length = 0;
+  })().catch(() => {
+    // With the permission refused there are simply no overlays.
+  });
+
   useLayoutsStore.getState().replaceAll([
     { id: "layout-1", name: "Coding", overlayCount: 2, updatedAt: "2026-12-20T09:30:00Z" },
     { id: "layout-2", name: "Trading desk", overlayCount: 4, updatedAt: "2026-12-12T16:05:00Z" },
     { id: "layout-3", name: "Design review", overlayCount: 1, updatedAt: "2026-11-28T11:45:00Z" },
-  ]);
-  useSourcesStore.getState().replaceAll([
-    { id: "w1", kind: "window", label: "Project notes", detail: "Text editor" },
-    { id: "w2", kind: "window", label: "Quarterly report.pdf", detail: "PDF reader" },
-    { id: "w3", kind: "window", label: "Terminal", detail: "Terminal" },
-    { id: "m1", kind: "monitor", label: "Display 1", detail: "2560 × 1440, main" },
-    { id: "m2", kind: "monitor", label: "Display 2", detail: "1920 × 1080" },
   ]);
 }

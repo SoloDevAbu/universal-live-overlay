@@ -11,10 +11,10 @@ if (!root) {
 }
 
 // Before the first paint, so a saved light or dark choice never flashes the other one.
-applyTheme(useSettingsStore.getState().settings.theme);
+applyTheme(useSettingsStore.getState().settings.appearance);
 
 async function start(container: HTMLElement) {
-  // Development only: "?demo" fills the stores with sample data to work on the screens.
+  // Development only: "?demo" answers the commands from memory, to work on the screens in a browser.
   if (import.meta.env.DEV && new URLSearchParams(window.location.search).has("demo")) {
     const { loadDemoData } = await import("./dev/demo");
     loadDemoData();
