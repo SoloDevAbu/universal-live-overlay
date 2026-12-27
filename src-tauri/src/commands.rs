@@ -9,10 +9,14 @@ use ulo_core::engine::{
     CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState, SourceList,
 };
 use ulo_core::ipc::{AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, StorageStatus};
+use ulo_core::shortcuts::{Accelerator, ShortcutAction, ShortcutInfo};
 use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Storage, StorageError};
 
+use crate::actions::{ActionQueue, Job};
 use crate::overlays::OverlayService;
+use crate::shortcuts::ShortcutService;
+use crate::startup::AutoLaunch;
 use crate::state::AppState;
 
 /// The engine as commands receive it.
@@ -81,25 +85,61 @@ pub fn settings_get(state: State<'_, AppState>) -> CommandResult<Settings> {
 pub fn settings_update(
     state: State<'_, AppState>,
     host: Host<'_>,
+    auto_launch: State<'_, Arc<dyn AutoLaunch>>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
-    let settings = state
-        .storage()
-        .settings()
-        .update(&patch)
-        .map_err(storage_error)?;
-    host.apply_settings(&settings);
-    Ok(settings)
+    change_settings(&state, &host, auto_launch.as_ref(), |storage| {
+        storage.settings().update(&patch)
+    })
 }
 
 /// Puts every setting back to its default and returns the defaults.
 #[tauri::command(async)]
-pub fn settings_reset(state: State<'_, AppState>, host: Host<'_>) -> CommandResult<Settings> {
+pub fn settings_reset(
+    state: State<'_, AppState>,
+    host: Host<'_>,
+    auto_launch: State<'_, Arc<dyn AutoLaunch>>,
+) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
-    let settings = state.storage().settings().reset().map_err(storage_error)?;
+    change_settings(&state, &host, auto_launch.as_ref(), |storage| {
+        storage.settings().reset()
+    })
+}
+
+/// Saves changed settings and applies them where they take effect outside
+/// the database: the capture engine and the system's startup entry. The
+/// caller holds `AppState::settings_order`.
+fn change_settings(
+    state: &AppState,
+    host: &Arc<dyn OverlayService>,
+    auto_launch: &dyn AutoLaunch,
+    change: impl FnOnce(&Storage) -> Result<Settings, StorageError>,
+) -> CommandResult<Settings> {
+    let (before, settings) = {
+        let storage = state.storage();
+        let before = storage.settings().load().map_err(storage_error)?;
+        (before, change(&storage).map_err(storage_error)?)
+    };
     host.apply_settings(&settings);
-    Ok(settings)
+    if settings.launch_at_startup == before.launch_at_startup
+        || auto_launch.set(settings.launch_at_startup).is_ok()
+    {
+        return Ok(settings);
+    }
+    // The system refused. The switch must not show something that is not
+    // true, so it goes back; everything else in the change stays.
+    let undo = SettingsPatch {
+        launch_at_startup: Some(before.launch_at_startup),
+        ..Default::default()
+    };
+    if let Err(error) = state.storage().settings().update(&undo) {
+        tracing::error!(error = %error.log_safe(), "could not undo the startup setting");
+    }
+    Err(CommandError::new(
+        ErrorCode::Internal,
+        "The system did not let the app change whether it starts at sign-in.",
+    ))
 }
 
 // Everything below reaches the capture engine. These commands are `async` so
@@ -149,6 +189,84 @@ pub fn overlay_update(
 #[tauri::command(async)]
 pub fn overlay_close(host: Host<'_>, id: OverlayId) -> CommandResult<()> {
     host.close(id)
+}
+
+/// Emergency recovery, for a button in the interface: turns click-through
+/// off everywhere and hides every overlay. The same action as the emergency
+/// shortcut and the tray item, which do not need the interface. Returns at
+/// once; the result arrives with the "overlays changed" event.
+#[tauri::command]
+pub fn overlays_emergency_recover(actions: State<'_, ActionQueue>) {
+    actions.send(Job::Run {
+        action: ShortcutAction::Emergency,
+        pointer: None,
+    });
+}
+
+// The shortcut commands register with the system, which waits for the main
+// thread, so they are `async` like the engine's.
+
+type Shortcuts<'a> = State<'a, Arc<ShortcutService>>;
+
+/// Reads the name of an action. An overlay's action only exists while the
+/// overlay does.
+fn shortcut_action(host: &Arc<dyn OverlayService>, id: &str) -> CommandResult<ShortcutAction> {
+    let action = ShortcutAction::from_id(id).ok_or_else(|| {
+        CommandError::new(ErrorCode::InvalidInput, "There is no such shortcut action.")
+    })?;
+    if let ShortcutAction::ToggleOverlay(overlay) = action
+        && !host.overlays().iter().any(|info| info.id == overlay)
+    {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            "This overlay no longer exists.",
+        ));
+    }
+    Ok(action)
+}
+
+/// Every action with its shortcut and whether the system accepted it.
+#[tauri::command(async)]
+pub fn shortcuts_list(shortcuts: Shortcuts<'_>) -> Vec<ShortcutInfo> {
+    shortcuts.list()
+}
+
+/// Gives `action` the combination `accelerator`, or no shortcut with
+/// `null`. When another action has the combination, `takeOver` moves it
+/// here; without it the command fails with `shortcutTaken`. Fails with
+/// `shortcutUnavailable` when the system refuses the combination. Returns
+/// every shortcut; nothing is changed on failure.
+#[tauri::command(async)]
+pub fn shortcut_set(
+    shortcuts: Shortcuts<'_>,
+    host: Host<'_>,
+    action: String,
+    accelerator: Option<String>,
+    take_over: Option<bool>,
+) -> CommandResult<Vec<ShortcutInfo>> {
+    let action = shortcut_action(&host, &action)?;
+    let accelerator = accelerator
+        .map(|text| text.parse::<Accelerator>())
+        .transpose()
+        .map_err(|error| CommandError::new(ErrorCode::InvalidInput, error.to_string()))?;
+    shortcuts.set(action, accelerator, take_over.unwrap_or(false))
+}
+
+/// Puts one action back to its default shortcut. An overlay has none.
+#[tauri::command(async)]
+pub fn shortcut_reset(
+    shortcuts: Shortcuts<'_>,
+    host: Host<'_>,
+    action: String,
+) -> CommandResult<Vec<ShortcutInfo>> {
+    shortcuts.reset(shortcut_action(&host, &action)?)
+}
+
+/// Puts every action back to its default and removes the shortcuts of
+/// single overlays.
+#[tauri::command(async)]
+pub fn shortcuts_reset_all(shortcuts: Shortcuts<'_>) -> CommandResult<Vec<ShortcutInfo>> {
+    shortcuts.reset_all()
 }
 
 #[cfg(test)]

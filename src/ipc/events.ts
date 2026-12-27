@@ -10,11 +10,16 @@
  */
 import { listen } from "@tauri-apps/api/event";
 import type { OverlayInfo } from "./bindings/OverlayInfo";
+import type { ShortcutInfo } from "./bindings/ShortcutInfo";
 
 /** Every event the frontend may receive, with its payload type. */
 export interface IpcEventMap {
   /** The full list of overlays, sent after any overlay is created, changed or closed. */
   "overlays:changed": OverlayInfo[];
+  /** Every shortcut, sent after any of them was changed, reset or dropped with its overlay. */
+  "shortcuts:changed": ShortcutInfo[];
+  /** The path of a screen to open, such as "/capture". Sent by the tray menu and shortcuts. */
+  "app:navigate": string;
 }
 
 export type IpcEventName = keyof IpcEventMap;

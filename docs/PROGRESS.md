@@ -2,6 +2,50 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 7: Shortcuts, tray, emergency recovery, startup (done)
+
+**Delivered**
+- Global shortcuts through the global-shortcut plugin: emergency recovery, hide or show all,
+  new capture, click-through and freeze for the overlay under the pointer, and one optional
+  shortcut per overlay. Commands `shortcuts_list`, `shortcut_set`, `shortcut_reset`,
+  `shortcuts_reset_all`, event `shortcuts:changed`, and the Shortcuts screen on top of them.
+- Final spelling and defaults (see ARCHITECTURE.md, "Shortcuts, tray and startup"):
+  Ctrl+Alt+Shift with Backspace, H, N, T, F.
+- Emergency recovery as one engine-level step, from the shortcut, the tray and the command
+  `overlays_emergency_recover`. It does not need the webview.
+- Tray icon with Open, New capture, Hide or show all, Emergency recovery, Quit.
+- Single-instance guard, launch at startup, start minimized, close to tray, clean quit.
+- Tests: spelling and conflict rules (`ulo-core`), the service against a fake hotkey table,
+  the actions against the fake backend (after emergency no window is visible or
+  click-through, also when the backend fails), IPC tests for every new command, screen tests
+  against a mocked native side.
+
+**Not verified here, for Phases 12 and 13 (real hardware)**
+- The tray icon, the single-instance guard, closing to the tray, and the startup entry were
+  only run through stand-ins in tests; CI has no desktop session to click in. On Linux the
+  real hotkey path was run by hand (a key press shows the hidden window).
+- "Under the pointer" uses Tauri's pointer position as desktop pixels. On macOS with displays
+  of different scaling that conversion uses the main display's scale and may be off.
+- Whether Command+Q on macOS passes through `RunEvent::ExitRequested` (overlays closed first)
+  or ends the process directly.
+- macOS has no Insert key and may refuse F21 to F24; such a combination is reported as
+  `shortcutUnavailable` when it is saved.
+
+**For later phases**
+- Phase 6 and later: `emergencyRecover()` in `src/ipc/commands.ts` is there for a button.
+  `ShortcutInfo.status` `unavailable` means another program holds the keys.
+- Phase 8: an overlay's shortcut is tied to its `OverlayId` and is dropped at every start. To
+  keep it across restarts, a restored overlay needs its shortcut stored with its layout or
+  configuration and set again with `ShortcutService::set` after the overlay exists. Restoring a
+  layout at startup must respect `--autostart` the same way the window does.
+- Phase 9: custom global shortcuts are a Pro feature in the pricing table; nothing limits them
+  yet. The emergency shortcut must stay free and changeable.
+- Phase 11: `Job::Quit` is the only clean way to end the process (it closes captures first);
+  an update that restarts the app should go through it.
+- Phase 12: logging has no subscriber yet, so the warnings here go nowhere.
+- Any new tray or shortcut action: add a `ShortcutAction`, handle it in `actions.rs`, never
+  call the engine from the handler.
+
 ## Phase 4W: Windows capture engine (done)
 
 - `ulo_platform_windows::WindowsBackend` implements the Phase 4C contract, and

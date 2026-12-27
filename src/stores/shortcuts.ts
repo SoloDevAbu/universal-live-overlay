@@ -1,5 +1,20 @@
-/** Keyboard shortcut assignments. Local until the shortcut commands exist. */
+/**
+ * Keyboard shortcut assignments.
+ *
+ * The native side owns them: it stores the choices, registers them with the
+ * system and decides conflicts. This store holds a copy for the screen and
+ * passes changes on. Outside the desktop app (a browser during development)
+ * there is nothing to pass them to, so they change the copy only.
+ */
 import { create } from "zustand";
+import {
+  listShortcuts,
+  resetAllShortcuts,
+  type ShortcutInfo,
+  type ShortcutStatus,
+  setShortcut,
+} from "@/ipc/commands";
+import { onIpcEvent } from "@/ipc/events";
 import type { Shortcut } from "@/lib/shortcut";
 
 export interface ShortcutAction {
@@ -44,6 +59,10 @@ export function overlayActionId(overlayId: string): string {
   return `overlay:${overlayId}:toggle`;
 }
 
+/**
+ * The built-in shortcuts, as `ulo_core::shortcuts` defines them. Shown until
+ * the native side has answered, and used on their own outside the desktop app.
+ */
 export function defaultBindings(): Record<string, Shortcut | null> {
   // Ctrl+Alt+Shift (Control+Option+Shift on macOS) is rarely taken by other apps.
   const base = "Ctrl+Alt+Shift";
@@ -59,15 +78,83 @@ export function defaultBindings(): Record<string, Shortcut | null> {
 interface ShortcutsStore {
   /** Action id to shortcut. Null or missing means no shortcut is assigned. */
   bindings: Record<string, Shortcut | null>;
-  assign: (actionId: string, shortcut: Shortcut | null) => void;
-  resetAll: () => void;
+  /**
+   * Action id to whether its shortcut works. "unavailable" means the system
+   * refused it, usually because another program uses it. Empty until the
+   * native side has answered.
+   */
+  statuses: Record<string, ShortcutStatus>;
+  /** Takes over the list the native side sent. */
+  replaceAll: (shortcuts: ShortcutInfo[]) => void;
+  /**
+   * Asks for the current list and follows later changes. Returns a function
+   * that stops following. Does nothing outside the desktop app.
+   */
+  follow: () => () => void;
+  /**
+   * Gives an action a shortcut, or none with null. With `takeOver`, another
+   * action that has the shortcut loses it. Rejects with a `CommandError`
+   * and changes nothing when the native side refuses.
+   */
+  assign: (actionId: string, shortcut: Shortcut | null, takeOver?: boolean) => Promise<void>;
+  resetAll: () => Promise<void>;
 }
 
-export const useShortcutsStore = create<ShortcutsStore>()((set) => ({
+/** False in a plain browser (frontend development) and in tests without a mocked IPC. */
+function hasNativeSide(): boolean {
+  return "__TAURI_INTERNALS__" in window;
+}
+
+export const useShortcutsStore = create<ShortcutsStore>()((set, get) => ({
   bindings: defaultBindings(),
-  assign: (actionId, shortcut) =>
-    set((state) => ({ bindings: { ...state.bindings, [actionId]: shortcut } })),
-  resetAll: () => set({ bindings: defaultBindings() }),
+  statuses: {},
+  replaceAll: (shortcuts) =>
+    set({
+      bindings: Object.fromEntries(shortcuts.map((info) => [info.action, info.accelerator])),
+      statuses: Object.fromEntries(shortcuts.map((info) => [info.action, info.status])),
+    }),
+  follow: () => {
+    if (!hasNativeSide()) return () => {};
+    // An event that arrives before the answer is newer than it and wins.
+    let current = true;
+    let heardEvent = false;
+    const stopListening = onIpcEvent("shortcuts:changed", (shortcuts) => {
+      heardEvent = true;
+      get().replaceAll(shortcuts);
+    });
+    listShortcuts().then(
+      (shortcuts) => {
+        if (current && !heardEvent) get().replaceAll(shortcuts);
+      },
+      () => {
+        // The defaults stay on screen; a change will report the real problem.
+      },
+    );
+    return () => {
+      current = false;
+      stopListening();
+    };
+  },
+  assign: async (actionId, shortcut, takeOver = false) => {
+    if (hasNativeSide()) {
+      get().replaceAll(await setShortcut(actionId, shortcut, takeOver));
+      return;
+    }
+    set((state) => {
+      const bindings = { ...state.bindings };
+      const holder = shortcut ? findConflict(bindings, shortcut, actionId) : undefined;
+      if (holder && takeOver) bindings[holder] = null;
+      bindings[actionId] = shortcut;
+      return { bindings };
+    });
+  },
+  resetAll: async () => {
+    if (hasNativeSide()) {
+      get().replaceAll(await resetAllShortcuts());
+      return;
+    }
+    set({ bindings: defaultBindings(), statuses: {} });
+  },
 }));
 
 /** The action that already uses `shortcut`, other than `exceptActionId`. */

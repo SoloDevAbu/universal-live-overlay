@@ -416,3 +416,50 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   `simulate_device_loss` runs the same path in tests.
 - **Diagnostics.** `stats`, `probe` (the window as the system has it), `read_back` (the last
   presented picture) and `record_presentations` exist for tests and benchmarks only.
+
+## Shortcuts, tray and startup (Phase 7)
+
+```text
+ key press (plugin, main thread) ─┐
+ tray menu item (main thread) ────┼─► ActionQueue ─► "ulo-actions" thread ─► OverlayService
+ overlays_emergency_recover ──────┘        (never blocks)                    ShortcutService, Shell
+```
+
+- **Where things are.** `ulo_core::shortcuts` holds everything that needs no system: the
+  spelling of a combination (`Accelerator`), the actions and their defaults, and `ShortcutMap`,
+  the one place that decides conflicts. `src-tauri/src/shortcuts.rs` applies its decisions to
+  the database and the system; `actions.rs` runs the actions; `startup.rs` holds the startup
+  rules; `desktop.rs` is the real desktop behind them (plugins, tray, window). Tests replace
+  `desktop.rs` with stand-ins through three traits: `HotkeyRegistrar`, `AutoLaunch`, `Shell`.
+- **Spelling.** Modifiers in the order `Ctrl`, `Alt`, `Shift`, `Meta`, then one key, joined by
+  `+`: `Ctrl+Alt+Shift+H`. `Meta` is the Windows key or Command; `Ctrl` is Control on both
+  systems. Keys are named by physical position. A key other than F1 to F24 needs Ctrl, Alt or
+  Meta. `src/lib/shortcut.ts` writes the same spelling; the native side accepts other
+  spellings and answers in this one.
+- **Defaults.** Ctrl+Alt+Shift with Backspace (emergency recovery), H (hide or show all), N
+  (new capture), T (click-through under the pointer), F (freeze under the pointer). Pinned by
+  tests on both sides. Only the user's changes are stored; an overlay's own shortcut
+  (`overlay:<id>:toggle`) has no default and is dropped when the overlay closes and at every
+  start, because overlay ids are not kept across restarts.
+- **The emergency shortcut** can be changed, never removed, and no other action can take its
+  combination. When the system refuses it (another program has it) it is listed as
+  `unavailable`, and the tray item does the same job.
+- **Emergency recovery** is `OverlayService::emergency`: under one engine lock, every overlay
+  gets click-through off and hidden; an overlay that cannot be changed is closed. It runs on
+  the actions thread and needs neither the webview nor the database.
+- **Threads.** Shortcut and tray handlers run on the main thread and only put a `Job` into the
+  `ActionQueue`. Registering a combination waits for the main thread, so the shortcut commands
+  are `#[tauri::command(async)]`, and the main thread never takes `ShortcutService`'s lock:
+  the key handler finds the combination in `desktop::HotkeyTable`, and the actions thread asks
+  the service which action it means.
+- **A change of a shortcut** happens in this order, so a failure leaves everything as it was:
+  register the new combination, store, release the old one.
+- **Closing and quitting.** The main window is created hidden and shown in `setup`, unless the
+  system started the app (`--autostart`) and "start minimized" is on. Closing it hides it when
+  "close to tray" is on and the tray icon exists; otherwise it quits. Quitting always goes
+  through `Job::Quit`: the actions thread closes every overlay (`OverlayService::shutdown`),
+  then exits. A watchdog ends the process after eight seconds if that hangs.
+- **Launch at startup.** `settings_update` and `settings_reset` change the system's entry when
+  `launchAtStartup` changes, and put the setting back when the system refuses. At start the
+  entry is made to match the setting.
+

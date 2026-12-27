@@ -9,8 +9,14 @@ export interface ShortcutRecorderDialogProps {
   /** Every action that can hold a shortcut, to name the one a conflict is with. */
   actions: readonly ShortcutAction[];
   bindings: Record<string, Shortcut | null>;
-  /** `replacedActionId` is the action that loses this shortcut, if another one had it. */
-  onSave: (shortcut: Shortcut, replacedActionId: string | undefined) => void;
+  /**
+   * `replacedActionId` is the action that loses this shortcut, if another one
+   * had it. The dialog closes when the promise resolves and stays open with
+   * the reason when it rejects.
+   */
+  onSave: (shortcut: Shortcut, replacedActionId: string | undefined) => Promise<void>;
+  /** The text to show for a rejected save. */
+  failureMessage: (error: unknown) => string;
   onClose: () => void;
 }
 
@@ -23,9 +29,13 @@ export function ShortcutRecorderDialog({
   actions,
   bindings,
   onSave,
+  failureMessage,
   onClose,
 }: ShortcutRecorderDialogProps) {
   const [recorded, setRecorded] = useState<Shortcut>();
+  const [saving, setSaving] = useState(false);
+  /** Why the last save was refused, until other keys are pressed. */
+  const [failure, setFailure] = useState<string>();
 
   const conflictId = recorded ? findConflict(bindings, recorded, action.id) : undefined;
   const conflictLabel = actions.find((candidate) => candidate.id === conflictId)?.label;
@@ -36,11 +46,29 @@ export function ShortcutRecorderDialog({
     if (event.key === "Tab" || event.key === "Escape") return;
     event.preventDefault();
     const shortcut = shortcutFromEvent(event.nativeEvent);
-    if (shortcut) setRecorded(shortcut);
+    if (shortcut) {
+      setRecorded(shortcut);
+      setFailure(undefined);
+    }
+  }
+
+  async function save() {
+    if (!recorded || blocked || saving) return;
+    setSaving(true);
+    try {
+      await onSave(recorded, conflictId);
+      onClose();
+    } catch (error) {
+      // The system or the app refused these keys: stay open for another try.
+      setFailure(failureMessage(error));
+      setSaving(false);
+    }
   }
 
   let status = "Use at least Ctrl, Alt or the system key with another key.";
-  if (recorded && blocked) {
+  if (failure) {
+    status = failure;
+  } else if (recorded && blocked) {
     status = "That shortcut belongs to Emergency recovery. Choose another one.";
   } else if (recorded && conflictId) {
     status = conflictLabel
@@ -63,12 +91,8 @@ export function ShortcutRecorderDialog({
           <Button onClick={onClose}>Cancel</Button>
           <Button
             variant="primary"
-            disabled={!recorded || blocked}
-            onClick={() => {
-              if (!recorded || blocked) return;
-              onSave(recorded, conflictId);
-              onClose();
-            }}
+            disabled={!recorded || blocked || saving}
+            onClick={() => void save()}
           >
             Save
           </Button>
@@ -94,7 +118,7 @@ export function ShortcutRecorderDialog({
       <p
         id="shortcut-recorder-status"
         aria-live="polite"
-        className={blocked ? "mt-2 text-danger text-xs" : "mt-2 text-muted text-xs"}
+        className={blocked || failure ? "mt-2 text-danger text-xs" : "mt-2 text-muted text-xs"}
       >
         {status}
       </p>

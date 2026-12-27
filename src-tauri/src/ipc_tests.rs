@@ -86,6 +86,16 @@ impl TestApp {
             .unwrap_or_else(|error| panic!("{cmd} failed: {error}"))
     }
 
+    /// Payloads of `event` from now on, in order.
+    fn listen(&self, event: &str) -> Receiver<Value> {
+        let (sender, received) = channel();
+        self._app.listen(event, move |event| {
+            let payload = serde_json::from_str(event.payload()).expect("event payload is JSON");
+            let _ = sender.send(payload);
+        });
+        received
+    }
+
     fn next_announcement(&self) -> Value {
         self.announced
             .recv_timeout(Duration::from_secs(10))
@@ -250,4 +260,247 @@ fn an_overlay_can_be_created_changed_and_closed_through_ipc() {
             .expect_err("already closed")["code"],
         "notFound"
     );
+}
+
+// Phase 7: shortcuts, emergency recovery and the startup entry.
+
+fn shortcut<'a>(list: &'a Value, action: &str) -> &'a Value {
+    list.as_array()
+        .expect("a list of shortcuts")
+        .iter()
+        .find(|info| info["action"] == action)
+        .unwrap_or_else(|| panic!("{action} is listed"))
+}
+
+#[test]
+fn the_shortcuts_have_the_shape_the_frontend_expects() {
+    let app = TestApp::start("shortcuts-shape");
+    let list = app.ok("shortcuts_list", json!({}));
+    assert_eq!(
+        list,
+        json!([
+            {
+                "action": "emergency",
+                "accelerator": "Ctrl+Alt+Shift+Backspace",
+                "defaultAccelerator": "Ctrl+Alt+Shift+Backspace",
+                "status": "active",
+            },
+            {
+                "action": "toggleAll",
+                "accelerator": "Ctrl+Alt+Shift+H",
+                "defaultAccelerator": "Ctrl+Alt+Shift+H",
+                "status": "active",
+            },
+            {
+                "action": "newCapture",
+                "accelerator": "Ctrl+Alt+Shift+N",
+                "defaultAccelerator": "Ctrl+Alt+Shift+N",
+                "status": "active",
+            },
+            {
+                "action": "toggleClickThrough",
+                "accelerator": "Ctrl+Alt+Shift+T",
+                "defaultAccelerator": "Ctrl+Alt+Shift+T",
+                "status": "active",
+            },
+            {
+                "action": "toggleFreeze",
+                "accelerator": "Ctrl+Alt+Shift+F",
+                "defaultAccelerator": "Ctrl+Alt+Shift+F",
+                "status": "active",
+            },
+        ])
+    );
+}
+
+#[test]
+fn a_shortcut_can_be_changed_taken_over_turned_off_and_reset_through_ipc() {
+    use crate::shortcuts::testing::FakeHotkeys;
+    use tauri::Manager;
+
+    let app = TestApp::start("shortcuts-change");
+    let changes = app.listen(ulo_core::shortcuts::SHORTCUTS_CHANGED_EVENT);
+    let hotkeys = app._app.state::<FakeHotkeys>().inner().clone();
+
+    // Any spelling is accepted and answered in the canonical one.
+    let list = app.ok(
+        "shortcut_set",
+        json!({ "action": "toggleAll", "accelerator": "shift+ctrl+f9" }),
+    );
+    assert_eq!(shortcut(&list, "toggleAll")["accelerator"], "Ctrl+Shift+F9");
+    assert_eq!(
+        changes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("event"),
+        list
+    );
+    assert!(hotkeys.registered().contains(&"Ctrl+Shift+F9".to_owned()));
+
+    let error = app
+        .invoke(
+            "shortcut_set",
+            json!({ "action": "newCapture", "accelerator": "Ctrl+Shift+F9" }),
+        )
+        .expect_err("taken");
+    assert_eq!(error["code"], "shortcutTaken");
+    let list = app.ok(
+        "shortcut_set",
+        json!({ "action": "newCapture", "accelerator": "Ctrl+Shift+F9", "takeOver": true }),
+    );
+    assert_eq!(shortcut(&list, "toggleAll")["accelerator"], Value::Null);
+    assert_eq!(shortcut(&list, "toggleAll")["status"], "off");
+
+    let list = app.ok(
+        "shortcut_set",
+        json!({ "action": "toggleFreeze", "accelerator": null }),
+    );
+    assert_eq!(shortcut(&list, "toggleFreeze")["status"], "off");
+
+    hotkeys.refuse("Ctrl+Alt+Delete");
+    let error = app
+        .invoke(
+            "shortcut_set",
+            json!({ "action": "toggleFreeze", "accelerator": "Ctrl+Alt+Delete" }),
+        )
+        .expect_err("refused by the system");
+    assert_eq!(error["code"], "shortcutUnavailable");
+
+    let list = app.ok("shortcut_reset", json!({ "action": "toggleFreeze" }));
+    assert_eq!(
+        shortcut(&list, "toggleFreeze")["accelerator"],
+        "Ctrl+Alt+Shift+F"
+    );
+    let list = app.ok("shortcuts_reset_all", json!({}));
+    for info in list.as_array().expect("list") {
+        assert_eq!(info["accelerator"], info["defaultAccelerator"]);
+        assert_eq!(info["status"], "active");
+    }
+}
+
+#[test]
+fn shortcut_commands_reject_what_they_cannot_use() {
+    let app = TestApp::start("shortcuts-errors");
+    let set = |action: &str, accelerator: Value| {
+        app.invoke(
+            "shortcut_set",
+            json!({ "action": action, "accelerator": accelerator, "takeOver": true }),
+        )
+        .expect_err("rejected")
+    };
+    assert_eq!(set("noSuchAction", json!("F9"))["code"], "invalidInput");
+    assert_eq!(set("toggleAll", json!("Shift+H"))["code"], "invalidInput");
+    assert_eq!(
+        set("toggleAll", json!("Ctrl+Escape"))["code"],
+        "invalidInput"
+    );
+    assert_eq!(set("emergency", Value::Null)["code"], "invalidInput");
+    assert_eq!(
+        set("toggleAll", json!("Ctrl+Alt+Shift+Backspace"))["code"],
+        "shortcutTaken"
+    );
+    assert_eq!(set("overlay:7:toggle", json!("Alt+7"))["code"], "notFound");
+    let error = app
+        .invoke("shortcut_reset", json!({ "action": "overlay:7:toggle" }))
+        .expect_err("unknown overlay");
+    assert_eq!(error["code"], "notFound");
+    assert_eq!(
+        app.ok("shortcuts_list", json!({})).as_array().map(Vec::len),
+        Some(5),
+        "nothing was changed"
+    );
+}
+
+#[test]
+fn an_overlay_shortcut_lives_as_long_as_its_overlay() {
+    let app = TestApp::start("shortcuts-overlay");
+    let changes = app.listen(ulo_core::shortcuts::SHORTCUTS_CHANGED_EVENT);
+    let overlay = app.ok(
+        "overlay_create",
+        json!({ "request": { "target": { "kind": "window", "id": 101 } } }),
+    );
+    let id = overlay["id"].as_u64().expect("id");
+    let action = format!("overlay:{id}:toggle");
+
+    let list = app.ok(
+        "shortcut_set",
+        json!({ "action": action, "accelerator": "Alt+1" }),
+    );
+    assert_eq!(shortcut(&list, &action)["accelerator"], "Alt+1");
+    assert_eq!(shortcut(&list, &action)["defaultAccelerator"], Value::Null);
+    changes.recv_timeout(Duration::from_secs(10)).expect("set");
+
+    app.ok("overlay_close", json!({ "id": id }));
+    let list = changes
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the shortcut is dropped when its overlay closes");
+    assert_eq!(list.as_array().map(Vec::len), Some(5));
+}
+
+#[test]
+fn emergency_recovery_through_ipc_hides_everything_and_ends_click_through() {
+    let app = TestApp::start("emergency");
+    for target in [101, 103] {
+        app.ok(
+            "overlay_create",
+            json!({ "request": {
+                "target": { "kind": "window", "id": target },
+                "clickThrough": true,
+            } }),
+        );
+        app.next_announcement();
+    }
+    app.ok("overlays_emergency_recover", json!({}));
+    let overlays = app.next_announcement();
+    let overlays = overlays.as_array().expect("overlays");
+    assert_eq!(overlays.len(), 2);
+    for overlay in overlays {
+        assert_eq!(overlay["config"]["visible"], false);
+        assert_eq!(overlay["config"]["clickThrough"], false);
+        assert_eq!(overlay["state"], "hidden");
+    }
+}
+
+#[test]
+fn the_startup_setting_changes_the_systems_entry_or_is_not_saved() {
+    use std::sync::atomic::Ordering;
+
+    use crate::startup::testing::FakeAutoLaunch;
+    use tauri::Manager;
+
+    let app = TestApp::start("startup");
+    let entry = app._app.state::<FakeAutoLaunch>().inner().clone();
+    let enabled = || entry.enabled.load(Ordering::SeqCst);
+    assert!(!enabled());
+
+    let settings = app.ok(
+        "settings_update",
+        json!({ "patch": { "launchAtStartup": true } }),
+    );
+    assert_eq!(settings["launchAtStartup"], true);
+    assert!(enabled());
+
+    // Another setting leaves the entry alone.
+    entry.fail.store(true, Ordering::SeqCst);
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "startMinimized": true } }),
+    );
+    assert!(enabled());
+
+    // The system refuses: the switch goes back, the rest of the patch stays.
+    let error = app
+        .invoke(
+            "settings_update",
+            json!({ "patch": { "launchAtStartup": false, "closeToTray": false } }),
+        )
+        .expect_err("refused");
+    assert_eq!(error["code"], "internal");
+    let settings = app.ok("settings_get", json!({}));
+    assert_eq!(settings["launchAtStartup"], true);
+    assert_eq!(settings["closeToTray"], false);
+
+    entry.fail.store(false, Ordering::SeqCst);
+    let settings = app.ok("settings_reset", json!({}));
+    assert_eq!(settings["launchAtStartup"], false);
+    assert!(!enabled());
 }

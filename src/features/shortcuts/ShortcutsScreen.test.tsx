@@ -1,10 +1,71 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import type { CommandError, ShortcutInfo } from "@/ipc/commands";
 import { useOverlaysStore } from "@/stores/overlays";
 import { defaultBindings, overlayActionId, useShortcutsStore } from "@/stores/shortcuts";
-import { makeOverlay, mockAppInfo, renderApp } from "@/test/render";
+import { APP_INFO, makeOverlay, renderApp } from "@/test/render";
 
 const bindings = () => useShortcutsStore.getState().bindings;
+
+/**
+ * The native side of the shortcut commands, with the rules the real one
+ * keeps (see `ulo_core::shortcuts`), so the screen is tested against the
+ * contract and not against itself.
+ */
+function mockShortcuts(options: { unavailable?: string[]; refused?: string[] } = {}) {
+  const defaults = defaultBindings();
+  const held = new Map<string, string | null>(Object.entries(defaults));
+  const calls: { command: string; args: unknown }[] = [];
+  const list = (): ShortcutInfo[] =>
+    [...held].map(([action, accelerator]) => {
+      let status: ShortcutInfo["status"] = "active";
+      if (accelerator === null) status = "off";
+      else if (options.unavailable?.includes(action)) status = "unavailable";
+      return { action, accelerator, defaultAccelerator: defaults[action] ?? null, status };
+    });
+  const fail = (code: CommandError["code"], message: string): never => {
+    throw { code, message } satisfies CommandError;
+  };
+
+  mockIPC(
+    (command, args) => {
+      if (command === "app_info") return APP_INFO;
+      calls.push({ command, args });
+      if (command === "shortcuts_list") return list();
+      if (command === "shortcuts_reset_all") {
+        held.clear();
+        for (const [action, accelerator] of Object.entries(defaults)) held.set(action, accelerator);
+        return list();
+      }
+      if (command === "shortcut_set") {
+        const { action, accelerator, takeOver } = args as {
+          action: string;
+          accelerator: string | null;
+          takeOver: boolean;
+        };
+        if (accelerator === null) {
+          if (action.startsWith("overlay:")) held.delete(action);
+          else held.set(action, null);
+          return list();
+        }
+        if (options.refused?.includes(accelerator)) {
+          fail("shortcutUnavailable", "The system did not accept this shortcut.");
+        }
+        const holder = [...held].find(([other, keys]) => other !== action && keys === accelerator);
+        if (holder?.[0] === "emergency" || (holder && !takeOver)) {
+          fail("shortcutTaken", "That shortcut is already used by another action.");
+        }
+        if (holder) held.set(holder[0], null);
+        held.set(action, accelerator);
+        return list();
+      }
+      throw new Error(`unexpected command: ${command}`);
+    },
+    { shouldMockEvents: true },
+  );
+  return { calls };
+}
 
 function row(name: string) {
   const item = screen
@@ -16,7 +77,7 @@ function row(name: string) {
 
 describe("Keyboard shortcuts", () => {
   it("lists every global action with its shortcut, emergency recovery first", () => {
-    mockAppInfo();
+    mockShortcuts();
     renderApp("/shortcuts");
 
     const rows = within(screen.getByRole("list", { name: "Global shortcuts" })).getAllByRole(
@@ -28,8 +89,18 @@ describe("Keyboard shortcuts", () => {
     expect(screen.getByText("Overlays appear here once you create them.")).toBeInTheDocument();
   });
 
+  it("shows what the native side holds, not the built-in defaults", async () => {
+    mockShortcuts();
+    await useShortcutsStore.getState().assign("toggleAll", "Ctrl+F9");
+    renderApp("/shortcuts");
+
+    expect(
+      await row("Hide or show all overlays").findByText("Control plus F9"),
+    ).toBeInTheDocument();
+  });
+
   it("records a new shortcut from the keyboard", async () => {
-    mockAppInfo();
+    mockShortcuts();
     const { user } = renderApp("/shortcuts");
 
     await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
@@ -47,12 +118,15 @@ describe("Keyboard shortcuts", () => {
     expect(field).toHaveAccessibleDescription("Press Save to use this shortcut.");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
 
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(bindings().newCapture).toBe("Ctrl+Alt+K");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      row("Opens the capture selector.").getByText("Control plus Alt plus K"),
+    ).toBeInTheDocument();
   });
 
   it("leaves Tab and Escape to the dialog so the keyboard is never trapped", async () => {
-    mockAppInfo();
+    mockShortcuts();
     const { user } = renderApp("/shortcuts");
     await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
 
@@ -65,7 +139,7 @@ describe("Keyboard shortcuts", () => {
   });
 
   it("moves a shortcut that another action already uses", async () => {
-    mockAppInfo();
+    const { calls } = mockShortcuts();
     const { user } = renderApp("/shortcuts");
     await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
 
@@ -73,13 +147,55 @@ describe("Keyboard shortcuts", () => {
     expect(screen.getByText(/Already used by "Hide or show all overlays"/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Save" }));
 
+    expect(await row("Hide or show all overlays").findByText("Not set")).toBeInTheDocument();
     expect(bindings().newCapture).toBe("Ctrl+Alt+Shift+H");
     expect(bindings().toggleAll).toBeNull();
-    expect(row("Hide or show all overlays").getByText("Not set")).toBeInTheDocument();
+    // One command moves the shortcut, so it can never end up with nobody.
+    expect(calls.filter((call) => call.command === "shortcut_set")).toEqual([
+      {
+        command: "shortcut_set",
+        args: { action: "newCapture", accelerator: "Ctrl+Alt+Shift+H", takeOver: true },
+      },
+    ]);
+  });
+
+  it("keeps the dialog open and says why when the system refuses the keys", async () => {
+    mockShortcuts({ refused: ["Ctrl+Alt+K"] });
+    const { user } = renderApp("/shortcuts");
+    await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
+    const field = screen.getByRole("textbox", { name: "New shortcut" });
+
+    await user.keyboard("{Control>}{Alt>}k{/Alt}{/Control}");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(field).toHaveAccessibleDescription("The system did not accept this shortcut."),
+    );
+    expect(bindings().newCapture).toBe(defaultBindings().newCapture);
+
+    // Other keys clear the message and can be saved.
+    field.focus();
+    await user.keyboard("{Control>}{Alt>}j{/Alt}{/Control}");
+    expect(field).toHaveAccessibleDescription("Press Save to use this shortcut.");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(bindings().newCapture).toBe("Ctrl+Alt+J");
+  });
+
+  it("says so when a shortcut is held by another program", async () => {
+    mockShortcuts({ unavailable: ["emergency", "toggleAll"] });
+    renderApp("/shortcuts");
+
+    expect(await row("Emergency recovery").findByText("Not working")).toBeInTheDocument();
+    expect(
+      row("Emergency recovery").getByText(/use Emergency recovery in the tray menu/),
+    ).toBeInTheDocument();
+    expect(row("Hide or show all overlays").getByText("Not working")).toBeInTheDocument();
+    expect(row("New capture").queryByText("Not working")).not.toBeInTheDocument();
   });
 
   it("never lets another action take the emergency shortcut", async () => {
-    mockAppInfo();
+    mockShortcuts();
     const { user } = renderApp("/shortcuts");
     await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
 
@@ -92,7 +208,7 @@ describe("Keyboard shortcuts", () => {
   });
 
   it("can change the emergency shortcut but not remove it", async () => {
-    mockAppInfo();
+    mockShortcuts();
     const { user } = renderApp("/shortcuts");
 
     expect(
@@ -105,23 +221,23 @@ describe("Keyboard shortcuts", () => {
     // A function key needs no modifier.
     fireEvent.keyDown(screen.getByRole("textbox", { name: "New shortcut" }), { code: "F9" });
     await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(bindings().emergency).toBe("F9");
+    await waitFor(() => expect(bindings().emergency).toBe("F9"));
   });
 
   it("removes a shortcut", async () => {
-    mockAppInfo();
+    mockShortcuts();
     const { user } = renderApp("/shortcuts");
 
     const remove = screen.getByRole("button", { name: "Remove shortcut for Freeze or resume" });
     await user.click(remove);
 
+    await waitFor(() => expect(remove).toBeDisabled());
     expect(bindings().toggleFreeze).toBeNull();
-    expect(remove).toBeDisabled();
   });
 
   it("gives each overlay its own shortcut row", async () => {
-    mockAppInfo();
-    useOverlaysStore.setState({ overlays: [makeOverlay({ id: "a", name: "Tutorial video" })] });
+    mockShortcuts();
+    useOverlaysStore.setState({ overlays: [makeOverlay({ id: "7", name: "Tutorial video" })] });
     const { user } = renderApp("/shortcuts");
 
     const list = screen.getByRole("list", { name: "Overlay shortcuts" });
@@ -132,18 +248,20 @@ describe("Keyboard shortcuts", () => {
     await user.keyboard("{Control>}{Alt>}1{/Alt}{/Control}");
     await user.click(screen.getByRole("button", { name: "Save" }));
 
-    expect(bindings()[overlayActionId("a")]).toBe("Ctrl+Alt+1");
+    await waitFor(() => expect(bindings()["overlay:7:toggle"]).toBe("Ctrl+Alt+1"));
+    expect(overlayActionId("7")).toBe("overlay:7:toggle");
   });
 
   it("resets everything after confirmation", async () => {
-    mockAppInfo();
-    useShortcutsStore.getState().assign("newCapture", "Ctrl+F1");
-    useShortcutsStore.getState().assign(overlayActionId("a"), "Ctrl+F2");
+    mockShortcuts();
+    await useShortcutsStore.getState().assign("newCapture", "Ctrl+F1");
+    await useShortcutsStore.getState().assign(overlayActionId("7"), "Ctrl+F2");
     const { user } = renderApp("/shortcuts");
 
     await user.click(screen.getByRole("button", { name: "Reset to defaults" }));
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Reset" }));
 
-    expect(bindings()).toEqual(defaultBindings());
+    await waitFor(() => expect(bindings()).toEqual(defaultBindings()));
+    expect(await screen.findByText("Shortcuts reset to defaults")).toBeInTheDocument();
   });
 });

@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -7,7 +8,7 @@ import { APP_ROUTES } from "./app/routes";
 import { useLayoutsStore } from "./stores/layouts";
 import { useOverlaysStore } from "./stores/overlays";
 import { useShortcutsStore } from "./stores/shortcuts";
-import { makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "./test/render";
+import { APP_INFO, makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "./test/render";
 
 const HEADINGS = [
   "Home",
@@ -112,8 +113,33 @@ describe("navigation", () => {
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Coding at night");
   });
 
-  it("lets Control and a digit be recorded as a shortcut", async () => {
+  it("opens the screen the native side asks for", async () => {
     mockAppInfo();
+    renderApp("/settings");
+    await waitFor(() => expect(document.title).toContain("Settings"));
+
+    // What the tray's "New capture" and its shortcut send.
+    await emit("app:navigate", "/capture");
+    expect(await screen.findByRole("heading", { level: 1, name: "New capture" })).toHaveFocus();
+
+    await emit("app:navigate", "/no-such-screen");
+    expect(screen.getByRole("heading", { level: 1, name: "New capture" })).toBeInTheDocument();
+  });
+
+  it("lets Control and a digit be recorded as a shortcut", async () => {
+    // Saving goes to the native side, which answers with every shortcut.
+    mockIPC(
+      (command, args) => {
+        if (command === "app_info") return APP_INFO;
+        if (command === "shortcuts_list") return [];
+        if (command === "shortcut_set") {
+          const { action, accelerator } = args as { action: string; accelerator: string };
+          return [{ action, accelerator, defaultAccelerator: null, status: "active" }];
+        }
+        throw new Error(`unexpected command: ${command}`);
+      },
+      { shouldMockEvents: true },
+    );
     const { user } = renderApp("/shortcuts");
     await user.click(screen.getByRole("button", { name: "Change shortcut for New capture" }));
 
@@ -123,7 +149,7 @@ describe("navigation", () => {
       "Control plus 1",
     );
     await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(useShortcutsStore.getState().bindings.newCapture).toBe("Ctrl+1");
+    await waitFor(() => expect(useShortcutsStore.getState().bindings.newCapture).toBe("Ctrl+1"));
     expect(
       screen.getByRole("heading", { level: 1, name: "Keyboard shortcuts" }),
     ).toBeInTheDocument();
