@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX,
     D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1,
-    ID3D11Multithread, ID3D11PixelShader, ID3D11SamplerState, ID3D11VertexShader,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11Device4, ID3D11DeviceContext,
+    ID3D11DeviceContext1, ID3D11Multithread, ID3D11PixelShader, ID3D11SamplerState,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice};
 use windows::Win32::Graphics::Dxgi::{
@@ -136,6 +137,24 @@ impl GpuDevice {
             sampler: created(sampler, "create sampler")?,
             crop_buffer: created(crop_buffer, "create constant buffer")?,
         })
+    }
+
+    /// Has `event` signalled when the system takes the device away (driver
+    /// update or crash, adapter removed). The registration ends with the
+    /// device. Returns whether the system accepted it.
+    pub(crate) fn signal_removal(&self, event: HANDLE) -> bool {
+        let Ok(device) = self.device.cast::<ID3D11Device4>() else {
+            return false;
+        };
+        // SAFETY: the event outlives the device: the caller owns both and
+        // drops the device first.
+        unsafe { device.RegisterDeviceRemovedEvent(event) }.is_ok()
+    }
+
+    /// Whether the system has taken the device away.
+    pub(crate) fn is_removed(&self) -> bool {
+        // SAFETY: plain COM call on a live device.
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     /// Whether the device runs on a real GPU or on the software renderer.

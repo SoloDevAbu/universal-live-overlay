@@ -329,8 +329,11 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   not the desktop shell, and never a window of this process. `app_key` is the executable's
   path. A window that exists but cannot be captured gives `SourceRefused`, a handle that is
   no window or monitor `SourceNotFound`.
-- **Device loss.** Any draw, present or frame fetch that reports a removed device rebuilds the
-  device and every overlay's swap chain on the same window, and ends every session with
-  `DeviceLost`; the engine starts them again. `simulate_device_loss` runs the same path in tests.
+- **Device loss.** The device's removed event is one of the handles the thread waits on, and any
+  draw, present or frame fetch can report a removed device too. Either way the device and every
+  overlay's swap chain are rebuilt on the same window, and every session ends with
+  `DeviceLost`; the engine starts them again. An overlay whose swap chain could not be rebuilt
+  at once gets it when a device exists again or when it is connected to a capture.
+  `simulate_device_loss` runs the same path in tests.
 - **Diagnostics.** `stats`, `probe` (the window as the system has it), `read_back` (the last
   presented picture) and `record_presentations` exist for tests and benchmarks only.
