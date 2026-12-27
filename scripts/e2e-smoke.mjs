@@ -114,7 +114,7 @@ function driverVersion(driver) {
 }
 
 /** Path of an Edge WebDriver whose major version is the WebView2 runtime's. */
-function matchingDriver() {
+async function matchingDriver() {
   const wanted = webviewVersion();
   const major = (version) => version.split(".")[0];
   const preinstalled = process.env.EDGEWEBDRIVER
@@ -129,20 +129,26 @@ function matchingDriver() {
   const driver = join(folder, "msedgedriver.exe");
   if (!existsSync(driver)) {
     log(`downloading Edge WebDriver ${wanted}`);
+    const url = `https://msedgedriver.microsoft.com/${wanted}/edgedriver_win64.zip`;
+    const response = await fetch(url);
+    if (!response.ok)
+      throw new Error(`Edge WebDriver ${wanted}: download answered ${response.status}.`);
     const zip = join(tmpdir(), `msedgedriver-${wanted}.zip`);
-    powershell(
-      `$ProgressPreference='SilentlyContinue'; ` +
-        `Invoke-WebRequest -Uri 'https://msedgedriver.microsoft.com/${wanted}/edgedriver_win64.zip' -OutFile '${zip}'; ` +
-        `Expand-Archive -Path '${zip}' -DestinationPath '${folder}' -Force`,
-    );
+    writeFileSync(zip, Buffer.from(await response.arrayBuffer()));
+    mkdirSync(folder, { recursive: true });
+    // Windows ships a tar that reads zip files.
+    execFileSync("tar", ["-xf", zip, "-C", folder]);
+    if (!existsSync(driver))
+      throw new Error("The downloaded Edge WebDriver archive has no driver in it.");
   }
   return driver;
 }
 
 async function startDriver() {
-  const driver = spawn(matchingDriver(), [`--port=${DRIVER_PORT}`], {
+  const driver = spawn(await matchingDriver(), [`--port=${DRIVER_PORT}`], {
     stdio: ["ignore", "ignore", "inherit"],
   });
+  driver.on("error", (error) => log(`Edge WebDriver could not be started: ${error.message}`));
   for (let attempt = 0; attempt < 50; attempt++) {
     try {
       const status = await fetch(`${DRIVER_URL}/status`);
