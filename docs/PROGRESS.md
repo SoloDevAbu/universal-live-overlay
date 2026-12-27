@@ -2,6 +2,103 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 4M: macOS capture engine (done)
+
+- `ulo_platform_macos::MacBackend` implements the Phase 4C contract, and the macOS app now
+  creates real overlays (`src-tauri/src/platform/macos.rs`). The contract in `ulo_core::engine`
+  was not changed. How it works is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#macos-backend-phase-4m).
+- One ScreenCaptureKit stream per source and cursor choice, shared by all its overlays. Each
+  overlay is paced by its own `FramePacer` and drawn on its own queue, so a slow overlay holds
+  up neither the capture nor its neighbours. Hidden and frozen overlays do no GPU work.
+- Rate, resolution scale and cursor changes reconfigure the running stream. A session without
+  demand drops to one frame in five seconds. A source that stands still costs nothing, and
+  after ten seconds the process gives up its live activity until the next frame.
+- A closed window, a disconnected display and a resized source are found by a one-second
+  watch, because ScreenCaptureKit reports none of them reliably.
+- Tests on the CI Mac (`crates/ulo-platform-macos/tests/engine.rs`, 11 tests): several
+  overlays on one source make exactly one session and everything is released; pacing
+  (115 frames at 60 FPS next to 30 at 15 FPS in two seconds); frozen and hidden; move, resize,
+  crop; pool reuse; churn; missing sources; a real display capture shared by two overlays; a
+  real window captured, resized and closed.
+- Code review: three passes, 13 findings, all fixed before merging.
+
+**Benchmarks** (CI Mac, virtual display, debug build, one 720p source at 30 FPS through the
+engine; these catch regressions and are not what a real Mac achieves):
+
+| Overlays | FPS each | Dropped | CPU | Latency p50 / p95 | GPU memory | Process memory |
+|---|---|---|---|---|---|---|
+| 1 | 30.3 | 0 % | 3.1 % | 1.4 / 1.9 ms | 23 MB | 118 MB |
+| 4 | 30.0 | 0 % | 6.0 % | 1.4 / 3.0 ms | 67 MB | 121 MB |
+| 8 | 30.0 | 0 % | 11.5 % | 4.1 / 18.0 ms | 127 MB | 127 MB |
+
+Each added overlay costs about 1.2 % CPU and 15 MB of GPU memory (its own drawables); the
+capture itself is paid once. In one of the two measured runs the runner stalled during the
+one-overlay scenario (16 FPS, with four and eight overlays unaffected in the same run); the
+table is the run without a stall. The scenarios are in the baseline as `engine_720p_30_x1`,
+`_x4`, `_x8` and `engine_churn_100`.
+
+**The overlay leak is contained, not fixed.** Opening and closing 100 overlays through the
+engine grows memory by 0 MB (twice measured), against 52.6 MB for the same churn without the
+pool (`session_churn_100`, unchanged). 140 open and close cycles used one window: one created,
+139 reused, none destroyed. The leak itself is still there: a window that is really destroyed
+still leaves about one overlay-sized buffer. That now happens only when more than eight
+overlays are closed at once (the pool holds eight) or a window could not be emptied.
+
+**Not proven here, for Phase 13 on a real Mac:** the permission-refused path (the runner
+already has Screen Recording permission), protected content, more than one display, mixed
+scales, a display that sleeps or is unplugged, whether the leak exists on real hardware,
+and real performance numbers.
+
+**For Phase 5 (window behaviour):**
+- `MacSurface::apply` gets the whole `SurfaceSpec` and acts only on what changed. New window
+  attributes belong in `apply_to_panel` in `backend.rs` and must be set again on a pooled
+  window, which keeps every property of its last user until told otherwise.
+- Dragging and resizing must go through `OverlayPatch` bounds so the engine's state stays the
+  truth. A panel is a borderless non-activating `NSPanel`; all AppKit work goes through
+  `main_thread::on_main` and never blocks the main thread on the GPU.
+- Mixed scales are the open part: desktop pixels are each display's points times its own
+  scale, so the pixel rectangles of displays with different scales can overlap, and a frame is
+  placed on the first display whose reported bounds hold it. `desktop.rs` is the one place for
+  this. A captured window's scale is fixed when its session starts; moving it to a display
+  with another scale keeps the old resolution until the capture restarts.
+- Privacy mode: `can_exclude_from_capture` is true only before macOS 15. From macOS 15 on,
+  ScreenCaptureKit recorders show windows marked `NSWindowSharingNone` anyway, so on those
+  systems privacy mode can only hide the overlay. Overlays never appear in the app's own
+  display captures on any version.
+- Magnification is a crop: `SurfaceSpec.crop` is already drawn on the GPU without restarting
+  the capture.
+
+**For Phase 6 (screens):**
+- `sources_list` needs Screen Recording permission for windows; monitors are listed without
+  it. With permission missing, `capture_status` says so and `capture_request_permission` opens
+  the system prompt once; after a refusal the user must go to System Settings, and macOS only
+  applies a new grant after the app restarts. The screens need that wording.
+- A window that is minimized or on another Space is listed as minimized and can be captured,
+  but may send no frames until it is on screen (not measured on the runner). The list is
+  cached for half a second; do not poll it faster than once a second.
+- A lost source arrives as `overlays:changed` with the overlay in its lost state within about
+  one second of the window closing. Reconnecting to a window that is gone fails with
+  `SourceNotFound`.
+- The capture selector's live preview should be an ordinary overlay surface (a native window
+  placed over the webview), not frames sent to the interface.
+- Every engine command may wait up to five seconds for the main thread and then fail; treat
+  that failure as retryable.
+
+**For Phase 7 (shortcuts, tray, emergency):**
+- The emergency action should go through the engine (`OverlayPatch` with `visible: false` and
+  click-through off for every overlay); the backend needs nothing new. Hiding stops all GPU
+  work for that overlay, and when every overlay of a source is hidden the capture drops to one
+  frame in five seconds and the live activity is released.
+- Engine calls must not be made on the main thread while it is blocked: tray and shortcut
+  handlers run on the main thread, so hand the work to a worker thread as the commands do.
+- Quitting: dropping the engine closes sessions and windows; let it finish before the process
+  exits so ScreenCaptureKit streams are stopped cleanly.
+
+**For Phase 8 (layouts):** `stable_key` of a display is its vendor, model and serial number
+(two identical monitors without serial numbers share a key); `app_key` is the bundle
+identifier. Window ids do not survive the window, so match windows by `app_key` and title.
+
 ## Phase 4C: capture engine contract (done)
 
 - `ulo_core::engine`: the platform traits (`CaptureBackend`, `CaptureSession`, `OverlaySurface`),

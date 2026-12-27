@@ -200,7 +200,8 @@ engine worker thread            capture thread, one per session
   five seconds; a job that has not started by then is cancelled and the call fails. Panels are
   held in handles that can travel between threads but only open on the main thread, and that
   are released there wherever the handle is dropped.
-- **Pooling.** A released overlay is hidden, emptied (one cleared frame) and kept, up to eight.
+- **Pooling.** A released overlay is made transparent, emptied (one cleared frame, drawn on its
+  own queue, never on the main thread), hidden and kept, up to eight.
   The next overlay gets it with every property set again. A panel is only destroyed when the
   pool is full or the panel could not be emptied.
 - **Sources.** Monitors come from CoreGraphics (no permission needed, any thread), windows from
