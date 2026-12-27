@@ -40,10 +40,14 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Report `SessionEnded` once per ended session and keep the session object valid until
   `stop_session`. After device loss, rebuild device and surfaces inside the backend and report
   every session with `DeviceLost`.
-- Replace `without_a_backend_overlays_are_refused_cleanly` in `src-tauri/src/ipc_tests.rs`
-  with a test of the real flow on that system, and add the platform integration tests the
-  plan lists (several overlays on one source, exactly one session, everything released) and
-  the 1, 4 and 8 overlay benchmarks.
+- `CaptureSession::ended` must answer at once, from a flag the capture callback sets: the
+  engine asks it before letting a new overlay join a session, because the `SessionEnded`
+  event is handled later on another thread.
+- `src-tauri/src/ipc_tests.rs` runs the commands on the fake backend on every system, so it
+  keeps passing. Add the platform integration tests the plan lists (several overlays on one
+  source, exactly one session, everything released) and the 1, 4 and 8 overlay benchmarks.
+- A new overlay without a position is kept on a monitor by the engine, using `list_sources`.
+  Report a minimized window's bounds as the system gives them.
 
 **For later phases:**
 - Phase 5 adds appearance and zoom as new fields of `OverlayConfig` (with `#[serde(default)]`)

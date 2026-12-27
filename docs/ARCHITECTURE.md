@@ -204,7 +204,9 @@ Engine                    overlay list, lifecycle, validation, rollback
 - **Losing a source.** A backend reports `SessionEnded` once. The overlays on that session keep
   their window and last frame and become "source lost" with the reason. After a lost graphics
   device the engine restarts the captures by itself; anything else waits for the user or for
-  Phase 8's matching. `overlay_update` with a `target` reconnects.
+  Phase 8's matching. `overlay_update` with a `target` reconnects, and keeps the crop when
+  the target is the same source. A session that has ended but whose event is still queued is
+  never joined: the engine asks `CaptureSession::ended` first.
 - **Windows are pooled.** `release_surface` returns the native window to a `SurfacePool` and
   `create_surface` reuses it, because macOS leaves memory behind for every destroyed overlay window.
 - **Refusals.** A source list leaves out what is known not to be capturable, and starting a
@@ -215,15 +217,16 @@ Engine                    overlay list, lifecycle, validation, rollback
   `#[tauri::command(async)]` for that reason, and tray or shortcut handlers must hand over to a
   worker thread too. Backend events arrive through an `EventSink`, are queued, and are handled
   on the `ulo-engine-events` thread, which sleeps until one arrives.
-- **Telling the frontend.** After every successful change and every backend event that changed
-  something, `EngineHost` emits `overlays:changed` with all overlays (`OverlayInfo[]`), while
+- **Telling the frontend.** After every successful change, every failed one that still left an
+  overlay different, and every backend event that changed something, `EngineHost` emits `overlays:changed` with all overlays (`OverlayInfo[]`), while
   still holding the lock, so the frontend sees changes in the order they happened.
 - **Coordinates.** Overlay frames and source bounds are desktop pixels: physical pixels, origin
   at the top-left of the primary monitor. Crops are source pixels. Backends convert.
 - **Personal data.** Window titles, application names and paths travel only as
   `SensitiveText`, which prints as `<hidden>` in debug output. `BackendError` carries none.
 - **Choosing the backend.** `src-tauri/src/platform/` has one file per system with the same
-  three items (`Backend`, `create_backend`, `is_capture_supported`). Debug builds on other
+  two functions (`create_backend`, `is_capture_supported`). Commands reach the engine through
+  the `OverlayService` trait and never name a backend, so tests run them on the fake one. Debug builds on other
   systems use `engine::fake::FakeBackend` with made-up sources, so the interface can be
   developed against real commands on a cloud machine.
 - **Testing.** Everything above is tested against the fake backend (`crates/ulo-core/tests/engine.rs`).

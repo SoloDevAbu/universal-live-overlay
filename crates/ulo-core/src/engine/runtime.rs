@@ -9,11 +9,12 @@ use crate::engine::backend::{
 };
 use crate::engine::lifecycle::Lifecycle;
 use crate::engine::overlay::{
-    ConfigError, CreateOverlay, EngineSettings, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
+    ConfigError, CreateOverlay, EngineSettings, FRAME_MAX_SIDE, FRAME_MIN_SIDE, OverlayConfig,
+    OverlayId, OverlayInfo, OverlayPatch,
 };
 use crate::engine::sessions::SessionManager;
-use crate::engine::source::SourceList;
-use crate::geometry::Size;
+use crate::engine::source::{SourceInfo, SourceList};
+use crate::geometry::{Rect, Size};
 
 /// Why the engine could not do what it was asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -133,7 +134,19 @@ impl<B: CaptureBackend> Engine<B> {
     /// only for this overlay.
     pub fn create_overlay(&mut self, request: &CreateOverlay) -> Result<OverlayInfo, EngineError> {
         let source = self.backend.source_info(request.target)?;
-        let config = OverlayConfig::for_new(request, &source, &self.settings, self.created)?;
+        // Only a default position needs to know the monitors.
+        let monitors = match (&source, request.frame) {
+            (_, Some(_)) => Vec::new(),
+            (SourceInfo::Monitor(monitor), None) => vec![monitor.clone()],
+            // Without the list the overlay is placed by its source alone.
+            (SourceInfo::Window(_), None) => self
+                .backend
+                .list_sources()
+                .map(|sources| sources.monitors)
+                .unwrap_or_default(),
+        };
+        let config =
+            OverlayConfig::for_new(request, &source, &self.settings, self.created, &monitors)?;
         let mut lifecycle = Lifecycle::new();
         let _ = lifecycle.set_visible(config.visible);
 
@@ -288,6 +301,15 @@ impl<B: CaptureBackend> Engine<B> {
                 _ => false,
             },
             BackendEvent::SurfaceMoved { overlay, frame } => {
+                // The record must stay a frame the overlay could be given
+                // again, whatever a backend reports, or no later change to
+                // the overlay would pass validation.
+                let frame = Rect::new(
+                    frame.x,
+                    frame.y,
+                    frame.width.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
+                    frame.height.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
+                );
                 match self.overlays.get_mut(&overlay) {
                     // The window is already there. Only the record follows.
                     Some(entry) if entry.config.frame != frame => {
@@ -392,6 +414,21 @@ impl<B: CaptureBackend> Engine<B> {
             return Err(BackendError::Failed("the overlay no longer exists".into()));
         };
         let key = entry.config.session_key();
+        // The session for this source may have died a moment ago, with the
+        // news still on its way. Joining it would connect the overlay to
+        // nothing, so the news is handled now. The event that follows names a
+        // session that is gone by then and is ignored.
+        if let Some(running) = self.sessions.id_for(&key)
+            && let Some(reason) = self
+                .sessions
+                .get(running)
+                .and_then(|shared| shared.session.ended())
+        {
+            self.session_ended(running, reason);
+        }
+        let Some(entry) = self.overlays.get(&id) else {
+            return Err(BackendError::Failed("the overlay no longer exists".into()));
+        };
         // Tuned for this overlay alone. `retune` corrects it afterwards.
         let tuning = SessionTuning {
             demand: Self::demand_of(entry),

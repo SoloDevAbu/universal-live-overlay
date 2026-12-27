@@ -10,10 +10,13 @@ mod state;
 
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use tauri::{Emitter, Manager, Runtime};
+use ulo_core::engine::{CaptureBackend, EventSink};
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 
-use crate::overlays::EngineHost;
+use crate::overlays::{EngineHost, OverlayService};
 use crate::state::AppState;
 
 /// File name of the settings database inside the app data directory.
@@ -21,17 +24,18 @@ const DATABASE_FILE: &str = "app.db";
 
 pub fn run() {
     with_commands(tauri::Builder::default())
-        .setup(|app| install(app, None))
+        .setup(|app| install(app, None, platform::create_backend))
         .run(tauri::generate_context!())
         .expect("failed to start Universal Live Overlay");
 }
 
-/// Opens the database, starts the capture engine and hands both to the
-/// commands. `database` replaces the database file in the app data
-/// directory, for tests.
-fn install<R: Runtime>(
+/// Opens the database, starts the capture engine on the backend that
+/// `create_backend` builds, and hands both to the commands. `database`
+/// replaces the database file in the app data directory, for tests.
+fn install<R: Runtime, B: CaptureBackend + 'static>(
     app: &tauri::App<R>,
     database: Option<PathBuf>,
+    create_backend: impl FnOnce(EventSink) -> B,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let database = match database {
         Some(path) => path,
@@ -42,8 +46,8 @@ fn install<R: Runtime>(
     let settings = state.storage().settings().load().unwrap_or_default();
 
     let handle = app.handle().clone();
-    let host = EngineHost::start(
-        platform::create_backend,
+    let host: Arc<dyn OverlayService> = EngineHost::start(
+        create_backend,
         &settings,
         Box::new(move |overlays| {
             if let Err(error) = handle.emit(OVERLAYS_CHANGED_EVENT, overlays) {

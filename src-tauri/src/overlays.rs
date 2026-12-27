@@ -13,18 +13,31 @@ use ulo_core::engine::{
 };
 use ulo_core::ipc::{CaptureStatus, CommandError, ErrorCode};
 
-use crate::platform;
-
 /// Called with every overlay after any of them changed.
 pub type Notifier = Box<dyn Fn(&[OverlayInfo]) + Send + Sync>;
 
-/// The engine and what connects it to the rest of the app.
+/// What the commands need from the engine, without naming the backend it
+/// runs on. The app registers the platform's backend and tests register the
+/// fake one, and the commands are the same code for both.
 ///
 /// Nothing here may be called from the main thread: a backend is allowed to
 /// wait for the main thread, which would then wait for itself. Commands that
 /// use it are declared `#[tauri::command(async)]`, which runs them on a
 /// worker thread.
-pub struct EngineHost<B: CaptureBackend = platform::Backend> {
+pub trait OverlayService: Send + Sync {
+    fn status(&self) -> CaptureStatus;
+    fn request_permission(&self) -> PermissionState;
+    fn sources(&self) -> Result<SourceList, CommandError>;
+    fn overlays(&self) -> Vec<OverlayInfo>;
+    fn create(&self, request: &CreateOverlay) -> Result<OverlayInfo, CommandError>;
+    fn update(&self, id: OverlayId, patch: &OverlayPatch) -> Result<OverlayInfo, CommandError>;
+    fn close(&self, id: OverlayId) -> Result<(), CommandError>;
+    /// Takes over changed user settings.
+    fn apply_settings(&self, settings: &Settings);
+}
+
+/// The engine and what connects it to the rest of the app.
+pub struct EngineHost<B: CaptureBackend> {
     engine: Mutex<Engine<B>>,
     notify: Notifier,
 }
@@ -79,19 +92,28 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         self.engine.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs a change and, when it worked, tells the frontend the new list
-    /// before anyone else can change it again.
+    /// Runs a change and tells the frontend the new list before anyone else
+    /// can change it again. A change that failed is normally not announced,
+    /// because nothing happened; but when it failed half way and left an
+    /// overlay different (it lost its source while being moved), the
+    /// frontend must hear of that too.
     fn change<T>(
         &self,
         change: impl FnOnce(&mut Engine<B>) -> Result<T, EngineError>,
     ) -> Result<T, CommandError> {
         let mut engine = self.engine();
-        let result = change(&mut engine).map_err(engine_error)?;
-        (self.notify)(&engine.overlays());
-        Ok(result)
+        let before = engine.overlays();
+        let result = change(&mut engine);
+        let after = engine.overlays();
+        if result.is_ok() || after != before {
+            (self.notify)(&after);
+        }
+        result.map_err(engine_error)
     }
+}
 
-    pub fn status(&self) -> CaptureStatus {
+impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
+    fn status(&self) -> CaptureStatus {
         let engine = self.engine();
         CaptureStatus {
             capabilities: engine.capabilities(),
@@ -99,32 +121,31 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         }
     }
 
-    pub fn request_permission(&self) -> PermissionState {
+    fn request_permission(&self) -> PermissionState {
         self.engine().request_permission()
     }
 
-    pub fn sources(&self) -> Result<SourceList, CommandError> {
+    fn sources(&self) -> Result<SourceList, CommandError> {
         self.engine().list_sources().map_err(engine_error)
     }
 
-    pub fn overlays(&self) -> Vec<OverlayInfo> {
+    fn overlays(&self) -> Vec<OverlayInfo> {
         self.engine().overlays()
     }
 
-    pub fn create(&self, request: &CreateOverlay) -> Result<OverlayInfo, CommandError> {
+    fn create(&self, request: &CreateOverlay) -> Result<OverlayInfo, CommandError> {
         self.change(|engine| engine.create_overlay(request))
     }
 
-    pub fn update(&self, id: OverlayId, patch: &OverlayPatch) -> Result<OverlayInfo, CommandError> {
+    fn update(&self, id: OverlayId, patch: &OverlayPatch) -> Result<OverlayInfo, CommandError> {
         self.change(|engine| engine.update_overlay(id, patch))
     }
 
-    pub fn close(&self, id: OverlayId) -> Result<(), CommandError> {
+    fn close(&self, id: OverlayId) -> Result<(), CommandError> {
         self.change(|engine| engine.close_overlay(id))
     }
 
-    /// Takes over changed user settings.
-    pub fn apply_settings(&self, settings: &Settings) {
+    fn apply_settings(&self, settings: &Settings) {
         self.engine().apply_settings(EngineSettings::from(settings));
     }
 }
@@ -235,6 +256,27 @@ mod tests {
         assert_eq!(error.code, ErrorCode::NotFound);
         assert!(changes.try_recv().is_err());
         assert!(host.overlays().is_empty());
+    }
+
+    #[test]
+    fn a_change_that_fails_half_way_and_costs_the_source_is_still_announced() {
+        let (host, fake, changes) = host();
+        let overlay = host.create(&CreateOverlay::of(WINDOW)).expect("create");
+        changes.try_recv().expect("creation announced");
+
+        // Neither the new session nor the old one takes the overlay.
+        fake.fail_next(FakeCall::Connect, BackendError::Failed("new".into()));
+        fake.fail_next(FakeCall::Connect, BackendError::Failed("old".into()));
+        let patch = OverlayPatch {
+            target: Some(CaptureTarget::monitor(1)),
+            ..Default::default()
+        };
+        let error = host.update(overlay.id, &patch).expect_err("the move fails");
+        assert_eq!(error.code, ErrorCode::Internal);
+
+        let announced = changes.try_recv().expect("the loss is announced");
+        assert_eq!(announced[0].state, OverlayState::SourceLost);
+        assert_eq!(announced, host.overlays());
     }
 
     #[test]

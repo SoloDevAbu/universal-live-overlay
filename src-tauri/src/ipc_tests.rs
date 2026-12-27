@@ -11,6 +11,8 @@ use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
 use tauri::{App, Listener, WebviewWindow, WebviewWindowBuilder};
+use ulo_core::engine::fake::FakeBackend;
+use ulo_core::engine::{CaptureBackend, EventSink, UnavailableBackend};
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 
 struct TestApp {
@@ -23,7 +25,15 @@ struct TestApp {
 }
 
 impl TestApp {
+    /// The app on the fake backend with its made-up sources, on every system.
     fn start(name: &str) -> Self {
+        Self::start_on(name, FakeBackend::with_sample_sources)
+    }
+
+    fn start_on<B: CaptureBackend + 'static>(
+        name: &str,
+        create_backend: impl FnOnce(EventSink) -> B,
+    ) -> Self {
         let directory =
             std::env::temp_dir().join(format!("ulo-ipc-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
@@ -32,7 +42,8 @@ impl TestApp {
         let app = crate::with_commands(mock_builder())
             .build(tauri::generate_context!())
             .expect("build app");
-        crate::install(&app, Some(directory.join("app.db"))).expect("install state");
+        crate::install(&app, Some(directory.join("app.db")), create_backend)
+            .expect("install state");
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("create webview");
@@ -102,19 +113,19 @@ fn the_commands_of_earlier_phases_still_answer() {
 #[test]
 fn capture_status_has_the_shape_the_frontend_expects() {
     let app = TestApp::start("status");
-    let status = app.ok("capture_status", json!({}));
-    assert!(status["capabilities"]["captureSupported"].is_boolean());
-    assert!(status["capabilities"]["canHideCursor"].is_boolean());
-    assert!(status["capabilities"]["canExcludeFromCapture"].is_boolean());
-    assert!(status["capabilities"]["needsPermission"].is_boolean());
-    assert!(matches!(
-        status["permission"].as_str(),
-        Some("granted" | "denied")
-    ));
-    assert!(matches!(
-        app.ok("capture_request_permission", json!({})).as_str(),
-        Some("granted" | "denied")
-    ));
+    assert_eq!(
+        app.ok("capture_status", json!({})),
+        json!({
+            "capabilities": {
+                "captureSupported": true,
+                "canHideCursor": true,
+                "canExcludeFromCapture": true,
+                "needsPermission": false,
+            },
+            "permission": "granted",
+        })
+    );
+    assert_eq!(app.ok("capture_request_permission", json!({})), "granted");
     assert_eq!(app.ok("overlay_list", json!({})), json!([]));
 }
 
@@ -147,16 +158,19 @@ fn commands_reject_what_they_cannot_use_with_a_stable_code() {
     assert!(app.invoke("overlay_close", json!({})).is_err());
 }
 
-/// On Windows and macOS the real backends arrive with Phases 4W and 4M.
-/// Until then creating an overlay is refused cleanly, and nothing is announced.
-#[cfg(any(windows, target_os = "macos"))]
+/// A system without capture, which until Phases 4W and 4M is also what
+/// Windows and macOS builds run on: everything is refused cleanly.
 #[test]
 fn without_a_backend_overlays_are_refused_cleanly() {
-    let app = TestApp::start("unavailable");
+    let app = TestApp::start_on("unavailable", |_| UnavailableBackend);
+    assert_eq!(
+        app.ok("capture_status", json!({}))["capabilities"]["captureSupported"],
+        false
+    );
     let request = json!({ "request": { "target": { "kind": "monitor", "id": 1 } } });
     let error = app
         .invoke("overlay_create", request)
-        .expect_err("no backend yet");
+        .expect_err("no backend");
     assert_eq!(error["code"], "unsupported");
     assert_eq!(
         app.invoke("sources_list", json!({}))
@@ -167,9 +181,15 @@ fn without_a_backend_overlays_are_refused_cleanly() {
     assert!(app.announced.try_recv().is_err());
 }
 
-/// Development builds on other systems run on the fake backend, which lets
-/// the whole path be exercised: list, create, update, settings, close.
-#[cfg(all(debug_assertions, not(any(windows, target_os = "macos"))))]
+/// The app as it is really assembled for this system starts and answers.
+#[test]
+fn the_platforms_own_backend_can_be_installed() {
+    let app = TestApp::start_on("platform", crate::platform::create_backend);
+    assert!(app.ok("capture_status", json!({}))["capabilities"]["captureSupported"].is_boolean());
+    assert_eq!(app.ok("overlay_list", json!({})), json!([]));
+}
+
+/// The whole path on the fake backend: list, create, update, settings, close.
 #[test]
 fn an_overlay_can_be_created_changed_and_closed_through_ipc() {
     let app = TestApp::start("flow");

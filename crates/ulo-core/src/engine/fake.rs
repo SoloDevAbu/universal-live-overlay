@@ -78,7 +78,7 @@ pub struct FakeSurfaceView {
 struct SessionState {
     key: SessionKey,
     tuning: SessionTuning,
-    ended: bool,
+    ended: Option<SessionEndReason>,
     frames_captured: u64,
 }
 
@@ -351,7 +351,7 @@ impl FakeHandle {
         let Some(source) = state.sessions.get_mut(&session) else {
             return 0;
         };
-        if source.ended || source.tuning.demand.is_none() {
+        if source.ended.is_some() || source.tuning.demand.is_none() {
             return 0;
         }
         source.frames_captured += 1;
@@ -386,16 +386,23 @@ impl FakeHandle {
 
     /// Plays the system ending a session, and reports it like a real backend.
     pub fn end_session(&self, session: SessionId, reason: SessionEndReason) -> BackendEvent {
-        let event = BackendEvent::SessionEnded { session, reason };
-        let sink = {
-            let mut state = lock(&self.shared);
-            if let Some(source) = state.sessions.get_mut(&session) {
-                source.ended = true;
-            }
-            state.sink.clone()
-        };
-        sink.send(event);
+        let event = self.end_session_silently(session, reason);
+        self.emit(event);
         event
+    }
+
+    /// Ends a session without sending the event yet: the moment in which a
+    /// real backend's event is still waiting to be handled. Returns the event
+    /// for the test to deliver when it likes.
+    pub fn end_session_silently(
+        &self,
+        session: SessionId,
+        reason: SessionEndReason,
+    ) -> BackendEvent {
+        if let Some(source) = lock(&self.shared).sessions.get_mut(&session) {
+            source.ended.get_or_insert(reason);
+        }
+        BackendEvent::SessionEnded { session, reason }
     }
 
     /// Sends any event to the sink the backend was created with.
@@ -459,7 +466,7 @@ impl CaptureBackend for FakeBackend {
             SessionState {
                 key: *key,
                 tuning: *tuning,
-                ended: false,
+                ended: None,
                 frames_captured: 0,
             },
         );
@@ -534,7 +541,7 @@ impl CaptureBackend for FakeBackend {
         let ended = state
             .sessions
             .get(&session.id)
-            .is_none_or(|source| source.ended);
+            .is_none_or(|source| source.ended.is_some());
         let Some(surface) = state.surfaces.get_mut(&surface.native_window) else {
             return Err(BackendError::Failed("the surface was released".into()));
         };
@@ -573,6 +580,13 @@ impl CaptureSession for FakeSession {
             session.tuning = *tuning;
         }
         Ok(())
+    }
+
+    fn ended(&self) -> Option<SessionEndReason> {
+        lock(&self.shared)
+            .sessions
+            .get(&self.id)
+            .and_then(|session| session.ended)
     }
 }
 

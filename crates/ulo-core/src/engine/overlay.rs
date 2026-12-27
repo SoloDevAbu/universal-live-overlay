@@ -6,8 +6,8 @@ use ts_rs::TS;
 
 use crate::engine::backend::{SessionEndReason, SessionKey, SurfaceSpec};
 use crate::engine::lifecycle::OverlayState;
-use crate::engine::source::{CaptureTarget, SensitiveText, SourceInfo};
-use crate::geometry::{Rect, Size};
+use crate::engine::source::{CaptureTarget, MonitorInfo, SensitiveText, SourceInfo};
+use crate::geometry::{Point, Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::settings::{DEFAULT_OPACITY_PERCENT, Settings};
 
@@ -148,12 +148,14 @@ impl OverlayConfig {
     /// The configuration of a new overlay: what the request says, and the
     /// user's defaults for everything it leaves out. `index` counts the
     /// overlays made so far and staggers default positions, so new overlays
-    /// do not land exactly on top of each other.
+    /// do not land exactly on top of each other. `monitors` are the connected
+    /// monitors; a default position is kept on one of them.
     pub fn for_new(
         request: &CreateOverlay,
         source: &SourceInfo,
         defaults: &EngineSettings,
         index: u32,
+        monitors: &[MonitorInfo],
     ) -> Result<Self, ConfigError> {
         let crop = request
             .crop
@@ -161,7 +163,7 @@ impl OverlayConfig {
             .transpose()?;
         let frame = match request.frame {
             Some(frame) => frame,
-            None => default_frame(source, crop, index),
+            None => default_frame(source, crop, index, monitors),
         };
         let config = Self {
             name: match &request.name {
@@ -190,8 +192,9 @@ impl OverlayConfig {
     }
 
     /// This configuration with `patch` applied. `new_source` is the source
-    /// the patch moves the overlay to, when it does; `source_size` is the
-    /// size of the source the result shows, when known.
+    /// the patch connects the overlay to: another one, or its own again after
+    /// it was lost. `source_size` is the size of the source the result
+    /// shows, when known.
     pub fn patched(
         &self,
         patch: &OverlayPatch,
@@ -200,9 +203,16 @@ impl OverlayConfig {
     ) -> Result<Self, ConfigError> {
         let mut config = self.clone();
         if let Some(source) = new_source {
+            config.crop = if source.target() == self.source.target {
+                // The same source again: the crop still means the same area.
+                // The source may have changed size while it was away.
+                let bounds = Rect::new(0, 0, source.size().width, source.size().height);
+                self.crop.and_then(|crop| crop.clamped_to(bounds))
+            } else {
+                // A crop was chosen on the old source and means nothing on a new one.
+                None
+            };
             config.source = source.into();
-            // A crop was chosen on the old source and means nothing on a new one.
-            config.crop = None;
         }
         if let Some(name) = &patch.name {
             config.name = name.trim().to_owned();
@@ -276,8 +286,16 @@ fn checked_crop(crop: Rect, source_size: Option<Size>) -> Result<Rect, ConfigErr
 }
 
 /// Where a new overlay goes when nobody said: the shown area scaled down to
-/// fit [`DEFAULT_FRAME_BOX`], near the top-left corner of its source.
-fn default_frame(source: &SourceInfo, crop: Option<Rect>, index: u32) -> Rect {
+/// fit [`DEFAULT_FRAME_BOX`], near the top-left corner of its source, and
+/// always on a monitor. A minimized window reports a position far outside
+/// the desktop, and a window can hang over the desktop's edge; an overlay
+/// placed there could never be found.
+fn default_frame(
+    source: &SourceInfo,
+    crop: Option<Rect>,
+    index: u32,
+    monitors: &[MonitorInfo],
+) -> Rect {
     let shown = crop.map_or(source.size(), Rect::size);
     let fitted =
         if shown.width <= DEFAULT_FRAME_BOX.width && shown.height <= DEFAULT_FRAME_BOX.height {
@@ -285,14 +303,48 @@ fn default_frame(source: &SourceInfo, crop: Option<Rect>, index: u32) -> Rect {
         } else {
             shown.fit_within(DEFAULT_FRAME_BOX)
         };
+    let width = fitted.width.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE);
+    let height = fitted.height.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE);
     let step = 48 + 32 * (index % 8) as i32;
     let origin = source.bounds().origin();
+    let (x, y) = (origin.x.saturating_add(step), origin.y.saturating_add(step));
+
+    let Some(home) = home_monitor(source.bounds(), monitors) else {
+        return Rect::new(x, y, width, height);
+    };
     Rect::new(
-        origin.x.saturating_add(step),
-        origin.y.saturating_add(step),
-        fitted.width.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
-        fitted.height.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
+        keep_within(x, width, home.x, home.width),
+        keep_within(y, height, home.y, home.height),
+        width,
+        height,
     )
+}
+
+/// The monitor a new overlay of this source belongs on: the one under the
+/// source's centre, else the primary one, else any.
+fn home_monitor(source: Rect, monitors: &[MonitorInfo]) -> Option<Rect> {
+    let centre = Point {
+        x: (i64::from(source.x) + i64::from(source.width / 2))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y: (i64::from(source.y) + i64::from(source.height / 2))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    };
+    monitors
+        .iter()
+        .find(|monitor| monitor.bounds.contains(centre))
+        .or_else(|| monitors.iter().find(|monitor| monitor.primary))
+        .or_else(|| monitors.first())
+        .map(|monitor| monitor.bounds)
+        .filter(|bounds| !bounds.is_empty())
+}
+
+/// `start` moved so that `start..start + length` lies inside
+/// `bounds_start..bounds_start + bounds_length`. Something longer than the
+/// bounds starts where they start.
+fn keep_within(start: i32, length: u32, bounds_start: i32, bounds_length: u32) -> i32 {
+    let low = i64::from(bounds_start);
+    let high = (low + i64::from(bounds_length) - i64::from(length)).max(low);
+    i64::from(start).clamp(low, high) as i32
 }
 
 /// The `overlay_create` command's argument. Everything but the target is
@@ -466,7 +518,23 @@ mod tests {
         request: &CreateOverlay,
         source: &SourceInfo,
     ) -> Result<OverlayConfig, ConfigError> {
-        OverlayConfig::for_new(request, source, &EngineSettings::default(), 0)
+        OverlayConfig::for_new(request, source, &EngineSettings::default(), 0, &monitors())
+    }
+
+    /// The monitor of `monitor()` on the left, a primary one on the right.
+    fn monitors() -> Vec<MonitorInfo> {
+        let SourceInfo::Monitor(left) = monitor() else {
+            unreachable!()
+        };
+        let primary = MonitorInfo {
+            id: 2,
+            name: "Monitor 2".into(),
+            stable_key: "display-b".into(),
+            bounds: Rect::new(0, 0, 1920, 1080),
+            scale_percent: 100,
+            primary: true,
+        };
+        vec![left, primary]
     }
 
     #[test]
@@ -478,7 +546,8 @@ mod tests {
             ..EngineSettings::default()
         };
         let request = CreateOverlay::of(CaptureTarget::monitor(1));
-        let config = OverlayConfig::for_new(&request, &monitor(), &defaults, 2).expect("config");
+        let config = OverlayConfig::for_new(&request, &monitor(), &defaults, 2, &monitors())
+            .expect("config");
         assert_eq!(config.name, "Overlay 3");
         assert_eq!(config.refresh_rate, RefreshRate::Fps60);
         assert_eq!(config.opacity_percent, 70);
@@ -677,6 +746,115 @@ mod tests {
         assert_eq!(moved.crop, None);
         assert_eq!(moved.source.label.reveal(), "Quarterly numbers");
         assert_eq!(moved.frame, config.frame);
+    }
+
+    #[test]
+    fn connecting_to_the_same_source_again_keeps_the_crop() {
+        let request = CreateOverlay {
+            crop: Some(Rect::new(1000, 500, 800, 500)),
+            ..CreateOverlay::of(CaptureTarget::monitor(1))
+        };
+        let config = new_config(&request, &monitor()).expect("config");
+        let patch = OverlayPatch {
+            target: Some(CaptureTarget::monitor(1)),
+            ..Default::default()
+        };
+        let again = config
+            .patched(&patch, Some(&monitor()), Some(Size::new(1920, 1080)))
+            .expect("again");
+        assert_eq!(again.crop, config.crop);
+
+        // The monitor came back smaller: the crop is limited to what is left.
+        let SourceInfo::Monitor(mut smaller) = monitor() else {
+            unreachable!()
+        };
+        smaller.bounds = Rect::new(-1280, 0, 1280, 720);
+        let smaller = SourceInfo::Monitor(smaller);
+        let limited = config
+            .patched(&patch, Some(&smaller), Some(smaller.size()))
+            .expect("limited");
+        assert_eq!(limited.crop, Some(Rect::new(1000, 500, 280, 220)));
+
+        // Nothing of the crop is left: show the whole source rather than nothing.
+        let SourceInfo::Monitor(mut tiny) = monitor() else {
+            unreachable!()
+        };
+        tiny.bounds = Rect::new(0, 0, 800, 480);
+        let tiny = SourceInfo::Monitor(tiny);
+        let whole = config
+            .patched(&patch, Some(&tiny), Some(tiny.size()))
+            .expect("whole");
+        assert_eq!(whole.crop, None);
+    }
+
+    #[test]
+    fn a_default_position_is_always_on_a_monitor() {
+        let on_some_monitor = |frame: Rect| {
+            monitors()
+                .iter()
+                .any(|monitor| frame.intersection(monitor.bounds) == Some(frame))
+        };
+        // A minimized window on Windows reports this position.
+        let mut minimized = window(160, 28);
+        if let SourceInfo::Window(window) = &mut minimized {
+            window.bounds = Rect::new(-32_000, -32_000, 160, 28);
+            window.minimized = true;
+        }
+        // A window hanging over the right edge of the desktop.
+        let mut hanging = window(1280, 720);
+        if let SourceInfo::Window(window) = &mut hanging {
+            window.bounds = Rect::new(1800, 900, 1280, 720);
+        }
+        for source in [minimized, hanging, window(300, 200), monitor()] {
+            for index in 0..8 {
+                let request = CreateOverlay::of(source.target());
+                let config = OverlayConfig::for_new(
+                    &request,
+                    &source,
+                    &EngineSettings::default(),
+                    index,
+                    &monitors(),
+                )
+                .expect("config");
+                assert!(
+                    on_some_monitor(config.frame),
+                    "{:?} is off screen",
+                    config.frame
+                );
+            }
+        }
+        // The minimized window has no monitor under it: it goes to the primary one.
+        let mut minimized = window(160, 28);
+        if let SourceInfo::Window(window) = &mut minimized {
+            window.bounds = Rect::new(-32_000, -32_000, 160, 28);
+        }
+        let config =
+            new_config(&CreateOverlay::of(minimized.target()), &minimized).expect("config");
+        assert_eq!(config.frame, Rect::new(0, 0, 160, 32));
+    }
+
+    #[test]
+    fn without_any_monitor_the_default_position_follows_the_source() {
+        let request = CreateOverlay::of(CaptureTarget::window(5));
+        let config = OverlayConfig::for_new(
+            &request,
+            &window(300, 200),
+            &EngineSettings::default(),
+            0,
+            &[],
+        )
+        .expect("config");
+        assert_eq!(config.frame, Rect::new(148, 148, 300, 200));
+    }
+
+    #[test]
+    fn an_explicit_position_is_taken_as_it_is() {
+        let request = CreateOverlay {
+            frame: Some(Rect::new(-5000, 9000, 200, 100)),
+            ..CreateOverlay::of(CaptureTarget::monitor(1))
+        };
+        let config = new_config(&request, &monitor()).expect("config");
+        assert_eq!(config.frame, Rect::new(-5000, 9000, 200, 100));
     }
 
     #[test]

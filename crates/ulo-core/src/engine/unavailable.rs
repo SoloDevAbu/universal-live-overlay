@@ -2,7 +2,7 @@
 
 use crate::engine::backend::{
     BackendCapabilities, BackendError, CaptureBackend, CaptureSession, OverlaySurface,
-    PermissionState, SessionId, SessionKey, SessionTuning, SurfaceSpec,
+    PermissionState, SessionEndReason, SessionId, SessionKey, SessionTuning, SurfaceSpec,
 };
 use crate::engine::overlay::OverlayId;
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
@@ -25,6 +25,10 @@ impl CaptureSession for Never {
     }
 
     fn tune(&mut self, _tuning: &SessionTuning) -> Result<(), BackendError> {
+        match *self {}
+    }
+
+    fn ended(&self) -> Option<SessionEndReason> {
         match *self {}
     }
 }

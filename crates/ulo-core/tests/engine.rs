@@ -1065,3 +1065,139 @@ fn the_pool_is_bounded() {
     assert_eq!(stats.pooled_surfaces, 2);
     assert_eq!(stats.surfaces_destroyed, 3);
 }
+
+// ------------------------------------------------- found in the code review
+
+#[test]
+fn retrying_a_lost_region_keeps_its_crop() {
+    let (mut engine, fake) = setup();
+    let crop = Rect::new(10, 10, 100, 100);
+    let request = CreateOverlay {
+        crop: Some(crop),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let overlay = engine.create_overlay(&request).expect("create");
+    let event = fake.end_session(
+        session_of(&fake, MONITOR),
+        SessionEndReason::StoppedBySystem,
+    );
+    engine.handle_event(event);
+
+    let info = patch(&mut engine, overlay.id, retarget(MONITOR));
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(
+        info.config.crop,
+        Some(crop),
+        "the region must not turn into the whole monitor"
+    );
+    assert_eq!(
+        fake.surface(overlay.id).expect("surface").spec.crop,
+        Some(crop)
+    );
+}
+
+#[test]
+fn a_frame_reported_outside_the_limits_does_not_lock_the_overlay() {
+    let (mut engine, _fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    let moved = BackendEvent::SurfaceMoved {
+        overlay: overlay.id,
+        frame: Rect::new(5, 6, 20, 40_000),
+    };
+    assert!(engine.handle_event(moved));
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.config.frame, Rect::new(5, 6, 32, 16_384));
+
+    // Whatever was reported, the overlay can still be changed.
+    assert_eq!(
+        patch(&mut engine, overlay.id, hide()).state,
+        OverlayState::Hidden
+    );
+    let dimmed = OverlayPatch {
+        opacity_percent: Some(40),
+        ..Default::default()
+    };
+    assert_eq!(
+        patch(&mut engine, overlay.id, dimmed)
+            .config
+            .opacity_percent,
+        40
+    );
+}
+
+#[test]
+fn a_new_overlay_never_joins_a_capture_that_has_already_ended() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, MONITOR);
+    let dead = session_of(&fake, MONITOR);
+    // The capture ended, and the news has not been handled yet.
+    let late_news = fake.end_session_silently(dead, SessionEndReason::Failed);
+
+    let second = create(&mut engine, MONITOR);
+    assert_eq!(second.state, OverlayState::Live);
+    let session = fake.session_for(MONITOR).expect("a fresh session");
+    assert_ne!(session.id, dead);
+    assert_eq!(session.connected, vec![second.id]);
+
+    let lost = engine.overlay(first.id).expect("first");
+    assert_eq!(lost.state, OverlayState::SourceLost);
+    assert_eq!(lost.lost_reason, Some(SessionEndReason::Failed));
+
+    // The news arrives after all and changes nothing any more.
+    assert!(!engine.handle_event(late_news));
+    assert_eq!(
+        engine.overlay(second.id).expect("second").state,
+        OverlayState::Live
+    );
+    assert_eq!(
+        engine.stats(),
+        EngineStats {
+            overlays: 2,
+            sessions: 1
+        }
+    );
+    assert_eq!(fake.stats().live_sessions, 1);
+}
+
+#[test]
+fn moving_onto_a_capture_that_died_with_the_device_restarts_it_for_everyone() {
+    let (mut engine, fake) = setup();
+    let on_window = create(&mut engine, WINDOW);
+    let mover = create(&mut engine, MONITOR);
+    let dead = session_of(&fake, WINDOW);
+    fake.end_session_silently(dead, SessionEndReason::DeviceLost);
+
+    let info = patch(&mut engine, mover.id, retarget(WINDOW));
+    assert_eq!(info.state, OverlayState::Live);
+    let session = fake.session_for(WINDOW).expect("restarted");
+    assert_ne!(session.id, dead);
+    assert_eq!(session.connected, vec![on_window.id, mover.id]);
+    assert_eq!(
+        engine.overlay(on_window.id).expect("other").state,
+        OverlayState::Live
+    );
+    assert_eq!(fake.stats().live_sessions, 1);
+}
+
+#[test]
+fn an_overlay_of_a_minimized_window_appears_on_a_monitor() {
+    let (mut engine, fake) = setup();
+    let mut sources = sample_sources();
+    sources.windows[0].bounds = Rect::new(-32_000, -32_000, 160, 28);
+    sources.windows[0].minimized = true;
+    fake.set_sources(sources.clone());
+
+    let overlay = create(&mut engine, WINDOW);
+    let frame = overlay.config.frame;
+    assert!(
+        sources
+            .monitors
+            .iter()
+            .any(|monitor| frame.intersection(monitor.bounds) == Some(frame)),
+        "{frame:?} is off screen"
+    );
+
+    // Even when the monitors cannot be listed, the overlay is still created.
+    fake.fail_next(FakeCall::ListSources, BackendError::Failed("busy".into()));
+    assert_eq!(create(&mut engine, WINDOW).state, OverlayState::Live);
+}

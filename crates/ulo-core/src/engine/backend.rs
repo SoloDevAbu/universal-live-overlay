@@ -139,7 +139,9 @@ pub enum BackendEvent {
     },
     /// The source of a session changed its size in pixels.
     SourceResized { session: SessionId, size: Size },
-    /// The user moved or resized an overlay directly, or the system did.
+    /// The user moved or resized an overlay directly, or the system did. A
+    /// backend keeps such a resize within the size limits of an overlay
+    /// ([`crate::engine::FRAME_MIN_SIDE`] to [`crate::engine::FRAME_MAX_SIDE`]).
     SurfaceMoved { overlay: OverlayId, frame: Rect },
 }
 
@@ -273,6 +275,13 @@ pub trait CaptureSession: Send {
     /// Takes a new demand. Must be cheap: the engine calls it whenever an
     /// overlay is hidden, shown, frozen or changes its rate.
     fn tune(&mut self, tuning: &SessionTuning) -> Result<(), BackendError>;
+
+    /// Why the session stopped delivering frames, or `None` while it runs.
+    /// The matching [`BackendEvent::SessionEnded`] reaches the engine later,
+    /// on another thread; the engine asks here before it lets a new overlay
+    /// join the session, so nothing is ever connected to a dead capture.
+    /// Must be cheap and must not block.
+    fn ended(&self) -> Option<SessionEndReason>;
 }
 
 /// One native overlay window and what it draws into.

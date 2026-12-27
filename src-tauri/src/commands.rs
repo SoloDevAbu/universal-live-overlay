@@ -12,12 +12,12 @@ use ulo_core::ipc::{AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, S
 use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Storage, StorageError};
 
-use crate::overlays::EngineHost;
+use crate::overlays::OverlayService;
 use crate::platform;
 use crate::state::AppState;
 
 /// The engine as commands receive it.
-type Host<'a> = State<'a, Arc<EngineHost>>;
+type Host<'a> = State<'a, Arc<dyn OverlayService>>;
 
 type CommandResult<T> = Result<T, CommandError>;
 
@@ -81,11 +81,10 @@ pub fn settings_update(
     host: Host<'_>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
-    let settings = state
-        .storage()
-        .settings()
-        .update(&patch)
-        .map_err(storage_error)?;
+    // The database stays locked until the engine has the new settings, so
+    // two changes reach the engine in the order they were saved.
+    let storage = state.storage();
+    let settings = storage.settings().update(&patch).map_err(storage_error)?;
     host.apply_settings(&settings);
     Ok(settings)
 }
@@ -93,7 +92,8 @@ pub fn settings_update(
 /// Puts every setting back to its default and returns the defaults.
 #[tauri::command(async)]
 pub fn settings_reset(state: State<'_, AppState>, host: Host<'_>) -> CommandResult<Settings> {
-    let settings = state.storage().settings().reset().map_err(storage_error)?;
+    let storage = state.storage();
+    let settings = storage.settings().reset().map_err(storage_error)?;
     host.apply_settings(&settings);
     Ok(settings)
 }
