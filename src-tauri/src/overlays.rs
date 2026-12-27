@@ -34,6 +34,13 @@ pub trait OverlayService: Send + Sync {
     fn close(&self, id: OverlayId) -> Result<(), CommandError>;
     /// Takes over changed user settings.
     fn apply_settings(&self, settings: &Settings);
+    /// Whether privacy mode is on: overlays marked sensitive are hidden.
+    fn privacy_mode(&self) -> bool;
+    /// Switches privacy mode and returns what it is then.
+    fn set_privacy_mode(&self, on: bool) -> bool;
+    /// Moves every overlay that is on no monitor any more back onto one.
+    /// Returns whether any had to be moved.
+    fn bring_on_screen(&self) -> Result<bool, CommandError>;
 }
 
 /// The engine and what connects it to the rest of the app.
@@ -147,6 +154,22 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
 
     fn apply_settings(&self, settings: &Settings) {
         self.engine().apply_settings(EngineSettings::from(settings));
+    }
+
+    fn privacy_mode(&self) -> bool {
+        self.engine().privacy_mode()
+    }
+
+    fn set_privacy_mode(&self, on: bool) -> bool {
+        let mut engine = self.engine();
+        if engine.set_privacy_mode(on) {
+            (self.notify)(&engine.overlays());
+        }
+        engine.privacy_mode()
+    }
+
+    fn bring_on_screen(&self) -> Result<bool, CommandError> {
+        self.change(Engine::bring_on_screen)
     }
 }
 

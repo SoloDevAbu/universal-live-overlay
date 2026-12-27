@@ -79,10 +79,10 @@ pub struct OverlayStyle {
     /// 0 (no border) to [`BORDER_WIDTH_MAX`], drawn inside the frame.
     pub border_width: u16,
     pub border_color: Color,
-    /// A drop shadow around the overlay, drawn by the system.
+    /// A soft drop shadow around the overlay.
     pub shadow: bool,
-    /// Shown where the picture does not cover the overlay, and before the
-    /// first frame arrives.
+    /// Shown where the picture does not cover the overlay: beside a
+    /// picture that keeps its proportions.
     pub background: Color,
 }
 

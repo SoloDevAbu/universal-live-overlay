@@ -21,11 +21,24 @@ const info: OverlayInfo = {
     showCursor: true,
     excludeFromCapture: false,
     visible: true,
+    style: {
+      cornerRadius: 0,
+      borderWidth: 0,
+      borderColor: { r: 255, g: 255, b: 255, a: 255 },
+      shadow: false,
+      background: { r: 0, g: 0, b: 0, a: 255 },
+    },
+    view: { fit: "contain", zoomPercent: 100, panX: 0, panY: 0 },
+    aspectLocked: false,
+    snap: true,
+    showControls: true,
+    sensitive: false,
   },
   state: "live",
   frozen: false,
   sourceSize: { width: 1920, height: 1080 },
   lostReason: null,
+  hiddenByPrivacyMode: false,
 };
 
 describe("overlayFromInfo", () => {

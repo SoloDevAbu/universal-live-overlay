@@ -151,6 +151,27 @@ pub fn overlay_close(host: Host<'_>, id: OverlayId) -> CommandResult<()> {
     host.close(id)
 }
 
+/// Moves every overlay that is on no monitor any more back onto one, for
+/// after a monitor was disconnected. Returns whether any had to be moved.
+#[tauri::command(async)]
+pub fn overlays_bring_on_screen(host: Host<'_>) -> CommandResult<bool> {
+    host.bring_on_screen()
+}
+
+/// Whether privacy mode is on. While it is, overlays marked sensitive are
+/// hidden; they come back when it is switched off.
+#[tauri::command(async)]
+pub fn privacy_mode_get(host: Host<'_>) -> bool {
+    host.privacy_mode()
+}
+
+/// Switches privacy mode and returns what it is then. It is not saved: the
+/// app starts with it off.
+#[tauri::command(async)]
+pub fn privacy_mode_set(host: Host<'_>, on: bool) -> bool {
+    host.set_privacy_mode(on)
+}
+
 #[cfg(test)]
 mod tests {
     use ulo_core::SettingsError;

@@ -86,5 +86,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::overlay_create,
         commands::overlay_update,
         commands::overlay_close,
+        commands::overlays_bring_on_screen,
+        commands::privacy_mode_get,
+        commands::privacy_mode_set,
     ])
 }

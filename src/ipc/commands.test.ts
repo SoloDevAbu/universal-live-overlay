@@ -10,9 +10,11 @@ import type {
 } from "./commands";
 import {
   acknowledgeStorageRecovery,
+  bringOverlaysOnScreen,
   closeOverlay,
   createOverlay,
   getCaptureStatus,
+  getPrivacyMode,
   getSettings,
   getStorageStatus,
   isCommandError,
@@ -20,6 +22,7 @@ import {
   listSources,
   requestCapturePermission,
   resetSettings,
+  setPrivacyMode,
   updateOverlay,
   updateSettings,
 } from "./commands";
@@ -142,11 +145,24 @@ const overlay: OverlayInfo = {
     showCursor: true,
     excludeFromCapture: false,
     visible: true,
+    style: {
+      cornerRadius: 0,
+      borderWidth: 0,
+      borderColor: { r: 255, g: 255, b: 255, a: 255 },
+      shadow: false,
+      background: { r: 0, g: 0, b: 0, a: 255 },
+    },
+    view: { fit: "contain", zoomPercent: 100, panX: 0, panY: 0 },
+    aspectLocked: false,
+    snap: true,
+    showControls: true,
+    sensitive: false,
   },
   state: "live",
   frozen: false,
   sourceSize: { width: 1280, height: 720 },
   lostReason: null,
+  hiddenByPrivacyMode: false,
 };
 
 /** Records every call and answers with `result`. */
@@ -226,6 +242,18 @@ describe("overlay commands", () => {
     const calls = recordCalls(null);
     await expect(closeOverlay(3)).resolves.toBeNull();
     expect(calls).toEqual([["overlay_close", { id: 3 }]]);
+  });
+
+  it("switches privacy mode and brings overlays back on screen", async () => {
+    const calls = recordCalls(true);
+    await expect(setPrivacyMode(true)).resolves.toBe(true);
+    await expect(getPrivacyMode()).resolves.toBe(true);
+    await expect(bringOverlaysOnScreen()).resolves.toBe(true);
+    expect(calls).toEqual([
+      ["privacy_mode_set", { on: true }],
+      ["privacy_mode_get", {}],
+      ["overlays_bring_on_screen", {}],
+    ]);
   });
 
   it("passes a refusal through as a command error", async () => {

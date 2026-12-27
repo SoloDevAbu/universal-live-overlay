@@ -16,11 +16,11 @@ cornerRadius: number,
  */
 borderWidth: number, borderColor: Color, 
 /**
- * A drop shadow around the overlay, drawn by the system.
+ * A soft drop shadow around the overlay.
  */
 shadow: boolean, 
 /**
- * Shown where the picture does not cover the overlay, and before the
- * first frame arrives.
+ * Shown where the picture does not cover the overlay: beside a
+ * picture that keeps its proportions.
  */
 background: Color, };
