@@ -2,6 +2,54 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 6: Product screens wired to the engine (done)
+
+- The screens run on the generated types and the commands. The draft `Overlay` and `Settings`
+  types, `overlayFromInfo` and the local store actions are gone; `src/ipc/models.ts` only
+  keeps the draft of a saved layout for Phase 8.
+- **Settings** come from the settings commands and the real `Settings` type, with every field
+  on the screen and a reset. Nothing but a first-paint hint for the appearance is kept in the
+  webview any more.
+- **Capture selector:** real windows and monitors, read when the screen opens and on Refresh;
+  a live preview that is a native overlay over the preview box; a crop kept inside the source;
+  the macOS permission flow with the restart wording; the note about monitor overlays on
+  Windows before 11 24H2.
+- **Overlay manager:** rename, opacity, always on top, click-through, refresh rate, pointer,
+  hide from screen sharing (with what Windows does while a monitor is captured), freeze, hide,
+  duplicate, remove, and reconnect for a lost source with its reason.
+- **Database status** is shown to the user and confirmed as seen only after they answered.
+- Tests: 205 frontend tests against an in-memory stand-in for the native side
+  (`src/dev/fakeBackend.ts`), and an end-to-end smoke test of the real app on the Windows
+  runner (`scripts/e2e-smoke.mjs`, see [CI.md](CI.md#end-to-end-test)). No Rust code changed.
+
+**Known limits:**
+- The crop is set with numbers only. Drawing it on the preview needs input on the native
+  preview window, which is click-through today.
+- The preview is placed with the main window's position and scale. On a desktop with mixed
+  display scales on macOS it can sit slightly off (see Phase 4M's note on mixed scales);
+  Phase 13 checks it on real hardware.
+- The preview is an engine overlay named "Preview" whose id only the interface knows. It
+  exists only while the capture screen is open with a source chosen, but a tray list or a
+  hide-all built in Rust would count it.
+- The note about monitor overlays on older Windows is shown on every Windows, because the
+  interface cannot see the Windows build. `AppInfo` would need the build number to hide it.
+
+**For later phases:**
+- Read overlays in the interface with `useOverlayList()` from `src/stores/overlays.ts`, which
+  leaves the preview out. New commands get an answer in `src/dev/fakeBackend.ts`, or tests
+  and `?demo` fail on them.
+- Phase 5: new `OverlayConfig` fields (appearance, zoom) need controls in
+  `src/features/overlays/OverlaysScreen.tsx`, and `duplicate` in the overlays store must copy
+  them. A drag or resize by the user arrives through `overlays:changed` and needs nothing here.
+- Phase 7: the capture screen reads `?source=window|region|monitor` from the address, for a
+  tray entry or shortcut that opens it.
+- Phase 8: replaces `src/stores/layouts.ts` and the draft `Layout`; "Restore" on Home and on
+  the layouts screen is still a placeholder that only shows a toast. `restoreLastLayout` is
+  saved but not applied.
+- Phase 9: a refused `overlay_create` (overlay limit of the Free tier) needs its own error code
+  and wording in `src/lib/errors.ts`.
+- Phase 12: add the end-to-end steps for new flows to `scripts/e2e-smoke.mjs`.
+
 ## Phase 4W: Windows capture engine (done)
 
 - `ulo_platform_windows::WindowsBackend` implements the Phase 4C contract, and

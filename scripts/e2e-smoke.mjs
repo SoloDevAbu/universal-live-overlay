@@ -1,0 +1,370 @@
+// End-to-end smoke test of the real desktop app on Windows.
+//
+// It starts the app's debug build, drives its window through the WebDriver
+// protocol and walks the main flow against the real capture engine: list the
+// sources, preview a monitor, create an overlay, freeze it, remove it, and
+// check that a setting survives a reload. Screenshots of each stage are
+// written to the output folder.
+//
+// How the pieces fit:
+//   - A debug build loads its frontend from http://localhost:1420. This script
+//     serves the built frontend (`dist`) there, so the bundle that ships is
+//     the one under test.
+//   - On Windows the Tauri WebDriver (tauri-driver) is a thin proxy that hands
+//     the app to Microsoft Edge WebDriver as a WebView2 application. This
+//     script asks Edge WebDriver for exactly that itself, which saves
+//     compiling tauri-driver on every run. The driver must match the
+//     installed WebView2 runtime, so the matching one is downloaded when the
+//     runner's own differs.
+//   - No test library: the protocol is a handful of HTTP calls.
+//
+// Usage: node scripts/e2e-smoke.mjs <app.exe> <dist folder> <output folder>
+// macOS has no WebDriver for WKWebView, so its flows are covered by the
+// command tests in src-tauri/src/ipc_tests.rs.
+import { execFileSync, spawn } from "node:child_process";
+import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { extname, join, normalize, resolve } from "node:path";
+import process from "node:process";
+
+const [appPath, distDir, outDir] = process.argv.slice(2).map((value) => resolve(value));
+if (!appPath || !distDir || !outDir) {
+  console.error("usage: node scripts/e2e-smoke.mjs <app.exe> <dist folder> <output folder>");
+  process.exit(2);
+}
+
+const FRONTEND_PORT = 1420;
+const DRIVER_PORT = 4445;
+const DRIVER_URL = `http://127.0.0.1:${DRIVER_PORT}`;
+const STEP_TIMEOUT_MS = 20_000;
+/** What WebDriver calls the id of an element in its answers. */
+const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+function log(message) {
+  console.log(`[e2e] ${message}`);
+}
+
+// ---------------------------------------------------------------- frontend
+
+const CONTENT_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".json": "application/json",
+};
+
+function serveFrontend() {
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname);
+    const file = normalize(join(distDir, path === "/" ? "index.html" : path));
+    if (!file.startsWith(distDir) || !existsSync(file) || !statSync(file).isFile()) {
+      response.writeHead(404).end();
+      return;
+    }
+    response.writeHead(200, {
+      "content-type": CONTENT_TYPES[extname(file)] ?? "application/octet-stream",
+      "cache-control": "no-store",
+    });
+    createReadStream(file).pipe(response);
+  });
+  return new Promise((done, failed) => {
+    server.once("error", failed);
+    // No host: the webview may ask for "localhost" over IPv4 or IPv6.
+    server.listen(FRONTEND_PORT, () => done(server));
+  });
+}
+
+// ------------------------------------------------------------------ driver
+
+function powershell(command) {
+  return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", command], {
+    encoding: "utf8",
+  }).trim();
+}
+
+function webviewVersion() {
+  // The Evergreen WebView2 Runtime registers its version under this client id.
+  const id = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+  const keys = [
+    `HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\${id}`,
+    `HKLM:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${id}`,
+    `HKCU:\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${id}`,
+  ];
+  for (const key of keys) {
+    try {
+      const version = powershell(`(Get-ItemProperty -Path '${key}' -ErrorAction Stop).pv`);
+      if (/^\d+(\.\d+){3}$/.test(version) && version !== "0.0.0.0") return version;
+    } catch {
+      // Not under this key.
+    }
+  }
+  throw new Error("The WebView2 runtime is not installed, or its version could not be read.");
+}
+
+function driverVersion(driver) {
+  const text = execFileSync(driver, ["--version"], { encoding: "utf8" });
+  return /(\d+(?:\.\d+){3})/.exec(text)?.[1] ?? "";
+}
+
+/** Path of an Edge WebDriver whose major version is the WebView2 runtime's. */
+function matchingDriver() {
+  const wanted = webviewVersion();
+  const major = (version) => version.split(".")[0];
+  const preinstalled = process.env.EDGEWEBDRIVER
+    ? join(process.env.EDGEWEBDRIVER, "msedgedriver.exe")
+    : "";
+  if (preinstalled && existsSync(preinstalled)) {
+    const have = driverVersion(preinstalled);
+    log(`WebView2 runtime ${wanted}, preinstalled Edge WebDriver ${have}`);
+    if (major(have) === major(wanted)) return preinstalled;
+  }
+  const folder = join(tmpdir(), `msedgedriver-${wanted}`);
+  const driver = join(folder, "msedgedriver.exe");
+  if (!existsSync(driver)) {
+    log(`downloading Edge WebDriver ${wanted}`);
+    const zip = join(tmpdir(), `msedgedriver-${wanted}.zip`);
+    powershell(
+      `$ProgressPreference='SilentlyContinue'; ` +
+        `Invoke-WebRequest -Uri 'https://msedgedriver.microsoft.com/${wanted}/edgedriver_win64.zip' -OutFile '${zip}'; ` +
+        `Expand-Archive -Path '${zip}' -DestinationPath '${folder}' -Force`,
+    );
+  }
+  return driver;
+}
+
+async function startDriver() {
+  const driver = spawn(matchingDriver(), [`--port=${DRIVER_PORT}`], {
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    try {
+      const status = await fetch(`${DRIVER_URL}/status`);
+      if (status.ok) return driver;
+    } catch {
+      // Not listening yet.
+    }
+    await sleep(200);
+  }
+  driver.kill();
+  throw new Error("Edge WebDriver did not start.");
+}
+
+async function call(method, path, body) {
+  const response = await fetch(`${DRIVER_URL}${path}`, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const answer = await response.json();
+  if (!response.ok) {
+    const error = new Error(`${method} ${path}: ${answer.value?.error}: ${answer.value?.message}`);
+    error.code = answer.value?.error;
+    throw error;
+  }
+  return answer.value;
+}
+
+// ----------------------------------------------------------------- session
+
+let session = "";
+
+const inSession = (method, path, body) => call(method, `/session/${session}${path}`, body);
+
+function script(source, ...args) {
+  return inSession("POST", "/execute/sync", { script: source, args });
+}
+
+/** Text of the whole window, for the log when a step fails. */
+function pageText() {
+  return script("return document.body.innerText").catch(() => "(the page could not be read)");
+}
+
+async function waitFor(description, check) {
+  const deadline = Date.now() + STEP_TIMEOUT_MS;
+  let lastError;
+  while (Date.now() < deadline) {
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(150);
+  }
+  throw new Error(
+    `Timed out waiting for: ${description}${lastError ? ` (${lastError.message})` : ""}`,
+  );
+}
+
+/** The first visible element matching an XPath, waiting for it to appear. */
+function find(xpath) {
+  return waitFor(`element ${xpath}`, async () => {
+    const elements = await inSession("POST", "/elements", { using: "xpath", value: xpath });
+    for (const element of elements) {
+      const id = element[ELEMENT_KEY];
+      if (await inSession("GET", `/element/${id}/displayed`)) return id;
+    }
+    return undefined;
+  });
+}
+
+async function click(xpath) {
+  const id = await find(xpath);
+  // The element can be replaced between finding and clicking: find it again then.
+  try {
+    await inSession("POST", `/element/${id}/click`, {});
+  } catch (error) {
+    if (error.code !== "stale element reference") throw error;
+    await inSession("POST", `/element/${await find(xpath)}/click`, {});
+  }
+}
+
+const text = (value) => `normalize-space()=${JSON.stringify(value)}`;
+const button = (name) => `//button[${text(name)}]`;
+const heading = (name) => `//main//h1[${text(name)}]`;
+const navLink = (name) => `//nav//a[${text(name)}]`;
+
+async function windowShot(name) {
+  const png = await inSession("GET", "/screenshot");
+  writeFileSync(join(outDir, `${name}.png`), Buffer.from(png, "base64"));
+}
+
+/** The whole desktop, which is the only picture that shows the native overlays. */
+function desktopShot(name) {
+  const file = join(outDir, `${name}.png`).replaceAll("'", "''");
+  try {
+    powershell(
+      "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; " +
+        "$b=[System.Windows.Forms.SystemInformation]::VirtualScreen; " +
+        "$i=New-Object System.Drawing.Bitmap $b.Width,$b.Height; " +
+        "$g=[System.Drawing.Graphics]::FromImage($i); " +
+        "$g.CopyFromScreen($b.Left,$b.Top,0,0,$i.Size); " +
+        `$i.Save('${file}'); $g.Dispose(); $i.Dispose()`,
+    );
+  } catch (error) {
+    // A picture for people; the checks do not depend on it.
+    log(`desktop screenshot "${name}" failed: ${error.message.split("\n")[0]}`);
+  }
+}
+
+// -------------------------------------------------------------------- flow
+
+async function run() {
+  log("the app starts on Home and has talked to the native side");
+  await find(heading("Home"));
+  await find("//nav//p[starts-with(normalize-space(), 'Version ')]");
+  await find(`//*[${text("No overlays yet")}]`);
+  await windowShot("1-home");
+
+  log("the capture screen lists the real monitors");
+  await click(navLink("New capture"));
+  await find(heading("New capture"));
+  await click(`//*[@role='radiogroup' and @aria-label='What to capture']//*[${text("Monitor")}]`);
+  const monitors = "//*[@role='radiogroup'][not(@aria-label)]//button[@role='radio']";
+  await click(`(${monitors})[1]`);
+
+  log("the live preview is a native overlay over the preview box");
+  await find(
+    "//*[@data-testid='capture-preview']//*[starts-with(normalize-space(), 'Live preview of')]",
+  );
+  // Long enough for the first frames to arrive, so the picture shows them.
+  await sleep(1500);
+  await windowShot("2-capture-window");
+  desktopShot("2-capture-desktop");
+
+  log("an overlay is created and shown in the manager as live");
+  await click(button("Create overlay"));
+  await find(heading("Overlays"));
+  const tab = "//*[@role='tablist']//button[@role='tab']";
+  await find(`${tab}[.//*[${text("Live")}]]`);
+  const tabCount = (await inSession("POST", "/elements", { using: "xpath", value: tab })).length;
+  if (tabCount !== 1) {
+    throw new Error(`Expected one overlay after leaving the capture screen, found ${tabCount}.`);
+  }
+  await sleep(1500);
+  await windowShot("3-overlays-window");
+  desktopShot("3-overlays-desktop");
+
+  log("the overlay freezes and resumes");
+  await click(button("Freeze"));
+  await find(`${tab}[.//*[${text("Frozen")}]]`);
+  await click(button("Resume"));
+  await find(`${tab}[.//*[${text("Live")}]]`);
+
+  log("the overlay hides and shows");
+  await click(button("Hide"));
+  await find(`${tab}[.//*[${text("Hidden")}]]`);
+  await click(button("Show"));
+  await find(`${tab}[.//*[${text("Live")}]]`);
+
+  log("the overlay is removed after confirmation");
+  await click(button("Remove"));
+  await click(`//*[@role='dialog']${button("Remove")}`);
+  await find(`//*[${text("No overlays yet")}]`);
+
+  log("a setting is saved by the native side and survives a reload");
+  await click(navLink("Settings"));
+  await find(heading("Settings"));
+  const startup =
+    "//button[@role='switch'][@aria-labelledby=//*[normalize-space()='Restore the last layout']/@id]";
+  const checked = async () =>
+    (await inSession("GET", `/element/${await find(startup)}/attribute/aria-checked`)) === "true";
+  const before = await checked();
+  await click(startup);
+  await waitFor("the switch to change", async () => (await checked()) !== before);
+  await inSession("POST", "/refresh", {});
+  await find(heading("Settings"));
+  await waitFor("the saved value after a reload", async () => (await checked()) !== before);
+  // Put it back, so a second run on the same machine starts the same way.
+  await click(startup);
+  await waitFor("the switch to change back", async () => (await checked()) === before);
+  await windowShot("4-settings");
+}
+
+async function main() {
+  if (process.platform !== "win32") {
+    throw new Error("This test drives WebView2 and only runs on Windows.");
+  }
+  mkdirSync(outDir, { recursive: true });
+  const server = await serveFrontend();
+  let driver;
+  let failed = false;
+  try {
+    driver = await startDriver();
+    const created = await call("POST", "/session", {
+      capabilities: {
+        alwaysMatch: {
+          browserName: "webview2",
+          "ms:edgeOptions": { binary: appPath, webviewOptions: {} },
+        },
+      },
+    });
+    session = created.sessionId;
+    await inSession("POST", "/timeouts", { script: 10_000, pageLoad: 30_000, implicit: 0 });
+    await run();
+    log("passed");
+  } catch (error) {
+    failed = true;
+    console.error(`[e2e] FAILED: ${error.message}`);
+    if (session) {
+      console.error(`[e2e] the window showed:\n${await pageText()}`);
+      await windowShot("failure-window").catch(() => {});
+      desktopShot("failure-desktop");
+    }
+  } finally {
+    // Ending the session closes the app.
+    if (session) await inSession("DELETE", "").catch(() => {});
+    driver?.kill();
+    server.close();
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+await main();
