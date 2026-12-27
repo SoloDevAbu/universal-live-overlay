@@ -22,7 +22,8 @@ set -euo pipefail
 
 EXPECTATIONS='frontend frontend Frontend
 rust-lint rust Rust format and dependency policy
-desktop desktop Desktop ('
+desktop desktop Desktop (
+desktop e2e Desktop ('
 
 : "${NEEDS_JSON:?}" "${JOBS_FILE:?}" "${GATE_JOB:?}"
 

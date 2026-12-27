@@ -14,7 +14,7 @@ import {
 import type { Layout } from "@/ipc/models";
 import { formatDate, overlayCountText } from "@/lib/format";
 import { LAYOUT_NAME_MAX_LENGTH, useLayoutsStore } from "@/stores/layouts";
-import { useOverlaysStore } from "@/stores/overlays";
+import { useOverlayList } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 
 type OpenDialog =
@@ -28,7 +28,7 @@ export function LayoutsScreen() {
   const save = useLayoutsStore((store) => store.save);
   const rename = useLayoutsStore((store) => store.rename);
   const remove = useLayoutsStore((store) => store.remove);
-  const overlayCount = useOverlaysStore((store) => store.overlays.length);
+  const overlayCount = useOverlayList().length;
   const [dialog, setDialog] = useState<OpenDialog>();
   const close = () => setDialog(undefined);
 

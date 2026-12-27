@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { useLayoutsStore } from "@/stores/layouts";
 import { useOverlaysStore } from "@/stores/overlays";
-import { makeLayout, makeOverlay, mockAppInfo, renderApp } from "@/test/render";
+import { makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "@/test/render";
 
 describe("Home", () => {
   it("explains what to do when there is nothing yet", () => {
@@ -37,8 +37,12 @@ describe("Home", () => {
     mockAppInfo();
     useOverlaysStore.setState({
       overlays: [
-        makeOverlay({ id: "a", name: "Tutorial video" }),
-        makeOverlay({ id: "b", name: "Stock chart", state: "sourceLost", sourceKind: "monitor" }),
+        makeOverlayInfo("Tutorial video", 1),
+        {
+          ...makeOverlayInfo("Stock chart", 2, { kind: "monitor", id: 2 }),
+          state: "sourceLost",
+          lostReason: "sourceClosed",
+        },
       ],
     });
     const { user } = renderApp("/");
@@ -59,7 +63,7 @@ describe("Home", () => {
     mockAppInfo();
     useOverlaysStore.setState({
       overlays: Array.from({ length: 7 }, (_, index) =>
-        makeOverlay({ id: `o${index}`, name: `Overlay ${index}` }),
+        makeOverlayInfo(`Overlay ${index}`, index + 1),
       ),
     });
     renderApp("/");

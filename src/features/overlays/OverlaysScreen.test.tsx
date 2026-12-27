@@ -1,24 +1,40 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { useOverlaysStore } from "@/stores/overlays";
-import { makeOverlay, mockAppInfo, renderApp } from "@/test/render";
+import type { FakeBackend } from "@/dev/fakeBackend";
+import type { OverlayInfo } from "@/ipc/commands";
+import { makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 
-function seed() {
-  useOverlaysStore.setState({
-    overlays: [
-      makeOverlay({ id: "a", name: "Tutorial video" }),
-      makeOverlay({ id: "b", name: "Build output", sourceKind: "region", opacity: 80 }),
-      makeOverlay({ id: "c", name: "Stock chart", sourceKind: "monitor", state: "sourceLost" }),
-    ],
-  });
+function seedOverlays(): OverlayInfo[] {
+  const region = makeOverlayInfo("Build output", 2, { kind: "monitor", id: 2 });
+  const lost = makeOverlayInfo("Stock chart", 3, { kind: "monitor", id: 2 });
+  return [
+    makeOverlayInfo("Tutorial video", 1),
+    {
+      ...region,
+      config: {
+        ...region.config,
+        crop: { x: 0, y: 760, width: 960, height: 320 },
+        opacityPercent: 80,
+      },
+    },
+    { ...lost, state: "sourceLost", lostReason: "sourceClosed", sourceSize: null },
+  ];
 }
 
-const overlay = (id: string) =>
-  useOverlaysStore.getState().overlays.find((candidate) => candidate.id === id);
+/** The app on the overlay manager with three overlays, once they are listed. */
+async function open(options: Parameters<typeof mockBackend>[0] = {}) {
+  const backend = mockBackend({ overlays: seedOverlays(), ...options });
+  const view = renderApp("/overlays");
+  await screen.findByRole("tab", { name: /Tutorial video/ });
+  return { backend, ...view };
+}
+
+const config = (backend: FakeBackend, id: number) =>
+  backend.overlays().find((candidate) => candidate.id === id)?.config;
 
 describe("Overlay manager", () => {
   it("offers a new capture when there are no overlays", async () => {
-    mockAppInfo();
+    mockBackend();
     const { user } = renderApp("/overlays");
 
     expect(screen.getByText("No overlays yet")).toBeInTheDocument();
@@ -27,27 +43,23 @@ describe("Overlay manager", () => {
     expect(screen.getByRole("heading", { level: 1, name: "New capture" })).toBeInTheDocument();
   });
 
-  it("lists overlays as tabs and shows the first one's settings", () => {
-    mockAppInfo();
-    seed();
-    renderApp("/overlays");
+  it("lists overlays as tabs and shows the first one's settings", async () => {
+    await open();
 
     const tabs = within(screen.getByRole("tablist", { name: "Overlays" })).getAllByRole("tab");
     expect(tabs.map((tab) => tab.textContent)).toEqual([
-      expect.stringContaining("Tutorial video"),
-      expect.stringContaining("Build output"),
-      expect.stringContaining("Stock chart"),
+      expect.stringContaining("Tutorial videoWindowLive"),
+      expect.stringContaining("Build outputScreen regionLive"),
+      expect.stringContaining("Stock chartMonitorSource lost"),
     ]);
     expect(tabs[0]).toHaveAttribute("aria-selected", "true");
-    expect(within(screen.getByRole("tabpanel")).getByRole("textbox", { name: "Name" })).toHaveValue(
-      "Tutorial video",
-    );
+    const panel = within(screen.getByRole("tabpanel"));
+    expect(panel.getByRole("textbox", { name: "Name" })).toHaveValue("Tutorial video");
+    expect(panel.getByText("Browser")).toBeInTheDocument();
   });
 
   it("switches overlays with the arrow keys", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+    const { user } = await open();
 
     screen.getByRole("tab", { name: /Tutorial video/ }).focus();
     await user.keyboard("{ArrowDown}");
@@ -57,56 +69,85 @@ describe("Overlay manager", () => {
       "true",
     );
     expect(screen.getByRole("slider", { name: "Opacity" })).toHaveAttribute("aria-valuenow", "80");
+    expect(screen.getByText("Display 2, 960 × 320")).toBeInTheDocument();
   });
 
-  it("changes opacity, always-on-top, click-through and refresh rate", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+  it("changes opacity, always-on-top, click-through and refresh rate through the engine", async () => {
+    const { user, backend } = await open();
 
-    screen.getByRole("slider", { name: "Opacity" }).focus();
+    const slider = screen.getByRole("slider", { name: "Opacity" });
+    slider.focus();
     await user.keyboard("{ArrowLeft}{ArrowLeft}");
-    expect(overlay("a")?.opacity).toBe(90);
+    await waitFor(() => expect(config(backend, 1)?.opacityPercent).toBe(90));
     await user.keyboard("{Home}");
-    expect(overlay("a")?.opacity).toBe(10);
+    await waitFor(() => expect(config(backend, 1)?.opacityPercent).toBe(10));
+    await waitFor(() => expect(slider).toHaveAttribute("aria-valuenow", "10"));
 
     await user.click(screen.getByRole("switch", { name: "Always on top" }));
-    expect(overlay("a")?.alwaysOnTop).toBe(false);
+    await waitFor(() => expect(config(backend, 1)?.alwaysOnTop).toBe(false));
 
     const clickThrough = screen.getByRole("switch", { name: "Click-through" });
     expect(clickThrough).toHaveAccessibleDescription(/emergency shortcut/);
     await user.click(clickThrough);
-    expect(overlay("a")?.clickThrough).toBe(true);
+    await waitFor(() => expect(clickThrough).toBeChecked());
 
     await user.click(screen.getByRole("combobox", { name: "Refresh rate" }));
     await user.click(await screen.findByRole("option", { name: "60 FPS" }));
-    expect(overlay("a")?.refreshRate).toBe("fps60");
+    await waitFor(() => expect(config(backend, 1)?.refreshRate).toBe("fps60"));
 
     // The other overlays are untouched.
-    expect(overlay("b")).toMatchObject({ opacity: 80, clickThrough: false, refreshRate: "fps30" });
+    expect(config(backend, 2)).toMatchObject({
+      opacityPercent: 80,
+      clickThrough: false,
+      refreshRate: "fps30",
+    });
+  });
+
+  it("offers the pointer and screen sharing choices only where the system has them", async () => {
+    const { user, backend } = await open();
+
+    await user.click(await screen.findByRole("switch", { name: "Show the mouse pointer" }));
+    await waitFor(() => expect(config(backend, 1)?.showCursor).toBe(false));
+    const sharing = screen.getByRole("switch", { name: "Hide from screen sharing" });
+    expect(sharing).toHaveAccessibleDescription(/every overlay is hidden from screen sharing/);
+    await user.click(sharing);
+    await waitFor(() => expect(config(backend, 1)?.excludeFromCapture).toBe(true));
+  });
+
+  it("leaves out what the system cannot do", async () => {
+    await open({
+      appInfo: { platform: "macos" },
+      capture: { canHideCursor: false, canExcludeFromCapture: false },
+    });
+    await screen.findByRole("switch", { name: "Click-through" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("switch", { name: "Show the mouse pointer" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Hide from screen sharing" })).toBeNull();
   });
 
   it("freezes and resumes, hides and shows", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+    const { user, backend } = await open();
+    const state = () => backend.overlays()[0]?.state;
 
     await user.click(screen.getByRole("button", { name: "Freeze" }));
-    expect(overlay("a")?.state).toBe("frozen");
-    await user.click(screen.getByRole("button", { name: "Resume" }));
-    expect(overlay("a")?.state).toBe("live");
+    await user.click(await screen.findByRole("button", { name: "Resume" }));
+    await screen.findByRole("button", { name: "Freeze" });
+    expect(backend.callsOf("overlay_update")).toEqual([
+      { id: 1, patch: { frozen: true } },
+      { id: 1, patch: { frozen: false } },
+    ]);
 
     await user.click(screen.getByRole("button", { name: "Hide" }));
-    expect(overlay("a")?.state).toBe("hidden");
+    const show = await screen.findByRole("button", { name: "Show" });
+    expect(state()).toBe("hidden");
     expect(screen.getByRole("button", { name: "Freeze" })).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: "Show" }));
-    expect(overlay("a")?.state).toBe("live");
+    await user.click(show);
+    await screen.findByRole("button", { name: "Hide" });
+    expect(state()).toBe("live");
   });
 
   it("renames on Enter and refuses an empty name", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+    const { user, backend } = await open();
     const name = screen.getByRole("textbox", { name: "Name" });
 
     await user.clear(name);
@@ -114,78 +155,115 @@ describe("Overlay manager", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Enter a name.");
     await user.tab();
     expect(name).toHaveValue("Tutorial video");
-    expect(overlay("a")?.name).toBe("Tutorial video");
+    expect(backend.callsOf("overlay_update")).toEqual([]);
 
     await user.clear(name);
     await user.type(name, "  Lecture  {Enter}");
-    expect(overlay("a")?.name).toBe("Lecture");
-    expect(screen.getByRole("tab", { name: /Lecture/ })).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Lecture/ })).toBeInTheDocument();
+    expect(config(backend, 1)?.name).toBe("Lecture");
+  });
+
+  it("puts the old name back when the engine refuses the new one", async () => {
+    const { user, backend } = await open();
+    backend.failNext("overlay_update", {
+      code: "invalidInput",
+      message: "The name is not allowed.",
+    });
+    const name = screen.getByRole("textbox", { name: "Name" });
+
+    await user.clear(name);
+    await user.type(name, "Lecture{Enter}");
+
+    expect(await screen.findByText("The name is not allowed.")).toBeInTheDocument();
+    await waitFor(() => expect(name).toHaveValue("Tutorial video"));
   });
 
   it("duplicates an overlay and selects the copy", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+    const { user, backend } = await open();
 
     await user.click(screen.getByRole("button", { name: "Duplicate" }));
 
-    expect(useOverlaysStore.getState().overlays.map((item) => item.name)).toEqual([
+    const copy = await screen.findByRole("tab", { name: /Tutorial video copy/ });
+    expect(backend.overlays().map((item) => item.config.name)).toEqual([
       "Tutorial video",
-      "Tutorial video copy",
       "Build output",
       "Stock chart",
+      "Tutorial video copy",
     ]);
-    expect(screen.getByRole("tab", { name: /Tutorial video copy/ })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    await waitFor(() => expect(copy).toHaveAttribute("aria-selected", "true"));
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Tutorial video copy");
     // The pressed button was replaced with the panel: focus moves to the copy's tab.
-    expect(screen.getByRole("tab", { name: /Tutorial video copy/ })).toHaveFocus();
+    expect(copy).toHaveFocus();
   });
 
   it("asks before removing, and keeps the overlay on Cancel", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+    const { user, backend } = await open();
 
     await user.click(screen.getByRole("button", { name: "Remove" }));
     const dialog = screen.getByRole("dialog", { name: 'Remove "Tutorial video"?' });
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(useOverlaysStore.getState().overlays).toHaveLength(3);
+    expect(backend.overlays()).toHaveLength(3);
 
     await user.click(screen.getByRole("button", { name: "Remove" }));
     await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove" }));
 
-    expect(useOverlaysStore.getState().overlays.map((item) => item.id)).toEqual(["b", "c"]);
-    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Build output");
     expect(await screen.findByText("Overlay removed")).toBeInTheDocument();
+    expect(backend.overlays().map((item) => item.id)).toEqual([2, 3]);
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Build output");
     // Focus is not lost with the removed overlay.
     await waitFor(() => expect(document.body).not.toHaveFocus());
   });
 
-  it("explains a lost source and offers to pick another", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+  it("explains a lost source and reconnects it", async () => {
+    const { user, backend } = await open();
 
     await user.click(screen.getByRole("tab", { name: /Stock chart/ }));
 
-    expect(screen.getByRole("alert")).toHaveTextContent("The source is no longer available");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("The source is no longer available");
+    expect(alert).toHaveTextContent("The window was closed or the display was disconnected.");
     expect(screen.getByRole("button", { name: "Freeze" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Hide" })).toBeDisabled();
-    await user.click(screen.getByRole("link", { name: "Choose a source" }));
-    expect(screen.getByRole("heading", { level: 1, name: "New capture" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Duplicate" })).toBeDisabled();
+
+    await user.click(within(alert).getByRole("button", { name: "Reconnect" }));
+
+    expect(await screen.findByText("Reconnected")).toBeInTheDocument();
+    expect(backend.callsOf("overlay_update")).toEqual([
+      { id: 3, patch: { target: { kind: "monitor", id: 2 } } },
+    ]);
+    await waitFor(() => expect(screen.queryByText("The source is no longer available")).toBeNull());
+    expect(screen.getByRole("button", { name: "Freeze" })).toBeEnabled();
+  });
+
+  it("says so when the source is still gone", async () => {
+    const { user, backend } = await open();
+    await user.click(screen.getByRole("tab", { name: /Stock chart/ }));
+    backend.failNext("overlay_update", {
+      code: "sourceUnavailable",
+      message: "This window or monitor is no longer available.",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    expect(
+      await screen.findByText("That window or display is no longer there."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("The source is no longer available")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  });
+
+  it("shows a source that is lost while the screen is open", async () => {
+    const { backend } = await open();
+    await backend.loseSource(1);
+    expect(await screen.findByText("The source is no longer available")).toBeInTheDocument();
   });
 
   it("falls back to the first overlay when the selected one is closed elsewhere", async () => {
-    mockAppInfo();
-    seed();
-    const { user } = renderApp("/overlays");
+    const { user } = await open();
     await user.click(screen.getByRole("tab", { name: /Build output/ }));
 
-    const { overlays, replaceAll } = useOverlaysStore.getState();
-    replaceAll(overlays.filter((item) => item.id !== "b"));
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("overlay_close", { id: 2 });
 
     await waitFor(() =>
       expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Tutorial video"),

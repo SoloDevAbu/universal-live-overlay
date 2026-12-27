@@ -5,8 +5,9 @@ import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router";
 import { AppProviders } from "@/app/AppProviders";
 import { AppRoutes } from "@/app/AppRoutes";
+import { type FakeBackend, type FakeBackendOptions, installFakeBackend } from "@/dev/fakeBackend";
 import type { AppInfo, OverlayInfo } from "@/ipc/commands";
-import type { Layout, Overlay } from "@/ipc/models";
+import type { Layout } from "@/ipc/models";
 
 export const APP_INFO: AppInfo = {
   version: "0.1.0",
@@ -25,6 +26,14 @@ export function mockAppInfo(info: AppInfo = APP_INFO): void {
     },
     { shouldMockEvents: true },
   );
+}
+
+/**
+ * Answers every command the way the native side does, from memory. Returns
+ * the stand-in, to look at what was called and to play failures.
+ */
+export function mockBackend(options: FakeBackendOptions = {}): FakeBackend {
+  return installFakeBackend(options);
 }
 
 /** Renders the whole app (providers, shell and screens) at `path`. */
@@ -51,31 +60,20 @@ export function renderUi(ui: ReactElement) {
   return { user, ...view };
 }
 
-export function makeOverlay(patch: Partial<Overlay> = {}): Overlay {
-  return {
-    id: "overlay-1",
-    name: "Tutorial video",
-    sourceKind: "window",
-    sourceLabel: "Browser",
-    state: "live",
-    opacity: 100,
-    clickThrough: false,
-    alwaysOnTop: true,
-    refreshRate: "fps30",
-    ...patch,
-  };
-}
-
 /** An overlay in the shape the engine reports it, for events and commands. */
-export function makeOverlayInfo(name = "Tutorial video"): OverlayInfo {
+export function makeOverlayInfo(
+  name = "Tutorial video",
+  id = 1,
+  target: OverlayInfo["config"]["source"]["target"] = { kind: "window", id: 101 },
+): OverlayInfo {
   return {
-    id: 1,
+    id,
     config: {
       name,
       source: {
-        target: { kind: "window", id: 101 },
-        label: "Browser",
-        appName: "Browser",
+        target,
+        label: target.kind === "window" ? "Browser" : "Display 2",
+        appName: target.kind === "window" ? "Browser" : "",
         stableKey: "",
       },
       crop: null,
