@@ -106,10 +106,63 @@ edited, and a test pins the content of each one. Only configuration is stored, n
 Library crates return typed errors (`thiserror`). Commands map them to `CommandError` and log
 the detail with `tracing`. Logs must not contain window titles, screen content or personal data.
 
+## macOS decisions (Phase 1M)
+
+- **ScreenCaptureKit binding: `objc2-screen-capture-kit`**, not the `screencapturekit` crate.
+  It is generated from Apple's headers, so it covers the whole API and follows new macOS
+  releases; it is the same `objc2` family Tauri already brings in, so AppKit, Metal, Core
+  Media and IOSurface objects pass between crates without conversion; and it adds no Swift
+  bridge or build-time toolchain. The cost is that calls are `unsafe` and need our own safe
+  wrapper, which is `ulo_platform_macos::capture`.
+- **Overlay window: a borderless, non-activating `NSPanel`** at the floating level, with a
+  layer-hosting content view whose layer is a `CAMetalLayer`. A panel never takes keyboard
+  focus from the application the user is working in. It joins all Spaces and sits beside
+  full-screen applications.
+- **Frame path.** ScreenCaptureKit delivers an IOSurface. `newTextureWithDescriptor:iosurface:plane:`
+  wraps it as a Metal texture that shares the same memory, one render pass draws it into the
+  layer's drawable, and the drawable is presented. No pixel is copied or touched by the CPU.
+  Cropping is a texture-coordinate rectangle in the same pass, so it costs nothing extra.
+- **Threads.** Frames are drawn on the thread that delivers them (ScreenCaptureKit's sample
+  queue), not on the main thread, so a busy UI cannot stall an overlay. AppKit objects stay on
+  the main thread; the presenter only uses the thread-safe `nextDrawable`.
+- **Backpressure: drop, never queue.** At most two frames are in flight per overlay. A frame
+  arriving while the GPU or display is behind is dropped, so latency cannot build up and the
+  capture thread never blocks.
+- **Scheduling.** An overlay utility is rarely the frontmost application, and macOS throttles
+  background processes. While an overlay is live the application holds a `LiveActivity`
+  (no App Nap, no timer coalescing), and frames are delivered on serial dispatch queues at the
+  user-interactive class. Anything that paces frames uses a strict dispatch timer, never a
+  sleeping thread: on the CI runner a 16 ms `thread::sleep` was up to 67 ms late at any thread
+  class, while a strict timer was at most 1.6 ms late. The activity is dropped when no overlay
+  is live; Phase 4's session manager owns it.
+- **Hidden overlays cost nothing.** A frame for a hidden or closing overlay is skipped before
+  any GPU work. When the system is slow to hand out a drawable (covered window, sleeping
+  display) the presenter backs off for half a second instead of waiting on every frame.
+- **Closing.** A panel first stops its presenters, waits (bounded) for frames still on the
+  GPU, then closes. Timing statistics keep a fixed window of recent frames, so a long-running
+  overlay does not grow. **Known leak:** each closed overlay that showed at least one frame
+  leaves about one buffer of its own size allocated (see [PROGRESS.md](PROGRESS.md)).
+- **Surface reuse.** A frame marks its IOSurface "in use" until the GPU has finished with it,
+  which keeps ScreenCaptureKit from recycling a surface that is still being read.
+- **Pixels and colour.** BGRA 8-bit, non-sRGB formats from capture to drawable, so bytes pass
+  through unchanged (verified pixel-exact in tests). HDR and wide-colour sources are not
+  handled yet and are a Phase 5 question.
+- **Opacity** is the window's alpha, applied by the window server, not a per-pixel blend.
+- **Scale (Retina).** Windows are placed in points; the layer's drawable is sized in pixels
+  from the window's backing scale factor. Mapping to `ulo-core`'s pixel coordinates across
+  mixed-scale displays is Phase 5.
+- **Self-capture.** A display capture excludes this application's own windows through the
+  content filter. This only works once the application owns a window, so an overlay is created
+  before its capture starts.
+- **Shader** is compiled from source once at start-up. This avoids needing Xcode's Metal
+  compiler in the build; precompiling is an option if start-up time ever shows it.
+- **Permission.** Nothing asks for Screen Recording implicitly. `capture::has_permission`
+  only reads the state, every capture call fails with `PermissionDenied` instead of prompting,
+  and `capture::request_permission` is the single explicit request, for the onboarding flow.
+
 ## Decisions still open
 
-Made in the phase that has the evidence, then recorded here: the ScreenCaptureKit binding and
-the macOS overlay window type (Phase 1M), the platform trait shapes (Phase 4).
+The platform trait shapes (Phase 4).
 
 ## Windows decisions (Phase 1W)
 

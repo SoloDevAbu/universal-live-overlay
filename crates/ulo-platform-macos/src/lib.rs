@@ -1,6 +1,39 @@
 //! macOS implementation: ScreenCaptureKit, Metal and AppKit overlay windows.
 //! The crate is empty on every other system.
+//!
+//! The frame path, which never leaves the GPU:
+//!
+//! ```text
+//! ScreenCaptureKit (or the synthetic source)
+//!    │  IOSurface, delivered on the source's own thread
+//!    ▼
+//! OverlayPresenter ── wraps the IOSurface as a Metal texture (no copy),
+//!    │                draws it cropped and scaled into the layer's drawable
+//!    ▼
+//! CAMetalLayer inside a borderless NSPanel
+//! ```
 #![cfg(target_os = "macos")]
+
+mod activity;
+pub mod capture;
+mod error;
+mod frame;
+mod gpu;
+mod overlay;
+mod renderer;
+pub mod standalone;
+mod stats;
+pub mod synthetic;
+
+pub use activity::LiveActivity;
+pub use error::MacError;
+pub use frame::{Frame, Surface, host_time_now};
+pub use gpu::GpuContext;
+/// Proof of running on the main thread, needed to create overlay windows.
+pub use objc2::MainThreadMarker;
+pub use overlay::{OverlayOptions, OverlayPanel, OverlayPresenter, PresentOutcome};
+pub use renderer::{DrawParams, Renderer};
+pub use stats::{PresenterStats, StatsSnapshot};
 
 use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
 
