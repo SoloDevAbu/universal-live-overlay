@@ -375,17 +375,56 @@ describe("shortcuts store", () => {
     expect(findConflict(bindings, "Ctrl+F1", "newCapture")).toBeUndefined();
   });
 
-  it("assigns, clears and resets", () => {
+  it("has the defaults the native side has", () => {
+    // Pinned on both sides: `ulo_core::shortcuts` tests the same five.
+    expect(defaultBindings()).toEqual({
+      emergency: "Ctrl+Alt+Shift+Backspace",
+      toggleAll: "Ctrl+Alt+Shift+H",
+      newCapture: "Ctrl+Alt+Shift+N",
+      toggleClickThrough: "Ctrl+Alt+Shift+T",
+      toggleFreeze: "Ctrl+Alt+Shift+F",
+    });
+  });
+
+  it("assigns, clears, takes over and resets outside the desktop app", async () => {
     const store = useShortcutsStore.getState();
-    store.assign("newCapture", "Ctrl+F1");
-    store.assign("toggleAll", null);
+    await store.assign("newCapture", "Ctrl+F1");
+    await store.assign("toggleAll", null);
+    await store.assign("toggleFreeze", "Ctrl+F1", true);
     expect(useShortcutsStore.getState().bindings).toMatchObject({
-      newCapture: "Ctrl+F1",
+      newCapture: null,
       toggleAll: null,
+      toggleFreeze: "Ctrl+F1",
     });
 
-    store.resetAll();
+    await store.resetAll();
     expect(useShortcutsStore.getState().bindings).toEqual(defaultBindings());
+    expect(store.follow()).toBeTypeOf("function");
+  });
+
+  it("takes the list of the native side as it is", () => {
+    useShortcutsStore.getState().replaceAll([
+      {
+        action: "emergency",
+        accelerator: "F9",
+        defaultAccelerator: "Ctrl+Alt+Shift+Backspace",
+        status: "unavailable",
+      },
+      { action: "toggleAll", accelerator: null, defaultAccelerator: "F1", status: "off" },
+      {
+        action: "overlay:3:toggle",
+        accelerator: "Alt+3",
+        defaultAccelerator: null,
+        status: "active",
+      },
+    ]);
+    const { bindings, statuses } = useShortcutsStore.getState();
+    expect(bindings).toEqual({ emergency: "F9", toggleAll: null, "overlay:3:toggle": "Alt+3" });
+    expect(statuses).toEqual({
+      emergency: "unavailable",
+      toggleAll: "off",
+      "overlay:3:toggle": "active",
+    });
   });
 });
 

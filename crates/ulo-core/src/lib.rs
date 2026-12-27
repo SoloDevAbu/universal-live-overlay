@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod ipc;
 pub mod refresh;
 pub mod settings;
+pub mod shortcuts;
 
 pub use geometry::{Point, Rect, Size};
 pub use refresh::RefreshRate;

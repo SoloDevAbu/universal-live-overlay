@@ -1,6 +1,7 @@
 import { ShieldAlert, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  Badge,
   Button,
   ConfirmDialog,
   IconButton,
@@ -10,6 +11,7 @@ import {
   Section,
   ShortcutKeys,
 } from "@/components/ui";
+import { isCommandError } from "@/ipc/commands";
 import { useOverlayList } from "@/stores/overlays";
 import {
   EMERGENCY_ACTION_ID,
@@ -21,13 +23,22 @@ import {
 import { showToast } from "@/stores/toasts";
 import { ShortcutRecorderDialog } from "./ShortcutRecorderDialog";
 
+/** What to tell the user when the native side refused a change. */
+function failureMessage(error: unknown): string {
+  return isCommandError(error) ? error.message : "The shortcut could not be changed.";
+}
+
 export function ShortcutsScreen() {
   const bindings = useShortcutsStore((store) => store.bindings);
+  const statuses = useShortcutsStore((store) => store.statuses);
+  const follow = useShortcutsStore((store) => store.follow);
   const assign = useShortcutsStore((store) => store.assign);
   const resetAll = useShortcutsStore((store) => store.resetAll);
   const overlays = useOverlayList();
   const [editing, setEditing] = useState<ShortcutAction>();
   const [confirmingReset, setConfirmingReset] = useState(false);
+
+  useEffect(() => follow(), [follow]);
 
   const overlayActions: ShortcutAction[] = overlays.map((overlay) => ({
     id: overlayActionId(String(overlay.id)),
@@ -39,6 +50,14 @@ export function ShortcutsScreen() {
   function renderRow(action: ShortcutAction) {
     const shortcut = bindings[action.id] ?? null;
     const isEmergency = action.id === EMERGENCY_ACTION_ID;
+    // The system refused the keys, usually because another program has them.
+    const unavailable = shortcut !== null && statuses[action.id] === "unavailable";
+    let description = action.description;
+    if (unavailable) {
+      description = isEmergency
+        ? "These keys do not work right now, probably because another program uses them. Choose other keys. Until then, use Emergency recovery in the tray menu."
+        : "These keys do not work right now, probably because another program uses them. Choose other keys.";
+    }
     return (
       <ListItem
         key={action.id}
@@ -48,9 +67,10 @@ export function ShortcutsScreen() {
           ) : undefined
         }
         title={action.label}
-        description={action.description}
+        description={description}
         actions={
           <>
+            {unavailable ? <Badge tone="warning">Not working</Badge> : null}
             {shortcut ? (
               <ShortcutKeys shortcut={shortcut} />
             ) : (
@@ -71,7 +91,15 @@ export function ShortcutsScreen() {
               <IconButton
                 label={`Remove shortcut for ${action.label}`}
                 disabled={!shortcut}
-                onClick={() => assign(action.id, null)}
+                onClick={() => {
+                  assign(action.id, null).catch((error: unknown) => {
+                    showToast({
+                      tone: "error",
+                      title: "Shortcut not removed",
+                      description: failureMessage(error),
+                    });
+                  });
+                }}
               >
                 <X aria-hidden="true" />
               </IconButton>
@@ -113,10 +141,10 @@ export function ShortcutsScreen() {
           actions={allActions}
           bindings={bindings}
           onClose={() => setEditing(undefined)}
-          onSave={(shortcut, replacedActionId) => {
-            if (replacedActionId) assign(replacedActionId, null);
-            assign(editing.id, shortcut);
-          }}
+          onSave={(shortcut, replacedActionId) =>
+            assign(editing.id, shortcut, replacedActionId !== undefined)
+          }
+          failureMessage={failureMessage}
         />
       ) : null}
 
@@ -127,8 +155,15 @@ export function ShortcutsScreen() {
         description="Every shortcut goes back to its default, and shortcuts for single overlays are removed."
         confirmLabel="Reset"
         onConfirm={() => {
-          resetAll();
-          showToast({ title: "Shortcuts reset to defaults" });
+          resetAll().then(
+            () => showToast({ title: "Shortcuts reset to defaults" }),
+            (error: unknown) =>
+              showToast({
+                tone: "error",
+                title: "Shortcuts not reset",
+                description: failureMessage(error),
+              }),
+          );
         }}
       />
     </>

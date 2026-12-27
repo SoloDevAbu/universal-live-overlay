@@ -77,6 +77,11 @@ pub enum ErrorCode {
     SourceUnavailable,
     /// The system does not allow this window or monitor to be captured.
     SourceRefused,
+    /// The key combination belongs to another action of this app.
+    ShortcutTaken,
+    /// The system refused the key combination, usually because another
+    /// program has it.
+    ShortcutUnavailable,
 }
 
 /// Result of the `capture_status` command: what the system can do and
@@ -92,6 +97,13 @@ pub struct CaptureStatus {
 /// Name of the event that carries every overlay (`OverlayInfo[]`) to the
 /// frontend after any of them was created, changed, lost or closed.
 pub const OVERLAYS_CHANGED_EVENT: &str = "overlays:changed";
+
+/// Name of the event that asks the main window to open a screen. The payload
+/// is the screen's path, such as `/capture`.
+pub const NAVIGATE_EVENT: &str = "app:navigate";
+
+/// The capture selector's path, for [`NAVIGATE_EVENT`].
+pub const CAPTURE_SCREEN_PATH: &str = "/capture";
 
 /// How the settings database came up when the app started. Anything other
 /// than `Ok` is shown to the user once, because it means data was set aside

@@ -6,6 +6,7 @@
  */
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import type { ShortcutInfo } from "@/ipc/bindings/ShortcutInfo";
 import type {
   AppInfo,
   CaptureStatus,
@@ -99,6 +100,15 @@ export interface FakeBackend {
   window: { x: number; y: number; scale: number };
 }
 
+/** The built-in shortcuts, as `ulo_core::shortcuts` defines them. */
+const SHORTCUT_DEFAULTS: Record<string, string | null> = {
+  emergency: "Ctrl+Alt+Shift+Backspace",
+  toggleAll: "Ctrl+Alt+Shift+H",
+  newCapture: "Ctrl+Alt+Shift+N",
+  toggleClickThrough: "Ctrl+Alt+Shift+T",
+  toggleFreeze: "Ctrl+Alt+Shift+F",
+};
+
 function fail(code: CommandError["code"], message: string): never {
   throw { code, message } satisfies CommandError;
 }
@@ -126,6 +136,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let overlays = options.overlays ?? [];
   let nextId = overlays.reduce((max, overlay) => Math.max(max, overlay.id), 0) + 1;
   const failures = new Map<string, CommandError[]>();
+  let shortcuts: Record<string, string | null> = { ...SHORTCUT_DEFAULTS };
   const holds = new Map<string, Promise<void>>();
   const windowGeometry = { x: 200, y: 100, scale: 1 };
 
@@ -225,6 +236,21 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     return next;
   }
 
+  function shortcutList(): ShortcutInfo[] {
+    return Object.entries(shortcuts).map(([action, accelerator]) => ({
+      action,
+      accelerator,
+      defaultAccelerator: SHORTCUT_DEFAULTS[action] ?? null,
+      status: accelerator === null ? "off" : "active",
+    }));
+  }
+
+  async function shortcutsChanged(): Promise<ShortcutInfo[]> {
+    const list = shortcutList();
+    await emit("shortcuts:changed", list);
+    return list;
+  }
+
   async function answer(command: string, args: Record<string, unknown>): Promise<unknown> {
     switch (command) {
       case "app_info":
@@ -276,6 +302,39 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       case "overlay_close":
         find(args.id);
         overlays = overlays.filter((overlay) => overlay.id !== args.id);
+        await changed();
+        return undefined;
+      case "shortcuts_list":
+        return shortcutList();
+      case "shortcut_set": {
+        const action = String(args.action);
+        const accelerator = (args.accelerator as string | null) ?? null;
+        const holder = Object.keys(shortcuts).find(
+          (other) => other !== action && accelerator !== null && shortcuts[other] === accelerator,
+        );
+        if (holder && (!args.takeOver || holder === "emergency")) {
+          fail("shortcutTaken", "Another action already uses this shortcut.");
+        }
+        if (holder) shortcuts[holder] = null;
+        shortcuts[action] = accelerator;
+        return shortcutsChanged();
+      }
+      case "shortcut_reset":
+        shortcuts[String(args.action)] = SHORTCUT_DEFAULTS[String(args.action)] ?? null;
+        return shortcutsChanged();
+      case "shortcuts_reset_all":
+        shortcuts = { ...SHORTCUT_DEFAULTS };
+        return shortcutsChanged();
+      case "shortcuts_set_recording":
+        return undefined;
+      case "overlays_emergency_recover":
+        overlays = overlays.map((overlay) => {
+          const next = {
+            ...overlay,
+            config: { ...overlay.config, clickThrough: false, visible: false },
+          };
+          return { ...next, state: stateOf(next) };
+        });
         await changed();
         return undefined;
       // The window calls the capture preview makes to find its place on screen.

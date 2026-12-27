@@ -9,7 +9,10 @@ const TEXT: Record<ErrorCode, string | undefined> = {
   unsupported: "Screen capture is not available on this system.",
   notFound: "That overlay no longer exists.",
   storage: "The change could not be saved to disk.",
-  // The native side words these two itself (which value was wrong, or a general failure).
+  // The native side words these itself (which value was wrong, who holds a
+  // shortcut, or a general failure).
+  shortcutTaken: undefined,
+  shortcutUnavailable: undefined,
   invalidInput: undefined,
   internal: undefined,
 };

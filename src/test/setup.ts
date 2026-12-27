@@ -37,6 +37,8 @@ const STORES = [
 afterEach(() => {
   cleanup();
   clearMocks();
+  // clearMocks leaves an empty shell behind, which stores take for the desktop app.
+  delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   // Stores are module singletons: put each back so tests cannot affect one another.
   for (const store of STORES) {
     (store as { setState: (state: unknown, replace: true) => void }).setState(

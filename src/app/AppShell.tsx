@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { onIpcEvent } from "@/ipc/events";
 import { cn } from "@/lib/cn";
 import { isMac } from "@/lib/platform";
 import { useAppInfoStore } from "@/stores/appInfo";
@@ -37,6 +38,15 @@ export function AppShell() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [navigate]);
+
+  // The tray menu and the "new capture" shortcut ask for a screen by path.
+  useEffect(
+    () =>
+      onIpcEvent("app:navigate", (path) => {
+        if (APP_ROUTES.some((route) => route.path === path)) navigate(path);
+      }),
+    [navigate],
+  );
 
   // After navigation, name the window after the screen and move focus to its
   // heading, so keyboard and screen-reader users land in the new content.

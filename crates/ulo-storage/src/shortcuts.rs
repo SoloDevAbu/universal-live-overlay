@@ -20,6 +20,18 @@ pub struct ShortcutBinding {
     pub accelerator: Option<String>,
 }
 
+/// One step of [`Shortcuts::apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutWrite<'a> {
+    /// As [`Shortcuts::set`].
+    Set {
+        action: &'a str,
+        accelerator: Option<&'a str>,
+    },
+    /// As [`Shortcuts::reset`].
+    Reset { action: &'a str },
+}
+
 #[derive(Debug)]
 pub struct Shortcuts<'a> {
     conn: &'a Connection,
@@ -84,6 +96,31 @@ impl<'a> Shortcuts<'a> {
             .conn
             .execute("DELETE FROM shortcuts WHERE action = ?1", params![action])?
             > 0)
+    }
+
+    /// Makes several changes as one: all of them are stored, or, when one
+    /// fails, none. With `clear_first` every stored choice is dropped before
+    /// the writes. The writes run in their order, so a combination can be
+    /// taken from one action and given to another.
+    pub fn apply(&self, clear_first: bool, writes: &[ShortcutWrite<'_>]) -> Result<()> {
+        // Rolls back when dropped without a commit.
+        let transaction = self.conn.unchecked_transaction()?;
+        if clear_first {
+            self.reset_all()?;
+        }
+        for write in writes {
+            match *write {
+                ShortcutWrite::Set {
+                    action,
+                    accelerator,
+                } => self.set(action, accelerator)?,
+                ShortcutWrite::Reset { action } => {
+                    self.reset(action)?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Forgets every stored choice. Returns how many there were.
@@ -174,6 +211,66 @@ mod tests {
         // A freed combination can be reused.
         shortcuts.set("first", None).expect("off");
         shortcuts.set("second", Some("Ctrl+1")).expect("reuse");
+    }
+
+    #[test]
+    fn several_changes_are_stored_together_or_not_at_all() {
+        let storage = Storage::open_in_memory().expect("open");
+        let shortcuts = storage.shortcuts();
+        shortcuts.set("first", Some("Ctrl+1")).expect("set");
+        shortcuts.set("second", Some("Ctrl+2")).expect("set");
+        let before = shortcuts.list().expect("list");
+
+        // Moves a combination from one action to another.
+        shortcuts
+            .apply(
+                false,
+                &[
+                    ShortcutWrite::Set {
+                        action: "first",
+                        accelerator: None,
+                    },
+                    ShortcutWrite::Set {
+                        action: "third",
+                        accelerator: Some("Ctrl+1"),
+                    },
+                    ShortcutWrite::Reset { action: "second" },
+                ],
+            )
+            .expect("apply");
+        let moved = [binding("first", None), binding("third", Some("Ctrl+1"))];
+        assert_eq!(shortcuts.list().expect("list"), moved);
+
+        // The last step fails: the steps before it are undone, including
+        // the clearing.
+        for clear_first in [false, true] {
+            let failed = shortcuts.apply(
+                clear_first,
+                &[
+                    ShortcutWrite::Set {
+                        action: "first",
+                        accelerator: Some("Ctrl+9"),
+                    },
+                    ShortcutWrite::Set {
+                        action: "fourth",
+                        accelerator: Some("Ctrl+9"),
+                    },
+                ],
+            );
+            assert!(matches!(failed, Err(StorageError::AcceleratorTaken { .. })));
+            assert_eq!(shortcuts.list().expect("list"), moved);
+        }
+
+        shortcuts
+            .apply(
+                true,
+                &[ShortcutWrite::Set {
+                    action: "second",
+                    accelerator: Some("Ctrl+2"),
+                }],
+            )
+            .expect("clear and write");
+        assert_eq!(shortcuts.list().expect("list"), before[1..]);
     }
 
     #[test]
