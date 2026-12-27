@@ -7,9 +7,14 @@
 //! held while waiting for another thread.
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use block2::RcBlock;
+use dispatch2::{
+    _dispatch_source_type_timer, DispatchObject, DispatchQoS, DispatchQueue, DispatchRetained,
+    DispatchSource, DispatchTime, GlobalQueueIdentifier,
+};
 use ulo_core::engine::{
     AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, SessionEndReason, SessionId,
     SessionTuning,
@@ -23,9 +28,17 @@ use crate::frame::{Frame, host_time_now};
 use crate::overlay::OverlayPresenter;
 use crate::renderer::DrawParams;
 
-/// How often a session looks whether its source still exists and how large
-/// it is. Only while samples arrive; a silent capture is not polled.
+/// How often a session looks, while samples arrive, whether its source
+/// still exists and how large it is.
 const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How often a session that is being watched looks for its source when no
+/// sample arrives. ScreenCaptureKit says nothing when a captured window is
+/// closed: the stream just falls silent, exactly as it does for a window
+/// that stands still. The timer may be late by the leeway, so the system
+/// can fire it together with other work.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+const WATCH_LEEWAY: Duration = Duration::from_millis(500);
 
 /// Time between frames while no overlay wants any. ScreenCaptureKit cannot
 /// pause a stream without ending it, so it is slowed until it costs next to
@@ -56,6 +69,50 @@ pub(crate) struct View {
 impl View {
     fn wants_frames(&self) -> bool {
         self.visible && !self.frozen
+    }
+}
+
+/// A slow timer that asks a hub to look for its source. Stops when dropped.
+struct Watch(DispatchRetained<DispatchSource>);
+
+impl Watch {
+    fn start(hub: Weak<Hub>) -> Self {
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::Utility,
+        ));
+        // SAFETY: the timer source type takes no handle, and a mask of 0
+        // makes an ordinary timer the system may coalesce.
+        let timer = unsafe {
+            DispatchSource::new(
+                (&raw const _dispatch_source_type_timer).cast_mut(),
+                0,
+                0,
+                Some(&queue),
+            )
+        };
+        let handler = RcBlock::new(move || {
+            if let Some(hub) = hub.upgrade() {
+                hub.watch();
+            }
+        });
+        // SAFETY: libdispatch copies the block, which captures only a weak
+        // reference that may be used from any thread.
+        unsafe { timer.set_event_handler_with_block(RcBlock::as_ptr(&handler)) };
+        timer.set_timer(
+            DispatchTime::NOW,
+            WATCH_INTERVAL.as_nanos() as u64,
+            WATCH_LEEWAY.as_nanos() as u64,
+        );
+        timer.activate();
+        Self(timer)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // Does not wait for a handler that is running, so it is safe to
+        // drop from inside the handler too.
+        self.0.cancel();
     }
 }
 
@@ -146,6 +203,8 @@ struct State {
     requested: StreamSettings,
     control: Option<StreamControl>,
     last_source_check: Duration,
+    /// Runs while some overlay wants this session's frames.
+    watch: Option<Watch>,
 }
 
 impl State {
@@ -179,6 +238,8 @@ pub(crate) struct Hub {
     source: SourceRef,
     events: EventSink,
     gauge: Arc<ActivityGauge>,
+    /// The hub itself, for the watch timer.
+    me: Weak<Hub>,
     /// 0 while the capture runs, otherwise why it ended. Separate from the
     /// lock so that asking never waits for a frame being drawn.
     ended: AtomicU8,
@@ -233,19 +294,22 @@ impl Hub {
             },
             control: None,
             last_source_check: now(),
+            watch: None,
         };
         state.requested = state.settings();
-        let hub = Arc::new(Self {
+        let hub = Arc::new_cyclic(|me| Self {
             id,
             source,
             events,
             gauge,
+            me: me.clone(),
             ended: AtomicU8::new(0),
             state: Mutex::new(state),
         });
         {
             let mut state = lock(&hub.state);
             hub.set_active(&mut state, tuning.demand.is_some());
+            hub.sync_watch(&mut state);
         }
         hub
     }
@@ -285,6 +349,32 @@ impl Hub {
         }
     }
 
+    /// Starts or stops the watch timer: it runs while the capture is alive,
+    /// has a source that can go away, and some overlay wants its frames. A
+    /// session nobody watches has no timer; it looks for its source the
+    /// moment a demand returns.
+    fn sync_watch(&self, state: &mut State) {
+        let wanted = !state.closed
+            && self.ended().is_none()
+            && self.source != SourceRef::Synthetic
+            && state.tuning.demand.is_some();
+        if !wanted {
+            state.watch = None;
+        } else if state.watch.is_none() {
+            state.watch = Some(Watch::start(self.me.clone()));
+        }
+    }
+
+    /// The watch timer fired.
+    fn watch(&self) {
+        let mut state = lock(&self.state);
+        if state.closed || self.ended().is_some() {
+            return;
+        }
+        state.last_source_check = now();
+        self.look_at_source(&mut state);
+    }
+
     /// Records the end of the capture and reports it, once.
     fn end(&self, state: &mut State, reason: SessionEndReason) {
         if self
@@ -295,6 +385,7 @@ impl Hub {
             return;
         }
         self.set_active(state, false);
+        self.sync_watch(state);
         self.events.send(BackendEvent::SessionEnded {
             session: self.id,
             reason,
@@ -364,6 +455,11 @@ impl Hub {
             return;
         }
         state.last_source_check = now;
+        self.look_at_source(state);
+    }
+
+    /// Ends the session when its source is gone, and follows its size.
+    fn look_at_source(&self, state: &mut State) {
         let size = match self.source {
             SourceRef::Synthetic => return,
             SourceRef::Display(id) => {
@@ -413,6 +509,9 @@ impl Hub {
         }
         self.set_active(&mut state, tuning.demand.is_some());
         state.reconfigure();
+        // With a returning demand the timer fires at once, so a source that
+        // went away while nobody watched is noticed now.
+        self.sync_watch(&mut state);
     }
 
     /// Starts showing this session in an overlay, with the newest frame at once.
@@ -469,6 +568,7 @@ impl Hub {
         state.last_frame = None;
         state.control = None;
         self.set_active(&mut state, false);
+        self.sync_watch(&mut state);
     }
 
     #[cfg(test)]

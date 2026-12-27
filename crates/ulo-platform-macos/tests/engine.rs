@@ -777,8 +777,11 @@ mod macos {
         );
 
         // Closing the source ends the session, once, and the overlay stays
-        // with its last frame as "source lost".
+        // with its last frame as "source lost". The window object goes too,
+        // as it does when another application closes a window: only then
+        // does the window server forget the window.
         window.close();
+        drop(window);
         let mut ended = Vec::new();
         let mut collect = |rig: &Rig| {
             ended.extend(
