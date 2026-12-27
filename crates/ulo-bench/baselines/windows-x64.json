@@ -191,11 +191,207 @@
           }
         }
       }
+    },
+    {
+      "name": "engine_window_720p_60_x1",
+      "source": "window",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 60,
+      "overlays": 1,
+      "duration_ms": 5000,
+      "metrics": {
+        "cpu_percent": {
+          "value": 5.337,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "fps": {
+          "value": 49.995,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.35,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 31.324,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 9.725,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 3.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 25.353,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 10.0
+          }
+        },
+        "memory_mb": {
+          "value": 5.785,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "engine_window_720p_60_x4",
+      "source": "window",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 60,
+      "overlays": 4,
+      "duration_ms": 5000,
+      "metrics": {
+        "cpu_percent": {
+          "value": 12.106,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "fps": {
+          "value": 43.796,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.35,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 46.407,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 11.716,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 3.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 39.248,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 10.0
+          }
+        },
+        "memory_mb": {
+          "value": 6.094,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "engine_window_720p_60_x8",
+      "source": "window",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 60,
+      "overlays": 8,
+      "duration_ms": 5000,
+      "metrics": {
+        "cpu_percent": {
+          "value": 22.849,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "fps": {
+          "value": 45.822,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.35,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 31.879,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 6.625,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 3.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 30.801,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 10.0
+          }
+        },
+        "memory_mb": {
+          "value": 6.496,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
     }
   ],
   "notes": [],
   "baseline_notes": [
     "Recorded on a GitHub-hosted Windows runner, which has no GPU: Direct3D and the desktop compositor both run in software. The compositor there refreshes below 60 times a second and unevenly, and that, not the app, limits fps and causes the dropped frames. So fps has a relative tolerance of 0.35 instead of 0.15, and dropped_percent an absolute tolerance of 15 points instead of 5. Runs of the same code gave 45.8 to 50.8 fps for synthetic_1080p_60.",
-    "cpu_percent is computed from processor cycle counts. The first recording used the process times Windows samples at its clock tick, which gave 1, 9 and 20 percent for the same workload in three runs; cycle counts gave 14.3 and 12.0."
+    "cpu_percent is computed from processor cycle counts. The first recording used the process times Windows samples at its clock tick, which gave 1, 9 and 20 percent for the same workload in three runs; cycle counts gave 14.3 and 12.0.",
+    "The engine_window_720p_60_x1, x4 and x8 scenarios (Phase 4W) run the whole engine on the real backend: that many 240x135 overlays of one animated 720p window on one shared capture session. fps is the mean per overlay. Their tolerances are those of window_capture_720p_60. One run was recorded; frame_interval_p95_ms moved between 31 and 46 ms across the three counts in that run, which is the runner's compositor, so its tolerance stays wide."
   ]
 }
