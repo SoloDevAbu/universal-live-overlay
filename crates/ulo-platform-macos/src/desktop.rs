@@ -409,9 +409,18 @@ mod tests {
         // frame on the primary one. The pointer there is not over it.
         assert!(!desktop.frame_contains_point(on_primary, (1700.0, 300.0)));
 
-        let on_second = desktop.to_pixels(points(1990.0, 290.0, 20.0, 20.0));
-        assert!(desktop.frame_contains_point(on_second, (2000.0, 300.0)));
-        assert!(!desktop.frame_contains_point(on_second, (1000.0, 150.0)));
+        let on_second = desktop.to_pixels(points(3100.0, 290.0, 20.0, 20.0));
+        assert_eq!(on_second, Rect::new(3100, 290, 20, 20));
+        assert!(desktop.frame_contains_point(on_second, (3110.0, 300.0)));
+        assert!(!desktop.frame_contains_point(on_second, (1555.0, 150.0)));
+
+        // A frame whose pixels lie where both displays have pixels is put on
+        // the primary display by `to_appkit`. The pointer is matched to
+        // where the window really is.
+        let in_both = Rect::new(1990, 290, 20, 20);
+        assert_eq!(desktop.to_appkit(in_both).1, 2.0);
+        assert!(desktop.frame_contains_point(in_both, (1000.0, 150.0)));
+        assert!(!desktop.frame_contains_point(in_both, (2000.0, 300.0)));
     }
 
     #[test]

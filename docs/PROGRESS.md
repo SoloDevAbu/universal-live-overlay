@@ -27,7 +27,10 @@ One short entry per phase, newest first. Details are in the pull requests.
   real hotkey path was run by hand (a key press shows the hidden window).
 - "Under the pointer" on a Mac with displays of different scaling: the pointer is compared
   with overlay frames in points, because the pixel rectangles of two such displays can
-  overlap. Unit-tested, never run on such a setup.
+  overlap. Unit-tested, never run on such a setup. The backend itself (Phase 4M,
+  `Desktop::to_appkit`) puts a frame whose pixels lie in such an overlap on the primary
+  display; the pointer follows where the window really is. Phase 13 needs a Mac with two
+  differently scaled displays to see whether overlays on the second display land right.
 - Keyboards with AltGr on Windows (Polish, US-International and others): Windows reports
   AltGr as Ctrl+Alt, so AltGr+Shift+N or T triggers the default shortcut and the letter is
   not typed. Known and not solved: every Ctrl+Alt combination has this on some layout, and
