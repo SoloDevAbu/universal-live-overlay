@@ -211,6 +211,9 @@ pub struct BackendStats {
     pub surfaces_destroyed: u64,
     /// Frames taken from capture sessions.
     pub frames_fetched: u64,
+    /// Times a source was asked for a current frame because an overlay
+    /// was owed one and none came.
+    pub fresh_frames_asked: u64,
     /// Frames of a monitor not handed on, because all that changed in them
     /// was an overlay showing its own last frame.
     pub frames_ignored: u64,
@@ -661,7 +664,10 @@ impl Runtime {
     fn renew_stale_sources(&mut self, now: Duration) {
         let mut lost = false;
         let Self {
-            sessions, surfaces, ..
+            sessions,
+            surfaces,
+            stats,
+            ..
         } = self;
         for (id, session) in sessions.iter_mut() {
             if session.fresh_due.is_none_or(|due| due > now) {
@@ -676,6 +682,7 @@ impl Runtime {
             }
             match capture.request_fresh_frame() {
                 Ok(()) => {
+                    stats.fresh_frames_asked += 1;
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
