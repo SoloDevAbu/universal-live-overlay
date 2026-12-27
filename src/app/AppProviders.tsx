@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect } from "react";
 import { Toaster, TooltipProvider } from "@/components/ui";
 import { onIpcEvent } from "@/ipc/events";
+import { overlayFromInfo } from "@/ipc/models";
 import { applyTheme } from "@/lib/theme";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useOverlaysStore } from "@/stores/overlays";
@@ -20,7 +21,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void useAppInfoStore.getState().load();
-    return onIpcEvent("overlays:changed", useOverlaysStore.getState().replaceAll);
+    return onIpcEvent("overlays:changed", (overlays) =>
+      useOverlaysStore.getState().replaceAll(overlays.map(overlayFromInfo)),
+    );
   }, []);
 
   return (

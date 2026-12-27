@@ -2,6 +2,63 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 4C: capture engine contract (done)
+
+- `ulo_core::engine`: the platform traits (`CaptureBackend`, `CaptureSession`, `OverlaySurface`),
+  source descriptions, the overlay configuration, the lifecycle state machine, the session
+  manager that shares one capture per source, frame pacing with adaptive slowdown, a window
+  pool, and the `Engine` that ties them together. The rules are in the module documentation
+  and summarized in [ARCHITECTURE.md](ARCHITECTURE.md#capture-engine-phase-4c).
+- A fake backend that keeps the same books as a real one and lets tests play the system:
+  deliver frames, close a source, refuse a capture, fail any call.
+- Commands `capture_status`, `capture_request_permission`, `sources_list`, `overlay_list`,
+  `overlay_create`, `overlay_update`, `overlay_close`, the event `overlays:changed`, their
+  generated TypeScript types and typed wrappers in `src/ipc/commands.ts`.
+- Tests: lifecycle, sharing, demand, pacing, pooling and every error path against the fake
+  backend; the commands by name through Tauri's mock runtime.
+- Windows and macOS still run on `UnavailableBackend`: overlays cannot be created there until
+  4W and 4M land. Debug builds on Linux run on the fake backend.
+
+**For 4W and 4M** (each track owns its platform crate and its one file in `src-tauri/src/platform/`):
+- Implement the three traits in the platform crate and return the backend from
+  `create_backend` in `platform/windows.rs` or `platform/macos.rs`. Nothing else in
+  `src-tauri` or `ulo-core` needs to change. If a track finds it must change the contract, it
+  says so in its pull request, because the other track is built on the same one.
+- Backend, sessions and surfaces must be `Send`. The engine calls from worker threads only, so
+  a backend may block on the main thread (AppKit) or its overlay thread (Win32). Events go
+  through the `EventSink` given to `create_backend`; sending must not block or call back.
+- Keep one `FramePacer` per connected surface and ask it before any GPU work; skip hidden and
+  frozen surfaces before that. A session with `demand: None` must cost nothing and must not be
+  ended. Apply `AdaptiveRate` where a still source costs something (macOS: idle samples,
+  `LiveActivity`, timers).
+- `release_surface` must pool the window (`SurfacePool`), and a reused window must show nothing
+  of its earlier content. This is what keeps the macOS overlay leak from growing.
+- `list_sources` leaves out the app's own windows and windows known to be refused, and
+  `start_session` returns `SourceRefused` for the rest. Fill `stable_key` and `app_key`: Phase 8
+  matches saved layouts with them.
+- Overlays must never appear in the app's own captures, whatever `exclude_from_capture` says.
+- Report `SessionEnded` once per ended session and keep the session object valid until
+  `stop_session`. After device loss, rebuild device and surfaces inside the backend and report
+  every session with `DeviceLost`.
+- Replace `without_a_backend_overlays_are_refused_cleanly` in `src-tauri/src/ipc_tests.rs`
+  with a test of the real flow on that system, and add the platform integration tests the
+  plan lists (several overlays on one source, exactly one session, everything released) and
+  the 1, 4 and 8 overlay benchmarks.
+
+**For later phases:**
+- Phase 5 adds appearance and zoom as new fields of `OverlayConfig` (with `#[serde(default)]`)
+  and `SurfaceSpec`, and reports user drags and resizes with `BackendEvent::SurfaceMoved`.
+- Phase 6 replaces the draft `Overlay` type and `overlayFromInfo` in `src/ipc/models.ts` with
+  `OverlayInfo`, and the local store actions with the overlay commands. `sources_list` is
+  called on demand; there is no event for a changed source list yet.
+- Phase 7: the emergency action and tray handlers run on the main thread and must hand over
+  to a worker thread before touching `EngineHost`. Hide-all is `overlay_update` per overlay
+  today; add an engine method if one call is needed.
+- Phase 8 mirrors `OverlayConfig` into `storage.overlays()` and restores from it. Nothing is
+  written to the database for overlays yet. `Engine::reconnect_overlay` and `overlay_update`
+  with a `target` are the hooks for recovery.
+- Phase 9 limits the number of overlays for the Free tier; the engine has no limit.
+
 ## Phase 1M: macOS capture and rendering proof (done)
 
 - `ulo-platform-macos`: ScreenCaptureKit capture of a display or window, a borderless

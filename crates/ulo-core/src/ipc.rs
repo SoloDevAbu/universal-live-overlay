@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::engine::{BackendCapabilities, PermissionState};
+
 /// Operating systems the app can run on. `Other` covers development builds on
 /// unsupported systems, where capture is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -67,7 +69,29 @@ pub enum ErrorCode {
     Unsupported,
     /// The frontend sent a value the command does not accept.
     InvalidInput,
+    /// The overlay the command names does not exist (any more).
+    NotFound,
+    /// The user has not allowed the app to capture the screen.
+    PermissionDenied,
+    /// The window or monitor to capture is gone.
+    SourceUnavailable,
+    /// The system does not allow this window or monitor to be captured.
+    SourceRefused,
 }
+
+/// Result of the `capture_status` command: what the system can do and
+/// whether the app is allowed to do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureStatus {
+    pub capabilities: BackendCapabilities,
+    pub permission: PermissionState,
+}
+
+/// Name of the event that carries every overlay (`OverlayInfo[]`) to the
+/// frontend after any of them was created, changed, lost or closed.
+pub const OVERLAYS_CHANGED_EVENT: &str = "overlays:changed";
 
 /// How the settings database came up when the app started. Anything other
 /// than `Ok` is shown to the user once, because it means data was set aside

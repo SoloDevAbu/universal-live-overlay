@@ -9,12 +9,12 @@
  * here: they stay in the native capture and rendering pipeline.
  */
 import { listen } from "@tauri-apps/api/event";
-import type { Overlay } from "./models";
+import type { OverlayInfo } from "./bindings/OverlayInfo";
 
 /** Every event the frontend may receive, with its payload type. */
 export interface IpcEventMap {
   /** The full list of overlays, sent after any overlay is created, changed or closed. */
-  "overlays:changed": Overlay[];
+  "overlays:changed": OverlayInfo[];
 }
 
 export type IpcEventName = keyof IpcEventMap;

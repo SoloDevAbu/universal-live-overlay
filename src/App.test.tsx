@@ -6,7 +6,7 @@ import { APP_ROUTES } from "./app/routes";
 import { useLayoutsStore } from "./stores/layouts";
 import { useOverlaysStore } from "./stores/overlays";
 import { useShortcutsStore } from "./stores/shortcuts";
-import { makeLayout, makeOverlay, mockAppInfo, renderApp } from "./test/render";
+import { makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "./test/render";
 
 const HEADINGS = [
   "Home",
@@ -148,7 +148,8 @@ describe("native events", () => {
     const { emit } = await import("@tauri-apps/api/event");
     await screen.findByText("Version 0.1.0");
 
-    await emit("overlays:changed", [makeOverlay({ name: "From the engine" })]);
+    // The payload is what the engine sends, not the screens' own shape.
+    await emit("overlays:changed", [makeOverlayInfo("From the engine")]);
     expect(useOverlaysStore.getState().overlays).toHaveLength(1);
 
     expect(await screen.findByText("From the engine")).toBeInTheDocument();
