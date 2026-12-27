@@ -1,5 +1,6 @@
 //! The overlay window and the object that puts frames into it.
 
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,11 +11,14 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSPanel, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel, NSView,
+    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDrawable};
+use objc2_metal::{
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDrawable,
+    MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction,
+};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use ulo_core::Size;
 
@@ -99,13 +103,13 @@ pub struct OverlayPanel {
     gpu: Arc<GpuContext>,
     stats: Arc<PresenterStats>,
     shared: Arc<Shared>,
-    pixel_size: Size,
+    pixel_size: Cell<Size>,
 }
 
 impl std::fmt::Debug for OverlayPanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OverlayPanel")
-            .field("pixel_size", &self.pixel_size)
+            .field("pixel_size", &self.pixel_size.get())
             .finish_non_exhaustive()
     }
 }
@@ -207,7 +211,7 @@ impl OverlayPanel {
                 visible: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             }),
-            pixel_size,
+            pixel_size: Cell::new(pixel_size),
         })
     }
 
@@ -236,9 +240,69 @@ impl OverlayPanel {
         self.panel.setAlphaValue(opacity.clamp(0.0, 1.0));
     }
 
+    /// Floats the overlay above normal windows, or lets it take its place
+    /// among them.
+    pub fn set_always_on_top(&self, always_on_top: bool) {
+        self.panel.setLevel(if always_on_top {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        });
+        self.panel.setFloatingPanel(always_on_top);
+    }
+
+    /// Asks the system to leave the overlay out of other applications'
+    /// screen captures. Since macOS 15 ScreenCaptureKit ignores the request;
+    /// older capture interfaces still honour it.
+    pub fn set_excluded_from_capture(&self, excluded: bool) {
+        self.panel.setSharingType(if excluded {
+            NSWindowSharingType::None
+        } else {
+            NSWindowSharingType::ReadOnly
+        });
+    }
+
+    /// Moves and resizes the overlay. The rectangle is in AppKit points;
+    /// `pixel_size` is the size of the drawable area that goes with it.
+    pub fn set_frame(&self, x: f64, y: f64, width: f64, height: f64, pixel_size: Size) {
+        if !(width >= 1.0 && height >= 1.0) || pixel_size.is_empty() {
+            return;
+        }
+        self.panel.setFrame_display(
+            CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)),
+            true,
+        );
+        if pixel_size != self.pixel_size.get() {
+            self.pixel_size.set(pixel_size);
+            self.layer
+                .setContentsScale(f64::from(pixel_size.width) / width);
+            self.layer.setDrawableSize(CGSize::new(
+                f64::from(pixel_size.width),
+                f64::from(pixel_size.height),
+            ));
+        }
+    }
+
+    /// Waits, for a bounded time, until no frame for this overlay is on its
+    /// way through the GPU. Returns whether that was reached.
+    pub fn settle(&self) -> bool {
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        loop {
+            if self.shared.presenting.load(Ordering::SeqCst) == 0
+                && self.shared.in_flight.load(Ordering::SeqCst) == 0
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Size of the drawable area in pixels.
     pub fn pixel_size(&self) -> Size {
-        self.pixel_size
+        self.pixel_size.get()
     }
 
     /// The window server's number for this window. Capture uses it to keep
@@ -273,13 +337,7 @@ impl Drop for OverlayPanel {
         // their drawables and source surfaces allocated. The wait is bounded
         // so a stuck GPU cannot freeze the main thread.
         self.shared.closed.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + CLOSE_TIMEOUT;
-        while (self.shared.presenting.load(Ordering::SeqCst) > 0
-            || self.shared.in_flight.load(Ordering::SeqCst) > 0)
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.settle();
         autoreleasepool(|_| {
             self.panel.orderOut(None);
             self.panel.setContentView(None);
@@ -335,6 +393,62 @@ impl OverlayPresenter {
 
     pub fn stats(&self) -> &Arc<PresenterStats> {
         &self.stats
+    }
+
+    /// Replaces what the overlay shows with an empty, black picture, so a
+    /// window that is used again shows nothing of its earlier content. Waits
+    /// a bounded time for frames still on the GPU, and up to a second for a
+    /// drawable, so it belongs on the overlay's drawing thread, not on the
+    /// main thread. Returns `false` when the overlay could not be emptied;
+    /// the old picture is then still in the layer.
+    pub fn present_blank(&mut self) -> bool {
+        let deadline = Instant::now() + CLOSE_TIMEOUT;
+        while self.shared.in_flight.load(Ordering::SeqCst) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.retry_after = None;
+        autoreleasepool(|_| {
+            let Some(drawable) = self.layer.0.nextDrawable() else {
+                return false;
+            };
+            let Some(commands) = self.renderer.gpu().queue.commandBuffer() else {
+                return false;
+            };
+            let pass = MTLRenderPassDescriptor::new();
+            // SAFETY: index 0 is always a valid colour attachment slot.
+            let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(&drawable.texture()));
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            attachment.setClearColor(MTLClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            });
+            let Some(encoder) = commands.renderCommandEncoderWithDescriptor(&pass) else {
+                return false;
+            };
+            encoder.endEncoding();
+            let drawable: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+            commands.presentDrawable(drawable);
+            commands.commit();
+            commands.waitUntilScheduled();
+            true
+        })
+    }
+
+    /// Lets go of the source surfaces remembered from the frames drawn so
+    /// far. Call it when the overlay stops showing a source.
+    pub fn forget_source(&mut self) {
+        self.renderer.clear_cache();
+        self.retry_after = None;
     }
 
     /// Draws `frame` and schedules it for display.

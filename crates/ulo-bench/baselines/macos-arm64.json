@@ -415,6 +415,284 @@
       }
     },
     {
+      "name": "engine_720p_30_x1",
+      "source": "synthetic",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 30,
+      "overlays": 1,
+      "duration_ms": 3001,
+      "metrics": {
+        "cpu_percent": {
+          "value": 3.056,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "dropped_percent": {
+          "value": 0.0,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 35.0
+          }
+        },
+        "fps": {
+          "value": 30.319,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.35,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 35.934,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 2.0,
+            "absolute": 40.0
+          }
+        },
+        "gpu_memory_mb": {
+          "value": 23.125,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 8.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 1.375,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 20.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 1.865,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 500.0
+          }
+        },
+        "memory_mb": {
+          "value": 118.095,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "engine_720p_30_x4",
+      "source": "synthetic",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 30,
+      "overlays": 4,
+      "duration_ms": 3001,
+      "metrics": {
+        "cpu_percent": {
+          "value": 5.978,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "dropped_percent": {
+          "value": 0.0,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 35.0
+          }
+        },
+        "fps": {
+          "value": 29.995,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.35,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 34.753,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 2.0,
+            "absolute": 40.0
+          }
+        },
+        "gpu_memory_mb": {
+          "value": 66.719,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 8.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 1.445,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 20.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 2.952,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 500.0
+          }
+        },
+        "memory_mb": {
+          "value": 120.877,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "engine_720p_30_x8",
+      "source": "synthetic",
+      "width": 1280,
+      "height": 720,
+      "target_fps": 30,
+      "overlays": 8,
+      "duration_ms": 3003,
+      "metrics": {
+        "cpu_percent": {
+          "value": 11.535,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.5,
+            "absolute": 5.0
+          }
+        },
+        "dropped_percent": {
+          "value": 0.0,
+          "unit": "percent",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 35.0
+          }
+        },
+        "fps": {
+          "value": 29.97,
+          "unit": "frames_per_second",
+          "direction": "higher_is_better",
+          "tolerance": {
+            "relative": 0.35,
+            "absolute": 1.0
+          }
+        },
+        "frame_interval_p95_ms": {
+          "value": 44.702,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 2.0,
+            "absolute": 40.0
+          }
+        },
+        "gpu_memory_mb": {
+          "value": 126.719,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 8.0
+          }
+        },
+        "latency_p50_ms": {
+          "value": 4.1,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 20.0
+          }
+        },
+        "latency_p95_ms": {
+          "value": 18.0,
+          "unit": "milliseconds",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 1.0,
+            "absolute": 500.0
+          }
+        },
+        "memory_mb": {
+          "value": 127.267,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.25,
+            "absolute": 20.0
+          }
+        }
+      }
+    },
+    {
+      "name": "engine_churn_100",
+      "source": "synthetic",
+      "width": 320,
+      "height": 180,
+      "target_fps": 0,
+      "overlays": 100,
+      "duration_ms": 6976,
+      "metrics": {
+        "gpu_memory_growth_mb": {
+          "value": 0.0,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 2.0
+          }
+        },
+        "memory_growth_mb": {
+          "value": 0.0,
+          "unit": "megabytes",
+          "direction": "lower_is_better",
+          "tolerance": {
+            "relative": 0.0,
+            "absolute": 5.0
+          }
+        }
+      }
+    },
+    {
       "name": "display_capture_60",
       "source": "display",
       "width": 1024,
@@ -506,6 +784,7 @@
     "Recorded on the GitHub-hosted macOS ARM64 runner (virtual display, Apple Paravirtual device). Each value is the median of six pull-request runs on 2026-12-26; session_churn_100 is the median of the three runs made after its measurement was changed to wait for memory to settle.",
     "The runner stalls for tens to hundreds of milliseconds at random (one run dropped 28 % of a 30 FPS stream, another 24 % at 60 FPS, with unchanged code). Tolerances on fps, dropped_percent, frame_interval_p95_ms, latency_p50_ms and latency_p95_ms are therefore wider than the defaults: they catch a broken pipeline, not a small slowdown. CPU and memory are stable and keep the default tolerances.",
     "session_churn_100 memory_growth_mb is a known leak, not a healthy value: each closed overlay that showed at least one frame leaves about one overlay-sized buffer (0.5 MB at 480x270) allocated. See docs/PROGRESS.md, Phase 1M. The tolerance is there so it cannot get worse unnoticed; the fix should bring it near zero and then this baseline must be re-recorded.",
-    "display_capture_60 is optional because it needs Screen Recording permission, which this runner happens to have."
+    "display_capture_60 is optional because it needs Screen Recording permission, which this runner happens to have.",
+    "engine_720p_30_x1, _x4, _x8 and engine_churn_100 (Phase 4M) run through MacBackend and the engine, not the bare pipeline. They were recorded from pull-request runs on 2026-12-27 (the three frame scenarios from a run without a runner stall; one later run stalled during _x1 and delivered 16 FPS with unchanged frame code) and carry the tolerances of the synthetic scenarios. engine_churn_100 opens and closes 100 overlays through the window pool; its memory_growth_mb is the healthy value (0 MB in two runs) and its tolerance of 5 MB is tight on purpose, so the leak that session_churn_100 still shows cannot come back through the engine unnoticed."
   ]
 }

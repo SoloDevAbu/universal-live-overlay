@@ -164,6 +164,73 @@ the detail with `tracing`. Logs must not contain window titles, screen content o
   only reads the state, every capture call fails with `PermissionDenied` instead of prompting,
   and `capture::request_permission` is the single explicit request, for the onboarding flow.
 
+## macOS backend (Phase 4M)
+
+`ulo_platform_macos::MacBackend` implements the engine's platform contract on the Phase 1M code.
+
+```
+engine worker thread            capture thread, one per session
+  MacBackend                      ScreenCaptureKit sample
+    ├─ MacSession ── Hub ◄──────────┘  newest frame, pacing, drawing
+    └─ MacSurface ── panel (main thread) + presenter (drawn from the hub)
+```
+
+- **The hub.** Every session has one. A frame arrives on the capture's thread, which decides
+  for each connected overlay whether it is visible, not frozen and due by its own `FramePacer`,
+  and hands the frame to that overlay's own serial queue to be drawn. An overlay still busy
+  with the frame before drops the new one. One lock guards the list of overlays; it is never
+  held while a frame is drawn or while waiting for another thread, so an overlay the system is
+  slow to give a drawable (a covered window, a sleeping display) holds up neither the capture
+  nor the other overlays of its source. This replaces Phase 1M's drawing on the capture thread.
+- **The newest frame is kept.** ScreenCaptureKit sends nothing while a source stands still, so
+  an overlay that joins such a source, comes back from hidden or frozen, or gets another crop
+  or size is drawn from the kept frame at once. The cost is one more surface per session.
+  When the source goes still, an overlay whose pacing held back the last frames is given the
+  kept frame, so a 15 FPS overlay ends on the same picture as its 60 FPS source.
+- **No demand.** A stream cannot be paused without ending it. With no demand its frame interval
+  is set to five seconds and nothing is drawn; a returning demand sets the rate back. Rate,
+  resolution and cursor changes go through `updateConfiguration`, never a restart. Settings the
+  stream refuses are sent again with the next look at the source.
+- **Adaptive rate.** ScreenCaptureKit already stays silent while nothing changes, so there is
+  no capture rate to lower. What a still source would cost is the live activity (no App Nap, no
+  timer coalescing): a session gives it up after ten seconds of stillness, the last step of
+  `IDLE_STEPS`, and takes it back with the next frame. The activity is held only while some
+  session has demand and a source that changes.
+- **Main thread.** AppKit work is handed to the main dispatch queue and waited for, at most
+  five seconds; a job that has not started by then is cancelled and the call fails. Panels are
+  held in handles that can travel between threads but only open on the main thread, and that
+  are released there wherever the handle is dropped.
+- **Pooling.** A released overlay is made transparent, emptied (one cleared frame, drawn on its
+  own queue, never on the main thread), hidden and kept, up to eight.
+  The next overlay gets it with every property set again. A panel is only destroyed when the
+  pool is full or the panel could not be emptied.
+- **Sources.** Monitors come from CoreGraphics (no permission needed, any thread), windows from
+  ScreenCaptureKit. Listed are windows on layer 0 of other applications, at least 16 points on
+  each side, that are on screen or have a title. A window off screen is reported as minimized.
+  `stable_key` is the display's vendor, model and serial number; `app_key` is the bundle identifier.
+- **Losing and resizing a source.** ScreenCaptureKit says nothing when a captured window is
+  closed: the stream falls silent, as it does for a window that stands still (measured on the
+  CI runner). So a session looks for its source itself, with CoreGraphics calls that read
+  geometry only: four times a second while samples arrive, and once a second from a timer the
+  system may coalesce, which runs only while some overlay wants the session's frames. A
+  missing source ends the session with `SourceClosed`; a new size is reported and the stream
+  is told to deliver it. A display that sleeps is still connected and ends nothing. A crop
+  that a shrunken source no longer reaches shows the whole frame instead of nothing. A stop reported by ScreenCaptureKit ends the session too. A session
+  nobody watches has no timer and looks the moment a demand returns.
+- **Coordinates.** A position in points becomes desktop pixels by the scale of the display it
+  is on. That is exact with displays of one scale; mixed scales are Phase 5. A window source
+  keeps the scale it had when its session started, so dragging it to a display of another
+  scale changes neither its size in pixels nor what a crop shows.
+- **Capture exclusion.** Overlays and the app's own window are left out of every display
+  capture the app makes, through the content filter. The filter needs the system to list this
+  app, which it does a moment after the app's first window exists; a display capture asks for
+  a fresh list, waits up to a second for the app to appear in it, and does not start without. `can_exclude_from_capture` is true only before
+  macOS 15: from there on ScreenCaptureKit shows windows that ask to be left out.
+- **Device loss** does not happen on Apple Silicon, where the GPU is part of the chip, so
+  `DeviceLost` is never reported.
+- **Tests and benchmarks** take two options the app never sets: generated frames in place of
+  ScreenCaptureKit for monitor sources, and capture of the process's own windows.
+
 ## Capture engine (Phase 4C)
 
 `ulo_core::engine` is the platform-independent half of every overlay. Its module documentation

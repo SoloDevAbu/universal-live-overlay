@@ -55,7 +55,11 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
     "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGError",
+    "CGGeometry",
     "CGWindow",
+    "libc",
     "objc2",
 ] }
 objc2-core-media = { version = "0.3", default-features = false, features = [
@@ -129,6 +133,10 @@ ulo-bench = { path = "../ulo-bench" }
 
 [[test]]
 name = "pipeline"
+harness = false
+
+[[test]]
+name = "engine"
 harness = false
 
 [lints]
