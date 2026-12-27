@@ -77,10 +77,11 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(50);
 /// to deliver a current frame.
 const FRESH_FRAME_RETRY: Duration = Duration::from_secs(1);
 
-/// How long an overlay that is owed a picture waits for the frame it asked
-/// for before it asks again, and how often it does.
-const FRESH_FRAME_AGAIN: Duration = Duration::from_millis(250);
-const FRESH_FRAME_TRIES: u8 = 5;
+/// How long an overlay that was just frozen waits for the frame it stops
+/// on. A source that stands still sends none, however it is asked.
+const FREEZE_FRAME_WAIT: Duration = Duration::from_millis(300);
+/// How much longer it waits when that frame is here but not drawn yet.
+const FREEZE_FRAME_GRACE: Duration = Duration::from_millis(100);
 /// How long after an overlay presented a frame a change of the screen at
 /// its place is taken for that frame becoming visible. A present reaches
 /// the screen within a few refreshes.
@@ -366,9 +367,9 @@ struct SurfaceState {
     /// with a lost device and it would stay an empty window, or it has
     /// just been frozen and has no copy yet of the picture to stop on.
     blank: bool,
-    /// The frame owed is the one a freeze stops on. It is only waited for
-    /// briefly: a frame that comes later is newer than the freeze.
-    stopping: bool,
+    /// Set while the frame owed is the one a freeze stops on: when to stop
+    /// waiting for it. A frame that comes later is newer than the freeze.
+    stop_by: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -381,9 +382,6 @@ struct SessionState {
     ended: Arc<AtomicU8>,
     /// When to make the source deliver a current frame, unless one arrived.
     fresh_due: Option<Duration>,
-    /// How often the source was asked for a current frame without one
-    /// coming, for an overlay that is owed a picture.
-    fresh_asked: u8,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
     /// For a monitor: where its top left corner is on the desktop.
@@ -487,10 +485,16 @@ impl Runtime {
             self.renew_stale_sources(now);
             waiting.clear();
             let next_due = self.draw_due(now, &mut waiting);
-            let next_due = [next_due, self.next_fresh_due(), self.hardware_probe_due]
-                .into_iter()
-                .flatten()
-                .min();
+            let stop_due = self.give_up_freeze_frames(now);
+            let next_due = [
+                next_due,
+                stop_due,
+                self.next_fresh_due(),
+                self.hardware_probe_due,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             self.arm_timer(next_due);
 
             handles.clear();
@@ -644,7 +648,6 @@ impl Runtime {
                     changed.as_deref().and_then(|c| c.first().copied());
             }
             session.fresh_due = None;
-            session.fresh_asked = 0;
             let size = Size::new(frame.content_size.width, frame.content_size.height);
             if size != session.source_size {
                 session.source_size = size;
@@ -672,6 +675,32 @@ impl Runtime {
         }
     }
 
+    /// Lets overlays that were frozen stop waiting for the frame to stop on
+    /// when it did not come in time: they stay on the picture they show,
+    /// without a copy of it. Returns when the next one is to be looked at.
+    fn give_up_freeze_frames(&mut self, now: Duration) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        for state in self.surfaces.values_mut() {
+            let Some(due) = state.stop_by else {
+                continue;
+            };
+            let due = if due > now {
+                due
+            } else if state.pending.is_some() && state.spec.visible {
+                // The frame is here and only waits for its turn to be drawn.
+                now + FREEZE_FRAME_GRACE
+            } else {
+                state.stop_by = None;
+                state.blank = false;
+                state.pending = None;
+                continue;
+            };
+            state.stop_by = Some(due);
+            next = Some(next.map_or(due, |next| next.min(due)));
+        }
+        next
+    }
+
     /// Makes sources deliver a current frame where one is owed and none came.
     fn renew_stale_sources(&mut self, now: Duration) {
         let mut lost = false;
@@ -689,33 +718,12 @@ impl Runtime {
             let Some(capture) = session.capture.as_mut() else {
                 continue;
             };
-            if session.fresh_asked > 0 {
-                // The source was asked and sent nothing: it stands still,
-                // and the system only answers when frames were waiting. An
-                // overlay that froze just now stays on the picture it
-                // shows, without a copy of it. A frame that comes later
-                // is not the one it stopped on.
-                for state in surfaces.values_mut() {
-                    if state.session == Some(*id) && state.stopping {
-                        state.stopping = false;
-                        state.blank = false;
-                    }
-                }
-            }
             if session.demand.is_none() && !has_blank(surfaces, *id) {
-                session.fresh_asked = 0;
                 continue;
             }
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     stats.fresh_frames_asked += 1;
-                    // The system does not always answer with a frame. An
-                    // overlay that is owed its picture cannot do without:
-                    // ask again, a few times.
-                    if has_blank(surfaces, *id) && session.fresh_asked < FRESH_FRAME_TRIES {
-                        session.fresh_asked += 1;
-                        session.fresh_due = Some(now + FRESH_FRAME_AGAIN);
-                    }
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
@@ -819,7 +827,7 @@ impl Runtime {
                     state.ready = false;
                     state.failing = false;
                     state.blank = false;
-                    state.stopping = false;
+                    state.stop_by = None;
                     state.last_present = Some(now);
                     state.frames_presented += 1;
                     state.drawn_scale = look.scale_percent;
@@ -963,7 +971,6 @@ impl Runtime {
                 source_size: size,
                 ended: Arc::clone(&ended),
                 fresh_due: None,
-                fresh_asked: 0,
                 renew_failing: false,
                 origin,
                 accept_all_until,
@@ -1210,7 +1217,7 @@ impl Runtime {
                 failing: false,
                 last_present: None,
                 blank: false,
-                stopping: false,
+                stop_by: None,
             },
         );
         if let Some(state) = self.surfaces.get_mut(&key) {
@@ -1341,7 +1348,7 @@ impl Runtime {
                 // one more frame and keeps a copy of it, so it can draw the
                 // picture again at another size or with another look after
                 // the source has taken its buffer back. A source that
-                // stands still may send none; `renew_stale_sources` then
+                // stands still sends none; `give_up_freeze_frames` then
                 // leaves the overlay on the picture it shows.
                 // An overlay that is not on screen or has no source keeps
                 // what it had: there is no "now" to stop on, and a frame
@@ -1350,13 +1357,14 @@ impl Runtime {
                 if old.visible && spec.visible && state.session.is_some() {
                     // One that shows nothing yet goes on waiting for its
                     // first picture instead.
-                    state.stopping = !state.blank;
+                    if !state.blank {
+                        state.stop_by = Some(self.epoch.elapsed() + FREEZE_FRAME_WAIT);
+                    }
                     state.blank = true;
                 }
             } else {
                 state.still = None;
-                if state.stopping {
-                    state.stopping = false;
+                if state.stop_by.take().is_some() {
                     state.blank = false;
                 }
                 state.pacer.reset();
@@ -1431,13 +1439,11 @@ impl Runtime {
                     retry_at: Duration::ZERO,
                     replay: true,
                 });
-                return;
             }
-            // It froze on a source that stood still and sent no frame to
-            // keep. The only picture to draw again is the source's
-            // current one, which is the same unless the source has
-            // changed since.
-            state.blank = true;
+            // Without a copy (the source stood still when the overlay
+            // froze) it stays as it is: a frame taken now could be newer
+            // than the freeze.
+            return;
         }
         let session = state.session;
         self.want_fresh_frame(session);
@@ -1689,6 +1695,10 @@ impl Runtime {
         {
             state.session = None;
             state.pending = None;
+            // The frame it was to stop on will not come from this source.
+            if state.stop_by.take().is_some() {
+                state.blank = false;
+            }
             // The picture a frozen overlay keeps belongs to this source. It
             // must never be drawn with a description made for another one.
             state.still = None;
@@ -1731,6 +1741,9 @@ impl Runtime {
             state.pending = None;
             state.ready = false;
             state.blank = true;
+            // What it shows goes with the device: it waits for a picture
+            // like any other overlay now, without a time limit.
+            state.stop_by = None;
             // Both were made on the device that is going.
             state.still = None;
             state.controls_for = None;

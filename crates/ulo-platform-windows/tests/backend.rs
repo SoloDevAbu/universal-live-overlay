@@ -173,6 +173,28 @@ fn an_overlay_frozen_on_a_source_that_stands_still_stays_on_its_picture() {
     rig.run_for(Duration::from_millis(500), || window.repaint());
     assert_eq!(rig.presented(id), presented, "nothing is drawn meanwhile");
     assert_eq!(rig.stats().frames_fetched, fetched);
+
+    // Hiding and showing it, or giving it another size, takes no frame
+    // either: one taken now would be newer than the freeze.
+    for patch in [
+        OverlayPatch {
+            visible: Some(false),
+            ..Default::default()
+        },
+        OverlayPatch {
+            visible: Some(true),
+            ..Default::default()
+        },
+        OverlayPatch {
+            frame: Some(Rect::new(FRAME.x, FRAME.y, FRAME.width + 40, FRAME.height)),
+            ..Default::default()
+        },
+    ] {
+        rig.update(id, patch);
+        rig.run_for(Duration::from_millis(400), || window.repaint());
+        assert!(!rig.probe(id).owed_picture);
+        assert_eq!(rig.stats().frames_fetched, fetched);
+    }
 }
 
 #[test]
