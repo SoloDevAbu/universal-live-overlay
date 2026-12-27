@@ -83,6 +83,12 @@ fn an_overlay_of_a_still_monitor_does_not_feed_itself() {
     let ignored = rig.stats().frames_ignored;
     let _ = writeln!(
         std::io::stdout(),
+        "last change handed on: {:?}, monitor at {:?}",
+        rig.stats().last_monitor_change,
+        primary.bounds
+    );
+    let _ = writeln!(
+        std::io::stdout(),
         "monitor overlay on a still desktop, {WINDOW:?}: {fetched} frames fetched, \
          {alone} frames from the desktop alone, {ignored} ignored as the overlay's own"
     );

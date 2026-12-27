@@ -23,17 +23,19 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow,
-    IsWindowVisible, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic,
+    IsWindow, IsWindowVisible, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 /// `MONITORINFO::dwFlags` of the monitor that holds the taskbar.
 const MONITORINFOF_PRIMARY: u32 = 1;
 /// Asks `EnumDisplayDevicesW` for the device's interface path, which stays
 /// the same across restarts, instead of its registry key.
 const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+/// Class of the frame the system puts around every store app's window.
+const STORE_APP_FRAME_CLASS: &str = "ApplicationFrameWindow";
 /// Dots per inch at 100 % scaling.
 const BASE_DPI: u32 = 96;
 
@@ -204,7 +206,7 @@ fn is_listed(hwnd: HWND) -> bool {
 fn describe_window(hwnd: HWND) -> WindowInfo {
     // SAFETY: plain queries about a window handle.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-    let path = process_path(hwnd);
+    let path = process_path(app_window(hwnd));
     let app_name = path
         .as_deref()
         .and_then(|path| Path::new(path).file_stem())
@@ -261,6 +263,20 @@ fn window_class(hwnd: HWND) -> String {
 
 /// Full path of the executable that owns the window. `None` when the
 /// process cannot be asked, such as one that runs elevated.
+/// The window that belongs to the application itself. The frame of a store
+/// app is a window of the system's `ApplicationFrameHost`, the same for all
+/// of them; the app is the core window inside it.
+fn app_window(hwnd: HWND) -> HWND {
+    if window_class(hwnd) != STORE_APP_FRAME_CLASS {
+        return hwnd;
+    }
+    // SAFETY: plain query; the class name is a static string.
+    unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }
+        .ok()
+        .filter(|core| !core.0.is_null())
+        .unwrap_or(hwnd)
+}
+
 fn process_path(hwnd: HWND) -> Option<String> {
     let mut process_id = 0u32;
     // SAFETY: the out pointer refers to a local.

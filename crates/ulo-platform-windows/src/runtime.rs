@@ -79,9 +79,11 @@ const ACCEPT_ALL_FOR: Duration = Duration::from_millis(300);
 /// How long a pooled window may take to finish showing its last frame
 /// before it is given up for a new one. A few refreshes.
 const REUSE_WAIT: Duration = Duration::from_millis(100);
-/// How often at most a real GPU is looked for while the overlays run on the
-/// software renderer after a device loss.
-const HARDWARE_PROBE_EVERY: Duration = Duration::from_secs(5);
+/// How long after a device loss left the overlays on the software renderer
+/// a real GPU is looked for again, and the longest the wait grows to when it
+/// stays away. The wait doubles each time.
+const HARDWARE_PROBE_FIRST: Duration = Duration::from_secs(5);
+const HARDWARE_PROBE_LONGEST: Duration = Duration::from_secs(300);
 /// Buffer size of a window while it waits in the pool, so an idle window
 /// holds no overlay-sized memory.
 const POOLED_SIDE: u32 = 8;
@@ -203,6 +205,9 @@ pub struct BackendStats {
     /// Frames of a monitor not handed on, because all that changed in them
     /// was an overlay showing its own last frame.
     pub frames_ignored: u64,
+    /// The first changed part of the last frame of a monitor that was
+    /// handed on, where the system reports it. For tests.
+    pub last_monitor_change: Option<[i32; 4]>,
     /// Frames drawn and handed to the compositor, over all overlays.
     pub frames_presented: u64,
     /// How often the graphics device was rebuilt.
@@ -346,7 +351,10 @@ pub(crate) struct Runtime {
     /// A device on a real GPU has been in use. If the device in use now is
     /// a software one, it is a stand-in after a loss.
     had_hardware: bool,
-    last_hardware_probe: Option<Duration>,
+    /// When to look for the GPU again, while on a stand-in, and how long
+    /// the wait before that look was.
+    hardware_probe_due: Option<Duration>,
+    hardware_probe_wait: Duration,
     quit: bool,
 }
 
@@ -376,7 +384,8 @@ impl Runtime {
             stats: BackendStats::default(),
             recorder: None,
             had_hardware: false,
-            last_hardware_probe: None,
+            hardware_probe_due: None,
+            hardware_probe_wait: HARDWARE_PROBE_FIRST,
             quit: false,
         })
     }
@@ -404,10 +413,11 @@ impl Runtime {
             }
             self.take_frames();
             let now = self.now();
+            self.return_to_hardware(now);
             self.renew_stale_sources(now);
             waiting.clear();
             let next_due = self.draw_due(now, &mut waiting);
-            let next_due = [next_due, self.next_fresh_due()]
+            let next_due = [next_due, self.next_fresh_due(), self.hardware_probe_due]
                 .into_iter()
                 .flatten()
                 .min();
@@ -544,10 +554,20 @@ impl Runtime {
             let changed = capture.take_changed();
             if let Some(origin) = session.origin
                 && now >= session.accept_all_until
-                && only_own_presents(changed.as_deref(), origin, &self.surfaces, now)
+                && only_own_presents(
+                    changed.as_deref(),
+                    origin,
+                    session.source_size,
+                    &self.surfaces,
+                    now,
+                )
             {
                 self.stats.frames_ignored += 1;
                 continue;
+            }
+            if session.monitor {
+                self.stats.last_monitor_change =
+                    changed.as_deref().and_then(|c| c.first().copied());
             }
             session.fresh_due = None;
             let size = Size::new(frame.content_size.width, frame.content_size.height);
@@ -762,7 +782,6 @@ impl Runtime {
         // Whether the source exists is asked first, so that a failure to
         // capture one that does can be told apart: the system refused it.
         self.source_info(key.target)?;
-        self.return_to_hardware();
         let (target, monitor) = match key.target {
             SourceTarget::Monitor { id } => {
                 (CaptureTarget::Monitor(sources::monitor_handle(id)), true)
@@ -1261,30 +1280,22 @@ impl Runtime {
     /// Moves back to a real GPU when the overlays run on the software
     /// renderer only because the GPU was away when its device was lost (a
     /// driver update takes it away for a few seconds). Nothing reports that
-    /// the GPU is back, so this is asked when a capture starts, which the
-    /// user causes, and not more often than [`HARDWARE_PROBE_EVERY`].
-    fn return_to_hardware(&mut self) {
-        let on_software = self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| gpu.kind() == AdapterKind::Software);
-        if !self.had_hardware || !on_software {
+    /// the GPU is back, so the loop looks for it, at growing intervals.
+    fn return_to_hardware(&mut self, now: Duration) {
+        if self.hardware_probe_due.is_none_or(|due| now < due) {
             return;
         }
-        let now = self.now();
-        if self
-            .last_hardware_probe
-            .is_some_and(|last| now < last + HARDWARE_PROBE_EVERY)
-        {
-            return;
-        }
-        self.last_hardware_probe = Some(now);
-        if let Ok(gpu) = GpuDevice::new(AdapterPreference::Auto)
-            && gpu.kind() == AdapterKind::Hardware
-        {
-            tracing::info!("the GPU is back: moving the overlays to it");
-            self.drop_device();
-            self.install_device(gpu);
+        match GpuDevice::new(AdapterPreference::Auto) {
+            Ok(gpu) if gpu.kind() == AdapterKind::Hardware => {
+                tracing::info!("the GPU is back: moving the overlays to it");
+                self.drop_device();
+                self.install_device(gpu);
+            }
+            _ => {
+                self.hardware_probe_wait =
+                    (self.hardware_probe_wait * 2).min(HARDWARE_PROBE_LONGEST);
+                self.hardware_probe_due = Some(now + self.hardware_probe_wait);
+            }
         }
     }
 
@@ -1295,7 +1306,12 @@ impl Runtime {
             // A removal is then noticed at the next draw or frame only.
             tracing::debug!("the graphics device cannot report its removal");
         }
-        self.had_hardware |= gpu.kind() == AdapterKind::Hardware;
+        let hardware = gpu.kind() == AdapterKind::Hardware;
+        // A software device after a hardware one is a stand-in.
+        self.hardware_probe_wait = HARDWARE_PROBE_FIRST;
+        self.hardware_probe_due =
+            (self.had_hardware && !hardware).then(|| self.now() + HARDWARE_PROBE_FIRST);
+        self.had_hardware |= hardware;
         self.gpu = Some(gpu);
         self.stats.has_device = true;
         self.restore_surfaces();
@@ -1429,19 +1445,23 @@ fn forget_textures(surfaces: &mut BTreeMap<u32, SurfaceState>, session: SessionI
 }
 
 /// Whether everything that changed in a frame of a monitor is an overlay's
-/// own last frame becoming visible: every changed part lies inside a visible
-/// overlay that presented a moment ago. `false` whenever the system did not
-/// say what changed, or says nothing did.
+/// own last frame becoming visible: every changed part is exactly the place
+/// on that monitor of a visible overlay that presented a moment ago, which
+/// is what the system reports for a present. Anything smaller is something
+/// else under the overlay, such as the mouse pointer, and overlays are not
+/// in the capture, so that is the monitor's own content. `false` whenever
+/// the system did not say what changed, or says nothing did.
 fn only_own_presents(
     changed: Option<&[ChangedRegion]>,
     origin: (i32, i32),
+    size: Size,
     surfaces: &BTreeMap<u32, SurfaceState>,
     now: Duration,
 ) -> bool {
     let Some(changed) = changed.filter(|changed| !changed.is_empty()) else {
         return false;
     };
-    let presenting: Vec<Rect> = surfaces
+    let presenting: Vec<ChangedRegion> = surfaces
         .values()
         .filter(|state| {
             state.spec.visible
@@ -1449,27 +1469,27 @@ fn only_own_presents(
                     .last_present
                     .is_some_and(|at| now.saturating_sub(at) <= OWN_PRESENT_WINDOW)
         })
-        .map(|state| state.spec.frame)
+        .filter_map(|state| place_on_monitor(state.spec.frame, origin, size))
         .collect();
-    changed.iter().all(|region| {
-        presenting
-            .iter()
-            .any(|frame| inside(*region, origin, *frame))
-    })
+    changed.iter().all(|region| presenting.contains(region))
 }
 
-/// Whether `region` of a monitor at `origin` lies inside `frame`, which is
-/// in desktop pixels.
-fn inside(region: ChangedRegion, origin: (i32, i32), frame: Rect) -> bool {
-    let [x, y, width, height] = region.map(i64::from);
-    let (left, top) = (x + i64::from(origin.0), y + i64::from(origin.1));
-    let (frame_left, frame_top) = (i64::from(frame.x), i64::from(frame.y));
-    width > 0
-        && height > 0
-        && left >= frame_left
-        && top >= frame_top
-        && left + width <= frame_left + i64::from(frame.width)
-        && top + height <= frame_top + i64::from(frame.height)
+/// The part of `frame`, which is in desktop pixels, that lies on the monitor
+/// of `size` at `origin`, in pixels of that monitor. `None` when no part does.
+fn place_on_monitor(frame: Rect, origin: (i32, i32), size: Size) -> Option<ChangedRegion> {
+    let left = i64::from(frame.x) - i64::from(origin.0);
+    let top = i64::from(frame.y) - i64::from(origin.1);
+    let right = (left + i64::from(frame.width)).min(i64::from(size.width));
+    let bottom = (top + i64::from(frame.height)).min(i64::from(size.height));
+    let (left, top) = (left.max(0), top.max(0));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let part = [left, top, right - left, bottom - top].map(|value| i32::try_from(value).ok());
+    match part {
+        [Some(x), Some(y), Some(width), Some(height)] => Some([x, y, width, height]),
+        _ => None,
+    }
 }
 
 /// Whether a visible overlay of the session lost its picture with a device.
@@ -1550,15 +1570,23 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_part_counts_as_an_overlays_own_only_inside_its_window() {
+    fn an_overlays_place_is_given_in_pixels_of_the_monitor_and_cut_at_its_edge() {
         // A monitor left of the primary one: its pixels start at -1920.
         let origin = (-1920, 0);
-        let frame = Rect::new(-1900, 20, 200, 150);
-        assert!(inside([20, 20, 200, 150], origin, frame));
-        assert!(inside([30, 40, 10, 10], origin, frame));
-        assert!(!inside([19, 20, 200, 150], origin, frame));
-        assert!(!inside([20, 20, 201, 150], origin, frame));
-        assert!(!inside([20, 20, 0, 0], origin, frame));
+        let size = Size::new(1920, 1080);
+        assert_eq!(
+            place_on_monitor(Rect::new(-1900, 20, 200, 150), origin, size),
+            Some([20, 20, 200, 150])
+        );
+        // Half on the next monitor.
+        assert_eq!(
+            place_on_monitor(Rect::new(-100, 1000, 200, 150), origin, size),
+            Some([1820, 1000, 100, 80])
+        );
+        assert_eq!(
+            place_on_monitor(Rect::new(10, 10, 200, 150), origin, size),
+            None
+        );
     }
 
     #[test]

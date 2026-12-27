@@ -399,14 +399,15 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
 - **An overlay of a monitor does not feed itself.** An overlay sits on the monitor it shows, so
   every frame it presents makes the system compose that monitor again, and the capture reports
   a new frame although overlays are not in it. On Windows 11 24H2 and later the capture says
-  what changed in a frame; a frame of a monitor in which only places changed where an overlay
-  presented within the last 250 ms is not handed on (`frames_ignored`). On the CI runner a 60
-  FPS overlay of a still desktop fetched 68 frames in two seconds before this and 8 after.
-  Older Windows does not say what changed, so there such an overlay keeps drawing at its
-  refresh rate, as if the screen were moving. The price of the rule: something that changes
-  only underneath an overlay that is itself drawing can reach a monitor overlay late.
-- **After a device loss on a GPU**, a replacement on the software renderer is a stand-in: when
-  the next capture starts, a GPU is looked for again, at most every five seconds.
+  what changed in a frame. A frame of a monitor is not handed on (`frames_ignored`) when every
+  changed part is exactly the rectangle of an overlay that presented within the last 250 ms.
+  A smaller change inside an overlay's rectangle is the monitor's own content, such as the
+  mouse pointer, and is shown. On the CI runner a 60 FPS overlay of a still desktop fetched 68
+  frames in two seconds before this and 8 after. Older Windows does not say what changed, so
+  there such an overlay keeps drawing at its refresh rate, as if the screen were moving.
+- **After a device loss on a GPU**, a replacement on the software renderer is a stand-in: the
+  overlay thread looks for the GPU again after 5 seconds, then at doubling intervals up to 5
+  minutes, and moves everything back when it is there.
 - **Device loss.** The device's removed event is one of the handles the thread waits on, and any
   draw, present or frame fetch can report a removed device too. Either way the device and every
   overlay's swap chain are rebuilt on the same window, and every session ends with

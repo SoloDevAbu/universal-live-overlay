@@ -49,6 +49,8 @@ One short entry per phase, newest first. Details are in the pull requests.
   captures, also those whose setting says otherwise, because an overlay inside its own source
   would repeat itself. The setting applies again when the last monitor capture stops. The
   interface should say so next to that setting.
+- Phase 6: before Windows 11 24H2 an overlay of a whole monitor draws all the time (see Phase
+  12 below). The interface should say so where a monitor is picked on those systems.
 - Phase 6: monitors are named "Display 1", "Display 2" in the system's order; a window's
   `app_name` is the program's file name without ".exe". There is no event when the list of
   sources changes, so the picker asks again when it opens. Window titles are in the source
