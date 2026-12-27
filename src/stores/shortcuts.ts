@@ -175,13 +175,24 @@ export function recordShortcuts(onPressed: (shortcut: Shortcut) => void): () => 
       // Without it the editor still records every key that is not taken.
     });
   };
-  ask(true);
-  const renewal = setInterval(() => ask(true), RECORDING_RENEWAL_MS);
+  // Only while the user is looking at the editor. In the background the
+  // keys must do their work, the emergency shortcut above all; the native
+  // side ends recording on its own when the window loses focus.
+  const start = () => ask(true);
+  const stop = () => ask(false);
+  if (document.hasFocus()) start();
+  window.addEventListener("focus", start);
+  window.addEventListener("blur", stop);
+  const renewal = setInterval(() => {
+    if (document.hasFocus()) start();
+  }, RECORDING_RENEWAL_MS);
   const stopListening = onIpcEvent("shortcuts:recorded", onPressed);
   return () => {
     clearInterval(renewal);
+    window.removeEventListener("focus", start);
+    window.removeEventListener("blur", stop);
     stopListening();
-    ask(false);
+    stop();
   };
 }
 

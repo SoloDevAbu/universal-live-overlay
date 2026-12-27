@@ -178,8 +178,21 @@ describe("Keyboard shortcuts", () => {
     expect(await screen.findByText(/belongs to Emergency recovery/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
 
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    // In the background the keys must work, the emergency shortcut above all.
+    fireEvent.blur(window);
     await waitFor(() => expect(recording()).toEqual([{ active: true }, { active: false }]));
+    fireEvent.focus(window);
+    await waitFor(() => expect(recording()).toHaveLength(3));
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(recording()).toEqual([
+        { active: true },
+        { active: false },
+        { active: true },
+        { active: false },
+      ]),
+    );
   });
 
   it("keeps the dialog open and says why when the system refuses the keys", async () => {

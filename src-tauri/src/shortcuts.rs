@@ -19,7 +19,7 @@ use ulo_core::shortcuts::{
     Accelerator, ShortcutAction, ShortcutError, ShortcutInfo, ShortcutMap, ShortcutStatus,
     StoredChange,
 };
-use ulo_storage::{Storage, StorageError};
+use ulo_storage::{ShortcutWrite, Storage, StorageError};
 
 /// Registers key combinations with the operating system. The app uses the
 /// global-shortcut plugin; tests use a stand-in.
@@ -124,7 +124,7 @@ impl ShortcutService {
             for action in &unreadable {
                 let _ = storage.shortcuts().reset(action);
             }
-            if let Err(error) = write_changes(storage, &corrections) {
+            if let Err(error) = write_changes(storage, false, &corrections) {
                 tracing::warn!(error = %error.log_safe(), "could not tidy the stored shortcuts");
             }
         });
@@ -176,7 +176,7 @@ impl ShortcutService {
         let changes = next
             .assign(action, accelerator, take_over)
             .map_err(shortcut_error)?;
-        self.commit(&mut state, next, Stored::Changes(changes), true)?;
+        self.commit(&mut state, next, Stored::Changes(changes), accelerator)?;
         Ok(self.announce(&state))
     }
 
@@ -186,7 +186,8 @@ impl ShortcutService {
         let mut state = self.state();
         let mut next = state.map.clone();
         let changes = next.reset(action).map_err(shortcut_error)?;
-        self.commit(&mut state, next, Stored::Changes(changes), true)?;
+        let default = next.accelerator(action);
+        self.commit(&mut state, next, Stored::Changes(changes), default)?;
         Ok(self.announce(&state))
     }
 
@@ -216,7 +217,7 @@ impl ShortcutService {
             }
         }
 
-        if let Err(error) = self.commit(&mut state, next, Stored::Fresh(kept), false) {
+        if let Err(error) = self.commit(&mut state, next, Stored::Fresh(kept), None) {
             // The emergency default may have been registered above.
             let current = state.map.clone();
             self.release_unused(&mut state, &current);
@@ -237,9 +238,9 @@ impl ShortcutService {
         }
         let changes = gone.into_iter().map(StoredChange::Forget).collect();
         // Whatever the database says, the combination must stop working.
-        if let Err(error) = self.commit(&mut state, next.clone(), Stored::Changes(changes), false) {
+        if let Err(error) = self.commit(&mut state, next.clone(), Stored::Changes(changes), None) {
             tracing::warn!(code = ?error.code, "could not forget a closed overlay's shortcut");
-            self.swap(&mut state, next, false);
+            self.swap(&mut state, next);
         }
         self.announce(&state);
     }
@@ -252,25 +253,23 @@ impl ShortcutService {
 
     /// Makes `next` the map in three steps, each of which can be undone
     /// until the last: register what is new, store, release what is no
-    /// longer used. `strict` refuses the change when the system refuses a
-    /// new combination; otherwise that combination is left unavailable.
+    /// longer used. `must_work` is the combination the user is asking for:
+    /// the change is refused when the system does not take it. Any other
+    /// combination the system refuses is left unavailable.
     fn commit(
         &self,
         state: &mut State,
         next: ShortcutMap,
         stored: Stored,
-        strict: bool,
+        must_work: Option<Accelerator>,
     ) -> Result<(), CommandError> {
-        let added = self.register_new(state, &next, strict)?;
+        let added = self.register_new(state, &next, must_work)?;
 
         let mut failure = None;
         (self.storage)(&mut |storage| {
             let written = match &stored {
-                Stored::Changes(changes) => write_changes(storage, changes),
-                Stored::Fresh(changes) => storage
-                    .shortcuts()
-                    .reset_all()
-                    .and_then(|_| write_changes(storage, changes)),
+                Stored::Changes(changes) => write_changes(storage, false, changes),
+                Stored::Fresh(changes) => write_changes(storage, true, changes),
             };
             failure = written.err();
         });
@@ -288,8 +287,8 @@ impl ShortcutService {
     }
 
     /// Like [`Self::commit`] without the database.
-    fn swap(&self, state: &mut State, next: ShortcutMap, strict: bool) {
-        let _ = self.register_new(state, &next, strict);
+    fn swap(&self, state: &mut State, next: ShortcutMap) {
+        let _ = self.register_new(state, &next, None);
         self.release_unused(state, &next);
         state.map = next;
     }
@@ -301,9 +300,8 @@ impl ShortcutService {
         &self,
         state: &mut State,
         next: &ShortcutMap,
-        strict: bool,
+        must_work: Option<Accelerator>,
     ) -> Result<Vec<Accelerator>, CommandError> {
-        let current: BTreeSet<Accelerator> = state.map.accelerators().collect();
         let mut added = Vec::new();
         for accelerator in next.accelerators() {
             if state.registered.contains(&accelerator) {
@@ -312,7 +310,7 @@ impl ShortcutService {
             if self.registrar.register(accelerator).is_ok() {
                 state.registered.insert(accelerator);
                 added.push(accelerator);
-            } else if strict && !current.contains(&accelerator) {
+            } else if must_work == Some(accelerator) {
                 for accelerator in added {
                     self.registrar.unregister(accelerator);
                     state.registered.remove(&accelerator);
@@ -343,24 +341,39 @@ enum Stored {
     Fresh(Vec<StoredChange>),
 }
 
-/// Writes the changes in their order, which frees a combination before it
-/// is stored for its new action. Two rows are not written as one
-/// transaction: should the second write fail, the first action is left
-/// without a shortcut, which the user sees and can set again.
-fn write_changes(storage: &Storage, changes: &[StoredChange]) -> Result<(), StorageError> {
-    let shortcuts = storage.shortcuts();
-    for change in changes {
-        match change {
-            StoredChange::Set(action, accelerator) => {
-                let text = accelerator.map(|accelerator| accelerator.to_string());
-                shortcuts.set(&action.id(), text.as_deref())?;
+/// Writes the changes as one transaction, in their order, which frees a
+/// combination before it is stored for its new action. With `clear_first`
+/// every stored choice is dropped first. A failure stores nothing.
+fn write_changes(
+    storage: &Storage,
+    clear_first: bool,
+    changes: &[StoredChange],
+) -> Result<(), StorageError> {
+    let texts: Vec<(String, Option<String>, bool)> = changes
+        .iter()
+        .map(|change| match change {
+            StoredChange::Set(action, accelerator) => (
+                action.id(),
+                accelerator.map(|accelerator| accelerator.to_string()),
+                true,
+            ),
+            StoredChange::Forget(action) => (action.id(), None, false),
+        })
+        .collect();
+    let writes: Vec<ShortcutWrite<'_>> = texts
+        .iter()
+        .map(|(action, accelerator, set)| {
+            if *set {
+                ShortcutWrite::Set {
+                    action,
+                    accelerator: accelerator.as_deref(),
+                }
+            } else {
+                ShortcutWrite::Reset { action }
             }
-            StoredChange::Forget(action) => {
-                shortcuts.reset(&action.id())?;
-            }
-        }
-    }
-    Ok(())
+        })
+        .collect();
+    storage.shortcuts().apply(clear_first, &writes)
 }
 
 fn list_of(state: &State) -> Vec<ShortcutInfo> {
@@ -699,6 +712,43 @@ mod tests {
         );
         assert_eq!(rig.hotkeys.registered(), DEFAULTS);
         assert!(rig.stored().is_empty());
+    }
+
+    #[test]
+    fn a_shortcut_cannot_be_moved_onto_keys_the_system_refuses() {
+        let hotkeys = FakeHotkeys::default();
+        hotkeys.refuse("Ctrl+Alt+Shift+H");
+        let rig = Rig::on(
+            Arc::new(Mutex::new(Storage::open_in_memory().expect("open"))),
+            hotkeys,
+        );
+        // "Hide or show all" holds the keys, but they do not work. Taking
+        // them over must not trade a working emergency shortcut for them.
+        let error = rig
+            .service
+            .set(
+                ShortcutAction::Emergency,
+                Some(keys("Ctrl+Alt+Shift+H")),
+                true,
+            )
+            .expect_err("refused");
+        assert_eq!(error.code, ErrorCode::ShortcutUnavailable);
+        assert_eq!(
+            rig.shortcut(ShortcutAction::Emergency),
+            active("Ctrl+Alt+Shift+Backspace")
+        );
+        assert!(rig.stored().is_empty());
+
+        // The same for an action's own refused keys, set again.
+        let error = rig
+            .service
+            .set(
+                ShortcutAction::ToggleAll,
+                Some(keys("Ctrl+Alt+Shift+H")),
+                false,
+            )
+            .expect_err("still refused");
+        assert_eq!(error.code, ErrorCode::ShortcutUnavailable);
     }
 
     #[test]

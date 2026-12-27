@@ -19,3 +19,13 @@ pub fn create_backend(events: EventSink) -> Backend {
 pub fn create_backend(_events: EventSink) -> Backend {
     ulo_core::engine::UnavailableBackend
 }
+
+/// Where the pointer is, in desktop pixels.
+pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<ulo_core::Point> {
+    super::tauri_pointer(app)
+}
+
+/// Hotkeys are registered by physical key here; the layout plays no part.
+pub fn layout_virtual_key(_scan_code: u32) -> Option<u32> {
+    None
+}

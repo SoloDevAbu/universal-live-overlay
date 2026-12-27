@@ -433,7 +433,10 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   `desktop.rs` with stand-ins through three traits: `HotkeyRegistrar`, `AutoLaunch`, `Shell`.
 - **Spelling.** Modifiers in the order `Ctrl`, `Alt`, `Shift`, `Meta`, then one key, joined by
   `+`: `Ctrl+Alt+Shift+H`. `Meta` is the Windows key or Command; `Ctrl` is Control on both
-  systems. Keys are named by physical position. A key other than F1 to F24 needs Ctrl, Alt or
+  systems. Keys are named by their physical position on a US keyboard. macOS registers a
+  hotkey by physical key; Windows registers by virtual key, which the keyboard layout assigns,
+  so on Windows `desktop::key_code` looks the physical key up in the current layout when it
+  registers (a later layout switch does not move a registered hotkey). A key other than F1 to F24 needs Ctrl, Alt or
   Meta. `src/lib/shortcut.ts` writes the same spelling; the native side accepts other
   spellings and answers in this one.
 - **Defaults.** Ctrl+Alt+Shift with Backspace (emergency recovery), H (hide or show all), N
@@ -453,7 +456,11 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   the key handler finds the combination in `desktop::HotkeyTable`, and the actions thread asks
   the service which action it means.
 - **A change of a shortcut** happens in this order, so a failure leaves everything as it was:
-  register the new combination, store, release the old one.
+  register the new combination, store (one transaction, `Shortcuts::apply`), release the old
+  one. The combination the user asks for must be accepted by the system, also when it is
+  taken over from an action where it did not work.
+- **The pointer** for "under the pointer" comes from `platform::pointer` in desktop pixels.
+  On macOS it is mapped by the scale of the display it is on, like an overlay's frame.
 - **Closing and quitting.** The main window is created hidden and shown in `setup`, unless the
   system started the app (`--autostart`) and "start minimized" is on. Closing it hides it when
   "close to tray" is on and the tray icon exists; otherwise it quits. Quitting always goes
@@ -461,11 +468,13 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   then exits. A watchdog ends the process after eight seconds if that hangs.
 - **Launch at startup.** `settings_update` and `settings_reset` change the system's entry
   before they save, so a change the system refuses fails with nothing saved. At a start with
-  real settings (not the stand-ins of an unreadable database): setting and entry both on, the
+  real settings (not the stand-ins of an unreadable or just replaced database): setting and entry both on, the
   entry is written again for the current path; setting on but entry off, the setting goes off,
   because the user switched the app off in the system; setting off, the entry is removed.
+  The entry is always the current user's (`auto-launch`, never the machine-wide key).
 - **Recording a shortcut.** A combination the app has registered never reaches the webview.
   While the editor is open it calls `shortcuts_set_recording`, and the actions thread sends
   such a press to it as `shortcuts:recorded` instead of running the action. That includes the
-  emergency keys, so recording ends by itself after a minute and the editor renews it; the
-  tray is not affected.
+  emergency keys, so recording only lasts while the main window has focus (the window event
+  and the editor both end it), and ends by itself after a minute unless the editor renews it.
+  The tray is not affected.

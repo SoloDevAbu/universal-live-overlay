@@ -25,7 +25,7 @@ needs a line here saying why it is safe to sell with.
 |---|---|---|
 | tauri, tauri-build | Desktop framework, tray icon (feature `tray-icon`) | MIT OR Apache-2.0 |
 | tauri-plugin-global-shortcut | Global keyboard shortcuts (wraps global-hotkey, same project) | MIT OR Apache-2.0 |
-| tauri-plugin-autostart | Launch at sign-in (wraps auto-launch, MIT) | MIT OR Apache-2.0 |
+| auto-launch | Launch at sign-in (registry entry on Windows, launch agent on macOS) | MIT |
 | tauri-plugin-single-instance | A second start shows the running app instead | MIT OR Apache-2.0 |
 | serde, serde_json | Serialization | MIT OR Apache-2.0 |
 | thiserror | Error types | MIT OR Apache-2.0 |

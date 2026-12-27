@@ -49,10 +49,6 @@ pub fn run() {
                 desktop::show_main_window(app, None);
             },
         ))
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![startup::AUTOSTART_ARGUMENT]),
-        ))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -70,7 +66,7 @@ pub fn run() {
             app.manage(table.clone());
             let services = Services {
                 hotkeys: Box::new(desktop::PluginHotkeys::new(handle.clone(), table)),
-                auto_launch: Arc::new(desktop::PluginAutoLaunch(handle.clone())),
+                auto_launch: Arc::new(desktop::SystemAutoLaunch::new(&handle.package_info().name)),
                 shell: Box::new(desktop::DesktopShell(handle.clone())),
             };
             let settings = install_with(app, None, platform::create_backend, services)?;
@@ -139,7 +135,9 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     let state = AppState::open(&database)?;
     // Settings that cannot be read must not keep the app from starting.
     let loaded = state.storage().settings().load();
-    let settings_are_real = loaded.is_ok() && state.storage_status().persistent;
+    // A database that was just replaced after damage holds defaults too.
+    let settings_are_real =
+        loaded.is_ok() && state.storage_status().health == ulo_core::ipc::StorageHealth::Ok;
     let mut settings = loaded.unwrap_or_default();
     // With stand-in settings the startup entry is left as it is: they say
     // "off" for a user who may have it on.

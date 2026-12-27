@@ -23,7 +23,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2.9"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-global-shortcut = "2"
-tauri-plugin-autostart = "2"
+auto-launch = "0.6"
 tauri-plugin-single-instance = "2"
 tauri-build = { version = "2", features = [] }
 

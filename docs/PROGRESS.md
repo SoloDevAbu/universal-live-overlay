@@ -25,8 +25,11 @@ One short entry per phase, newest first. Details are in the pull requests.
 - The tray icon, the single-instance guard, closing to the tray, and the startup entry were
   only run through stand-ins in tests; CI has no desktop session to click in. On Linux the
   real hotkey path was run by hand (a key press shows the hidden window).
-- "Under the pointer" uses Tauri's pointer position as desktop pixels. On macOS with displays
-  of different scaling that conversion uses the main display's scale and may be off.
+- "Under the pointer" on a Mac with displays of different scaling: the mapping is unit-tested
+  but was never run on such a setup.
+- Windows keyboard layouts other than US: the layout lookup is unit-tested with made-up
+  layouts; CI only has the US layout. The Shortcuts screen still shows the US name of a key
+  (the key labelled Z on a German keyboard shows as Y); showing the layout's own label is open.
 - Whether Command+Q on macOS passes through `RunEvent::ExitRequested` (overlays closed first)
   or ends the process directly.
 - macOS has no Insert key and may refuse F21 to F24; such a combination is reported as

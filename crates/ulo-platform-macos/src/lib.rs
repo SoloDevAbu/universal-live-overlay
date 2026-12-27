@@ -35,6 +35,7 @@ pub mod synthetic;
 
 pub use activity::LiveActivity;
 pub use backend::{BackendDiagnostics, MacBackend, MacBackendOptions, MacSession, MacSurface};
+pub use desktop::global_points_to_desktop_pixels;
 pub use error::MacError;
 pub use frame::{Frame, Surface, host_time_now};
 pub use gpu::GpuContext;

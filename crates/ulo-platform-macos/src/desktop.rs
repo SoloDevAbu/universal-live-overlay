@@ -26,7 +26,7 @@ use objc2_core_graphics::{
     CGWindowListOption, kCGWindowBounds,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSString};
-use ulo_core::{Rect, Size};
+use ulo_core::{Point, Rect, Size};
 
 /// More displays than any Mac drives.
 const MAX_DISPLAYS: usize = 32;
@@ -215,6 +215,18 @@ impl Desktop {
             })
     }
 
+    /// A position in global points as desktop pixels, by the scale of the
+    /// display it is on.
+    pub(crate) fn point_to_pixels(&self, point: (f64, f64)) -> Point {
+        let scale = self
+            .display_at_point(point)
+            .map_or(1.0, |display| display.scale);
+        Point {
+            x: (point.0 * scale).floor() as i32,
+            y: (point.1 * scale).floor() as i32,
+        }
+    }
+
     /// Scale of the display a rectangle in global points is on.
     pub(crate) fn scale_at(&self, rect: PointRect) -> f64 {
         self.display_at_point(rect.center())
@@ -306,6 +318,14 @@ fn scale_of(mode_pixels: (usize, usize), points: (f64, f64)) -> f64 {
 
 /// Whether a display is still connected. A display that sleeps, or mirrors
 /// another, is connected: its capture pauses and comes back.
+/// A position in global points (origin at the top-left corner of the primary
+/// display) as the engine's desktop pixels, on the displays as they are now.
+/// For the pointer: an overlay's frame is in desktop pixels, and with
+/// displays of different scaling only this mapping agrees with it.
+pub fn global_points_to_desktop_pixels(x: f64, y: f64) -> Point {
+    Desktop::current().point_to_pixels((x, y))
+}
+
 pub(crate) fn display_is_connected(id: u32) -> bool {
     CGDisplayIsOnline(id)
 }
@@ -359,6 +379,26 @@ mod tests {
         let (appkit, scale) = desktop.to_appkit(Rect::new(100, 50, 640, 360));
         assert_eq!(appkit, points(100.0, 670.0, 640.0, 360.0));
         assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn a_position_is_scaled_by_the_display_it_is_on() {
+        // A Retina primary display and an unscaled one to its right.
+        let desktop = Desktop::from_point_rects(&[
+            (1, points(0.0, 0.0, 1512.0, 982.0), 2.0),
+            (2, points(1512.0, 0.0, 1920.0, 1080.0), 1.0),
+        ]);
+        assert_eq!(
+            desktop.point_to_pixels((100.0, 50.0)),
+            Point { x: 200, y: 100 }
+        );
+        assert_eq!(
+            desktop.point_to_pixels((2000.0, 300.0)),
+            Point { x: 2000, y: 300 }
+        );
+        // The same mapping an overlay's frame goes through.
+        let frame = desktop.to_pixels(points(1990.0, 290.0, 20.0, 20.0));
+        assert_eq!((frame.x + 10, frame.y + 10), (2000, 300));
     }
 
     #[test]

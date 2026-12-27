@@ -13,15 +13,13 @@ use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuEvent};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, Window, WindowEvent};
-use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt as _, Modifiers, Shortcut};
-use ulo_core::Point;
 use ulo_core::ipc::NAVIGATE_EVENT;
 use ulo_core::shortcuts::{Accelerator, Key, NamedKey, SHORTCUT_RECORDED_EVENT, ShortcutAction};
 
 use crate::actions::{ActionQueue, Job, Shell};
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
-use crate::startup::{AutoLaunch, AutoLaunchFailed};
+use crate::startup::{AUTOSTART_ARGUMENT, AutoLaunch, AutoLaunchFailed};
 use crate::state::AppState;
 
 /// Label of the main window in `tauri.conf.json`.
@@ -68,9 +66,115 @@ fn code_name(key: Key) -> String {
     }
 }
 
+/// Where a key sits on the keyboard, as its scan code, for the keys whose
+/// meaning depends on the keyboard layout: letters, digits and punctuation.
+/// `None` for keys that are the same in every layout.
+fn scan_code(key: Key) -> Option<u32> {
+    const LETTERS: [(char, u32); 26] = [
+        ('Q', 0x10),
+        ('W', 0x11),
+        ('E', 0x12),
+        ('R', 0x13),
+        ('T', 0x14),
+        ('Y', 0x15),
+        ('U', 0x16),
+        ('I', 0x17),
+        ('O', 0x18),
+        ('P', 0x19),
+        ('A', 0x1E),
+        ('S', 0x1F),
+        ('D', 0x20),
+        ('F', 0x21),
+        ('G', 0x22),
+        ('H', 0x23),
+        ('J', 0x24),
+        ('K', 0x25),
+        ('L', 0x26),
+        ('Z', 0x2C),
+        ('X', 0x2D),
+        ('C', 0x2E),
+        ('V', 0x2F),
+        ('B', 0x30),
+        ('N', 0x31),
+        ('M', 0x32),
+    ];
+    match key {
+        Key::Letter(letter) => LETTERS
+            .iter()
+            .find(|(name, _)| *name == letter)
+            .map(|(_, scan)| *scan),
+        // The row is 1 to 9, then 0.
+        Key::Digit(0) => Some(0x0B),
+        Key::Digit(digit) => Some(0x01 + u32::from(digit)),
+        Key::Function(_) => None,
+        Key::Named(named) => match named {
+            NamedKey::Minus => Some(0x0C),
+            NamedKey::Equal => Some(0x0D),
+            NamedKey::BracketLeft => Some(0x1A),
+            NamedKey::BracketRight => Some(0x1B),
+            NamedKey::Semicolon => Some(0x27),
+            NamedKey::Quote => Some(0x28),
+            NamedKey::Backquote => Some(0x29),
+            NamedKey::Backslash => Some(0x2B),
+            NamedKey::Comma => Some(0x33),
+            NamedKey::Period => Some(0x34),
+            NamedKey::Slash => Some(0x35),
+            _ => None,
+        },
+    }
+}
+
+/// The key code the hotkey library registers as the Windows virtual key
+/// `virtual_key`. The reverse of its own table.
+fn code_for_virtual_key(virtual_key: u32) -> Option<Code> {
+    let name = match virtual_key {
+        0x30..=0x39 => format!("Digit{}", virtual_key - 0x30),
+        0x41..=0x5A => format!("Key{}", char::from_u32(virtual_key)?),
+        0xBA => "Semicolon".to_owned(),
+        0xBB => "Equal".to_owned(),
+        0xBC => "Comma".to_owned(),
+        0xBD => "Minus".to_owned(),
+        0xBE => "Period".to_owned(),
+        0xBF => "Slash".to_owned(),
+        0xC0 => "Backquote".to_owned(),
+        0xDB => "BracketLeft".to_owned(),
+        0xDC => "Backslash".to_owned(),
+        0xDD => "BracketRight".to_owned(),
+        0xDE => "Quote".to_owned(),
+        _ => return None,
+    };
+    Code::from_str(&name).ok()
+}
+
+/// The key code to register for `key`, so that the hotkey is the physical
+/// key the accelerator names.
+///
+/// macOS registers by physical key, so the name is the code. Windows
+/// registers by virtual key, which the keyboard layout assigns: there the
+/// physical key is looked up in the layout (`layout` gives the virtual key
+/// for a scan code) and the code that stands for that virtual key is used.
+/// `None` when the layout has no usable key at that position.
+fn key_code(key: Key, layout: impl Fn(u32) -> Option<u32>) -> Option<Code> {
+    let physical = Code::from_str(&code_name(key)).ok()?;
+    let Some(scan_code) = scan_code(key) else {
+        return Some(physical);
+    };
+    match layout(scan_code) {
+        None => Some(physical),
+        Some(virtual_key) => code_for_virtual_key(virtual_key),
+    }
+}
+
 /// The plugin's form of a combination.
 fn plugin_shortcut(accelerator: Accelerator) -> Option<Shortcut> {
-    let code = Code::from_str(&code_name(accelerator.key)).ok()?;
+    plugin_shortcut_in(accelerator, crate::platform::layout_virtual_key)
+}
+
+fn plugin_shortcut_in(
+    accelerator: Accelerator,
+    layout: impl Fn(u32) -> Option<u32>,
+) -> Option<Shortcut> {
+    let code = key_code(accelerator.key, layout)?;
     let mut modifiers = Modifiers::empty();
     for (held, modifier) in [
         (accelerator.ctrl, Modifiers::CONTROL),
@@ -91,6 +195,11 @@ fn plugin_shortcut(accelerator: Accelerator) -> Option<Shortcut> {
 #[derive(Debug, Clone, Default)]
 pub struct HotkeyTable(Arc<Mutex<HashMap<u32, Accelerator>>>);
 
+/// What was registered for each combination. It is looked up again to
+/// release it, because the keyboard layout, and with it the answer of
+/// `plugin_shortcut`, may have changed since.
+type Registered = Mutex<HashMap<Accelerator, Shortcut>>;
+
 impl HotkeyTable {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Accelerator>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -101,27 +210,50 @@ impl HotkeyTable {
 pub struct PluginHotkeys<R: Runtime> {
     app: AppHandle<R>,
     table: HotkeyTable,
+    registered: Registered,
 }
 
 impl<R: Runtime> PluginHotkeys<R> {
     pub fn new(app: AppHandle<R>, table: HotkeyTable) -> Self {
-        Self { app, table }
+        Self {
+            app,
+            table,
+            registered: Mutex::default(),
+        }
     }
 }
 
 impl<R: Runtime> HotkeyRegistrar for PluginHotkeys<R> {
     fn register(&self, accelerator: Accelerator) -> Result<(), HotkeyRefused> {
         let shortcut = plugin_shortcut(accelerator).ok_or(HotkeyRefused)?;
-        // The table first: the key may be pressed the moment the system has it.
-        self.table.lock().insert(shortcut.id(), accelerator);
-        self.app.global_shortcut().register(shortcut).map_err(|_| {
+        {
+            // Two physical keys cannot share a virtual key, but a layout
+            // could map two of ours to one code; the first keeps it.
+            let mut table = self.table.lock();
+            if table.contains_key(&shortcut.id()) {
+                return Err(HotkeyRefused);
+            }
+            // The table first: the key may be pressed the moment the system has it.
+            table.insert(shortcut.id(), accelerator);
+        }
+        if self.app.global_shortcut().register(shortcut).is_err() {
             self.table.lock().remove(&shortcut.id());
-            HotkeyRefused
-        })
+            return Err(HotkeyRefused);
+        }
+        self.registered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(accelerator, shortcut);
+        Ok(())
     }
 
     fn unregister(&self, accelerator: Accelerator) {
-        let Some(shortcut) = plugin_shortcut(accelerator) else {
+        let shortcut = self
+            .registered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&accelerator);
+        let Some(shortcut) = shortcut else {
             return;
         };
         if self.app.global_shortcut().unregister(shortcut).is_err() {
@@ -144,18 +276,9 @@ pub fn on_hotkey<R: Runtime>(app: &AppHandle<R>, shortcut: &Shortcut) {
         app,
         Job::Pressed {
             accelerator,
-            pointer: pointer(app),
+            pointer: crate::platform::pointer(app),
         },
     );
-}
-
-/// Where the pointer is, in desktop pixels.
-fn pointer<R: Runtime>(app: &AppHandle<R>) -> Option<Point> {
-    let position = app.cursor_position().ok()?;
-    Some(Point {
-        x: position.x.floor() as i32,
-        y: position.y.floor() as i32,
-    })
 }
 
 fn send<R: Runtime>(app: &AppHandle<R>, job: Job) {
@@ -164,26 +287,58 @@ fn send<R: Runtime>(app: &AppHandle<R>, job: Job) {
     }
 }
 
-/// The system's startup entry, through the autostart plugin.
-pub struct PluginAutoLaunch<R: Runtime>(pub AppHandle<R>);
+/// The system's startup entry: a value under the current user's `Run` key
+/// on Windows, a launch agent on macOS.
+pub struct SystemAutoLaunch(Option<auto_launch::AutoLaunch>);
 
-impl<R: Runtime> AutoLaunch for PluginAutoLaunch<R> {
+impl SystemAutoLaunch {
+    /// `name` is what the entry is called in the system's list.
+    pub fn new(name: &str) -> Self {
+        let entry = std::env::current_exe().ok().and_then(|path| {
+            auto_launch::AutoLaunchBuilder::new()
+                .set_app_name(name)
+                .set_app_path(&path.display().to_string())
+                .set_args(&[AUTOSTART_ARGUMENT])
+                // Never the machine-wide key: an app that once ran as
+                // administrator would write there, and could not remove the
+                // entry again in a normal run.
+                .set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser)
+                .set_macos_launch_mode(auto_launch::MacOSLaunchMode::LaunchAgent)
+                .build()
+                .ok()
+        });
+        Self(entry)
+    }
+
+    fn entry(&self) -> Result<&auto_launch::AutoLaunch, AutoLaunchFailed> {
+        self.0.as_ref().ok_or(AutoLaunchFailed)
+    }
+}
+
+impl AutoLaunch for SystemAutoLaunch {
     fn is_enabled(&self) -> Result<bool, AutoLaunchFailed> {
-        // The plugin's error text names the app's path; it is not logged.
-        self.0
-            .autolaunch()
-            .is_enabled()
-            .map_err(|_| AutoLaunchFailed)
+        // The library's error text names the app's path; it is not logged.
+        self.entry()?.is_enabled().map_err(|_| AutoLaunchFailed)
     }
 
     fn set(&self, enabled: bool) -> Result<(), AutoLaunchFailed> {
-        let entry = self.0.autolaunch();
-        let changed = if enabled {
-            entry.enable()
-        } else {
-            entry.disable()
-        };
-        changed.map_err(|_| AutoLaunchFailed)
+        let entry = self.entry()?;
+        if enabled {
+            return entry.enable().map_err(|_| AutoLaunchFailed);
+        }
+        match entry.disable() {
+            Ok(()) => {}
+            // Removing what is not there is not a failure.
+            Err(auto_launch::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(AutoLaunchFailed),
+        }
+        // Believed only when the system agrees: an entry this run may not
+        // remove (written by an older version for all users) must not be
+        // reported as gone.
+        match entry.is_enabled() {
+            Ok(false) => Ok(()),
+            _ => Err(AutoLaunchFailed),
+        }
     }
 }
 
@@ -321,15 +476,25 @@ pub fn quit<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Closing the main window hides it and leaves the overlays running when
-/// the "close to tray" setting is on; otherwise it quits the app.
+/// the "close to tray" setting is on; otherwise it quits the app. Losing
+/// focus ends the shortcut editor's recording.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
-    let WindowEvent::CloseRequested { api, .. } = event else {
-        return;
-    };
     if window.label() != MAIN_WINDOW {
         return;
     }
     let app = window.app_handle();
+    // The shortcut editor holds key presses back only while the user is
+    // looking at it. A window in the background or in the tray must never
+    // keep the emergency shortcut from working.
+    if matches!(
+        event,
+        WindowEvent::Focused(false) | WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+    ) {
+        send(app, Job::Recording(false));
+    }
+    let WindowEvent::CloseRequested { api, .. } = event else {
+        return;
+    };
     // The window is kept in both cases: the overlays have to be closed
     // before the process ends, which `quit` does.
     api.prevent_close();
@@ -379,11 +544,7 @@ mod tests {
 
     #[test]
     fn every_key_an_accelerator_can_name_has_a_key_code() {
-        let mut keys: Vec<Key> = Vec::new();
-        keys.extend(('A'..='Z').map(Key::Letter));
-        keys.extend((0..=9).map(Key::Digit));
-        keys.extend((1..=24).map(Key::Function));
-        keys.extend(NamedKey::ALL.iter().copied().map(Key::Named));
+        let keys = every_key();
         for key in keys {
             assert!(
                 Code::from_str(&code_name(key)).is_ok(),
@@ -392,8 +553,89 @@ mod tests {
         }
     }
 
+    fn every_key() -> Vec<Key> {
+        let mut keys: Vec<Key> = Vec::new();
+        keys.extend(('A'..='Z').map(Key::Letter));
+        keys.extend((0..=9).map(Key::Digit));
+        keys.extend((1..=24).map(Key::Function));
+        keys.extend(NamedKey::ALL.iter().copied().map(Key::Named));
+        keys
+    }
+
+    /// The virtual key of a scan code on a US keyboard.
+    fn us_layout(scan_code: u32) -> Option<u32> {
+        let key = every_key()
+            .into_iter()
+            .find(|key| super::scan_code(*key) == Some(scan_code))?;
+        Some(match key {
+            Key::Letter(letter) => letter as u32,
+            Key::Digit(digit) => 0x30 + u32::from(digit),
+            Key::Named(named) => match named {
+                NamedKey::Semicolon => 0xBA,
+                NamedKey::Equal => 0xBB,
+                NamedKey::Comma => 0xBC,
+                NamedKey::Minus => 0xBD,
+                NamedKey::Period => 0xBE,
+                NamedKey::Slash => 0xBF,
+                NamedKey::Backquote => 0xC0,
+                NamedKey::BracketLeft => 0xDB,
+                NamedKey::Backslash => 0xDC,
+                NamedKey::BracketRight => 0xDD,
+                NamedKey::Quote => 0xDE,
+                _ => return None,
+            },
+            Key::Function(_) => return None,
+        })
+    }
+
+    #[test]
+    fn on_a_us_layout_every_key_registers_as_itself() {
+        let mut scan_codes = Vec::new();
+        for key in every_key() {
+            let physical = Code::from_str(&code_name(key)).expect("code");
+            assert_eq!(key_code(key, us_layout), Some(physical), "{key}");
+            assert_eq!(key_code(key, |_| None), Some(physical), "{key}");
+            scan_codes.extend(scan_code(key));
+        }
+        // 26 letters, 10 digits, 11 punctuation keys, each at its own place.
+        assert_eq!(scan_codes.len(), 47);
+        scan_codes.sort_unstable();
+        scan_codes.dedup();
+        assert_eq!(scan_codes.len(), 47);
+    }
+
+    #[test]
+    fn another_layout_registers_the_key_at_the_same_place() {
+        // German: Y and Z have changed places.
+        let german = |scan_code: u32| match scan_code {
+            0x15 => Some(u32::from(b'Z')),
+            0x2C => Some(u32::from(b'Y')),
+            other => us_layout(other),
+        };
+        assert_eq!(key_code(Key::Letter('Y'), german), Some(Code::KeyZ));
+        assert_eq!(key_code(Key::Letter('Z'), german), Some(Code::KeyY));
+        assert_eq!(key_code(Key::Letter('H'), german), Some(Code::KeyH));
+        // Keys no layout moves are never looked up.
+        assert_eq!(
+            key_code(Key::Named(NamedKey::Backspace), |_| Some(0)),
+            Some(Code::Backspace)
+        );
+        assert_eq!(key_code(Key::Function(5), |_| Some(0)), Some(Code::F5));
+
+        // A place where the layout has no key we can register is refused.
+        let nothing = |_: u32| Some(0);
+        assert_eq!(key_code(Key::Letter('Q'), nothing), None);
+        let accelerator: Accelerator = "Ctrl+Q".parse().expect("accelerator");
+        assert_eq!(plugin_shortcut_in(accelerator, nothing), None);
+        assert_eq!(
+            plugin_shortcut_in("Ctrl+Y".parse().expect("accelerator"), german),
+            Some(Shortcut::new(Some(Modifiers::CONTROL), Code::KeyZ))
+        );
+    }
+
     #[test]
     fn combinations_keep_their_modifiers_and_get_distinct_ids() {
+        let plugin_shortcut = |accelerator: Accelerator| plugin_shortcut_in(accelerator, |_| None);
         let shortcut = |text: &str| plugin_shortcut(text.parse().expect("accelerator"));
         assert_eq!(
             shortcut("Ctrl+Alt+Shift+Backspace"),
