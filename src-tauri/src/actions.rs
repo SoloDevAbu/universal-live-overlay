@@ -13,10 +13,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ulo_core::Point;
 use ulo_core::engine::{OverlayId, OverlayInfo, OverlayPatch};
 use ulo_core::ipc::CAPTURE_SCREEN_PATH;
 use ulo_core::shortcuts::{Accelerator, ShortcutAction};
+use ulo_core::{Point, Rect};
 
 use crate::overlays::OverlayService;
 use crate::shortcuts::ShortcutService;
@@ -33,19 +33,61 @@ pub trait Shell: Send {
     fn exit(&self);
 }
 
+/// Where the mouse pointer was when a shortcut was pressed, as the answer
+/// to the one question the actions ask: is it over this overlay frame?
+///
+/// It is not a position in desktop pixels, because on a Mac with displays
+/// of different scaling one pixel position can be two places: the pixel
+/// rectangles of two displays may overlap. Each system answers in a space
+/// where that cannot happen.
+#[derive(Clone)]
+pub struct Pointer(Arc<dyn Fn(Rect) -> bool + Send + Sync>);
+
+impl Pointer {
+    /// A pointer that is over the frames `is_over` says it is over. The
+    /// frames are in desktop pixels.
+    pub fn new(is_over: impl Fn(Rect) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(is_over))
+    }
+
+    /// A pointer at a position in desktop pixels, for systems where a
+    /// position in desktop pixels is one place.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn at_pixel(point: Point) -> Self {
+        Self::new(move |frame| {
+            let (x, y) = (i64::from(point.x), i64::from(point.y));
+            let (left, top) = (i64::from(frame.x), i64::from(frame.y));
+            x >= left
+                && y >= top
+                && x < left + i64::from(frame.width)
+                && y < top + i64::from(frame.height)
+        })
+    }
+
+    fn is_over(&self, frame: Rect) -> bool {
+        (self.0)(frame)
+    }
+}
+
+impl std::fmt::Debug for Pointer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pointer")
+    }
+}
+
 /// One piece of work for the actions thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Job {
     /// A registered key combination was pressed, with the pointer at
-    /// `pointer` in desktop pixels.
+    /// `pointer`.
     Pressed {
         accelerator: Accelerator,
-        pointer: Option<Point>,
+        pointer: Option<Pointer>,
     },
     /// Runs an action directly, as the tray menu does.
     Run {
         action: ShortcutAction,
-        pointer: Option<Point>,
+        pointer: Option<Pointer>,
     },
     ShowMainWindow,
     /// An overlay was created, changed or closed. Carries no list: the
@@ -165,13 +207,15 @@ impl Actions {
             Job::Run { action, pointer } => self.perform(action, pointer),
             Job::ShowMainWindow => self.shell.show_main_window(None),
             Job::OverlaysChanged => {
-                let existing: Vec<OverlayId> = self
-                    .host
-                    .overlays()
-                    .iter()
-                    .map(|overlay| overlay.id)
-                    .collect();
-                self.hidden_together.retain(|id| existing.contains(id));
+                let overlays = self.host.overlays();
+                let existing: Vec<OverlayId> = overlays.iter().map(|overlay| overlay.id).collect();
+                // An overlay shown again by hand no longer waits to come
+                // back with the others.
+                self.hidden_together.retain(|id| {
+                    overlays
+                        .iter()
+                        .any(|overlay| overlay.id == *id && !overlay.config.visible)
+                });
                 self.shortcuts.retain_overlays(&existing);
             }
             Job::Recording(active) => {
@@ -186,15 +230,13 @@ impl Actions {
         Next::Continue
     }
 
-    fn perform(&mut self, action: ShortcutAction, pointer: Option<Point>) {
+    fn perform(&mut self, action: ShortcutAction, pointer: Option<Pointer>) {
         match action {
             ShortcutAction::Emergency => {
                 let were_visible = self.host.emergency();
                 // A second press with everything already hidden must not
                 // forget what the first one hid.
-                if !were_visible.is_empty() {
-                    self.hidden_together = were_visible;
-                }
+                self.remember_hidden(were_visible);
             }
             ShortcutAction::ToggleAll => self.toggle_all(),
             ShortcutAction::NewCapture => self.shell.show_main_window(Some(CAPTURE_SCREEN_PATH)),
@@ -211,7 +253,7 @@ impl Actions {
                 }
             }
             ShortcutAction::ToggleClickThrough => {
-                if let Some(overlay) = self.overlay_under(pointer) {
+                if let Some(overlay) = self.overlay_under(pointer.as_ref()) {
                     self.update(
                         overlay.id,
                         OverlayPatch {
@@ -222,7 +264,7 @@ impl Actions {
                 }
             }
             ShortcutAction::ToggleFreeze => {
-                if let Some(overlay) = self.overlay_under(pointer) {
+                if let Some(overlay) = self.overlay_under(pointer.as_ref()) {
                     self.update(
                         overlay.id,
                         OverlayPatch {
@@ -244,7 +286,7 @@ impl Actions {
             .collect();
         if !visible.is_empty() {
             self.host.set_visible(&visible, false);
-            self.hidden_together = visible;
+            self.remember_hidden(visible);
             return;
         }
         let mut back = std::mem::take(&mut self.hidden_together);
@@ -256,6 +298,17 @@ impl Actions {
         self.host.set_visible(&back, true);
     }
 
+    /// Adds to the overlays that come back together. They are added, not
+    /// put in place of the earlier ones: overlays an earlier press hid are
+    /// still hidden when a later press hides one that was shown since.
+    fn remember_hidden(&mut self, hidden: Vec<OverlayId>) {
+        for id in hidden {
+            if !self.hidden_together.contains(&id) {
+                self.hidden_together.push(id);
+            }
+        }
+    }
+
     fn update(&self, id: OverlayId, patch: OverlayPatch) {
         if let Err(error) = self.host.update(id, &patch) {
             tracing::warn!(overlay = id.0, code = ?error.code, "a shortcut could not change an overlay");
@@ -264,21 +317,14 @@ impl Actions {
 
     /// The visible overlay the pointer is over. Where several overlap, the
     /// newest one, which is the one most likely on top.
-    fn overlay_under(&self, pointer: Option<Point>) -> Option<OverlayInfo> {
+    fn overlay_under(&self, pointer: Option<&Pointer>) -> Option<OverlayInfo> {
         let pointer = pointer?;
         self.host
             .overlays()
             .into_iter()
-            .filter(|overlay| overlay.config.visible && contains(overlay, pointer))
+            .filter(|overlay| overlay.config.visible && pointer.is_over(overlay.config.frame))
             .max_by_key(|overlay| overlay.id)
     }
-}
-
-fn contains(overlay: &OverlayInfo, point: Point) -> bool {
-    let frame = overlay.config.frame;
-    let (x, y) = (i64::from(point.x), i64::from(point.y));
-    let (left, top) = (i64::from(frame.x), i64::from(frame.y));
-    x >= left && y >= top && x < left + i64::from(frame.width) && y < top + i64::from(frame.height)
 }
 
 #[cfg(test)]
@@ -382,6 +428,7 @@ mod tests {
         }
 
         fn run(&self, action: ShortcutAction, pointer: Option<Point>) {
+            let pointer = pointer.map(Pointer::at_pixel);
             self.queue.send(Job::Run { action, pointer });
             self.settle();
         }
@@ -389,7 +436,7 @@ mod tests {
         fn press(&self, accelerator: &str, pointer: Option<Point>) {
             self.queue.send(Job::Pressed {
                 accelerator: accelerator.parse().expect("accelerator"),
-                pointer,
+                pointer: pointer.map(Pointer::at_pixel),
             });
             self.settle();
         }
@@ -509,6 +556,42 @@ mod tests {
             [first],
             "the overlay hidden by hand stays hidden"
         );
+    }
+
+    #[test]
+    fn overlays_hidden_by_an_earlier_press_come_back_too() {
+        let rig = Rig::new();
+        let first = rig.overlay(WINDOW, A, false);
+        let second = rig.overlay(MONITOR, B, false);
+        let third = rig.overlay(WINDOW, B, false);
+
+        rig.run(ShortcutAction::ToggleAll, None);
+        // One is shown by hand, then everything is hidden again.
+        rig.host.set_visible(&[first], true);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), []);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), [first, second, third]);
+
+        // The same after emergency recovery.
+        rig.run(ShortcutAction::Emergency, None);
+        rig.host.set_visible(&[second], true);
+        rig.run(ShortcutAction::Emergency, None);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), [first, second, third]);
+
+        // An overlay shown and then hidden by hand stays the user's.
+        rig.run(ShortcutAction::ToggleAll, None);
+        rig.host.set_visible(&[second], true);
+        rig.queue.send(Job::OverlaysChanged);
+        rig.settle();
+        rig.host.set_visible(&[second], false);
+        rig.queue.send(Job::OverlaysChanged);
+        rig.settle();
+        rig.host.set_visible(&[first], true);
+        rig.run(ShortcutAction::ToggleAll, None);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), [first, third]);
     }
 
     #[test]

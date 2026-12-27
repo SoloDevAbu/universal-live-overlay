@@ -53,7 +53,13 @@ pub fn reconcile(auto_launch: &dyn AutoLaunch, wanted: bool) -> bool {
 }
 
 /// Whether the main window stays hidden at this start.
-pub fn starts_hidden(arguments: impl IntoIterator<Item = String>, settings: &Settings) -> bool {
+///
+/// The arguments are taken as the system gives them: one that is not valid
+/// Unicode must not stop the app from starting.
+pub fn starts_hidden(
+    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    settings: &Settings,
+) -> bool {
     settings.start_minimized
         && arguments
             .into_iter()
@@ -94,6 +100,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::sync::atomic::Ordering;
 
     use super::testing::FakeAutoLaunch;
@@ -142,11 +149,34 @@ mod tests {
             ..Settings::default()
         };
         let off = Settings::default();
-        let by_system = || vec!["app".to_owned(), AUTOSTART_ARGUMENT.to_owned()];
-        let by_user = || vec!["app".to_owned()];
+        let by_system = || vec![OsString::from("app"), OsString::from(AUTOSTART_ARGUMENT)];
+        let by_user = || vec![OsString::from("app")];
         assert!(starts_hidden(by_system(), &on));
         assert!(!starts_hidden(by_user(), &on));
         assert!(!starts_hidden(by_system(), &off));
         assert!(!starts_hidden(by_user(), &off));
+    }
+
+    #[test]
+    fn an_argument_that_is_not_unicode_is_passed_over() {
+        #[cfg(unix)]
+        let broken = {
+            use std::os::unix::ffi::OsStringExt as _;
+            OsString::from_vec(vec![0x66, 0xff, 0x6f])
+        };
+        #[cfg(windows)]
+        let broken = {
+            use std::os::windows::ffi::OsStringExt as _;
+            OsString::from_wide(&[0x66, 0xd800, 0x6f])
+        };
+        let on = Settings {
+            start_minimized: true,
+            ..Settings::default()
+        };
+        assert!(!starts_hidden(vec![broken.clone()], &on));
+        assert!(starts_hidden(
+            vec![broken, OsString::from(AUTOSTART_ARGUMENT)],
+            &on
+        ));
     }
 }

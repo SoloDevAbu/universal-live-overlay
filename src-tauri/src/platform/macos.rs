@@ -11,21 +11,21 @@ pub fn create_backend(events: EventSink) -> Backend {
     Backend::new(events)
 }
 
-/// Where the pointer is, in desktop pixels.
+/// Where the pointer is.
 ///
 /// Tauri reports it as global points multiplied by the primary display's
-/// scale. With displays of different scaling that is not where the engine
-/// has an overlay, so the points are recovered and mapped the way the
-/// backend maps a frame: by the scale of the display the pointer is on.
-pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<ulo_core::Point> {
+/// scale, so the points are recovered. The answer is given in points, not
+/// in desktop pixels: with displays of different scaling the pixel
+/// rectangles of two displays can overlap, and a pixel position would then
+/// also be inside an overlay frame on the other display.
+pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::actions::Pointer> {
     let position = app.cursor_position().ok()?;
     let scale = app.primary_monitor().ok()??.scale_factor();
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
-    Some(ulo_platform_macos::global_points_to_desktop_pixels(
-        position.x / scale,
-        position.y / scale,
+    Some(crate::actions::Pointer::new(
+        ulo_platform_macos::frames_under_global_point(position.x / scale, position.y / scale),
     ))
 }
 

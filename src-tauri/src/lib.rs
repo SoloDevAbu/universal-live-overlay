@@ -70,10 +70,12 @@ pub fn run() {
                 shell: Box::new(desktop::DesktopShell(handle.clone())),
             };
             let settings = install_with(app, None, platform::create_backend, services)?;
-            desktop::create_tray(&handle);
+            let tray = desktop::create_tray(&handle);
             // The window is created hidden (see tauri.conf.json), so that a
             // start at sign-in with "start minimized" never flashes it.
-            if !startup::starts_hidden(std::env::args(), &settings) {
+            // Without a tray icon it is shown all the same: the app must
+            // never run with nothing to see or click.
+            if !(tray && startup::starts_hidden(std::env::args_os(), &settings)) {
                 desktop::show_main_window(&handle, None);
             }
             Ok(())

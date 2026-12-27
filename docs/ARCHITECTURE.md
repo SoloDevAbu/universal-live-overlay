@@ -459,10 +459,16 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   register the new combination, store (one transaction, `Shortcuts::apply`), release the old
   one. The combination the user asks for must be accepted by the system, also when it is
   taken over from an action where it did not work.
-- **The pointer** for "under the pointer" comes from `platform::pointer` in desktop pixels.
-  On macOS it is mapped by the scale of the display it is on, like an overlay's frame.
+- **The pointer** for "under the pointer" comes from `platform::pointer` as an
+  `actions::Pointer`, which answers whether it is over a frame. On Windows that is a
+  comparison in desktop pixels. On macOS it is one in points, on the display the frame is on:
+  with displays of different scaling their pixel rectangles can overlap, so a pixel position
+  alone can be two places.
+- **Hide or show all** remembers every overlay it or emergency recovery hid, across several
+  presses, until they are shown again. An overlay shown by hand leaves that memory.
 - **Closing and quitting.** The main window is created hidden and shown in `setup`, unless the
-  system started the app (`--autostart`) and "start minimized" is on. Closing it hides it when
+  system started the app (`--autostart`), "start minimized" is on and the tray icon exists.
+  Closing it hides it when
   "close to tray" is on and the tray icon exists; otherwise it quits. Quitting always goes
   through `Job::Quit`: the actions thread closes every overlay (`OverlayService::shutdown`),
   then exits. A watchdog ends the process after eight seconds if that hangs.

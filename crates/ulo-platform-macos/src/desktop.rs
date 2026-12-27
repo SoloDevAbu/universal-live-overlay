@@ -26,7 +26,7 @@ use objc2_core_graphics::{
     CGWindowListOption, kCGWindowBounds,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSString};
-use ulo_core::{Point, Rect, Size};
+use ulo_core::{Rect, Size};
 
 /// More displays than any Mac drives.
 const MAX_DISPLAYS: usize = 32;
@@ -215,16 +215,27 @@ impl Desktop {
             })
     }
 
-    /// A position in global points as desktop pixels, by the scale of the
-    /// display it is on.
-    pub(crate) fn point_to_pixels(&self, point: (f64, f64)) -> Point {
+    /// Whether a position in global points is inside `frame`, which is in
+    /// desktop pixels. Compared in points, where the frame is put the way
+    /// [`Self::to_appkit`] puts its window. In pixels the answer could be
+    /// wrong: with displays of different scaling their pixel rectangles can
+    /// overlap, so a position on one display can have the pixel coordinates
+    /// of a frame on another.
+    pub(crate) fn frame_contains_point(&self, frame: Rect, point: (f64, f64)) -> bool {
+        let center = (
+            f64::from(frame.x) + f64::from(frame.width) / 2.0,
+            f64::from(frame.y) + f64::from(frame.height) / 2.0,
+        );
         let scale = self
-            .display_at_point(point)
+            .display_at_pixel(center)
             .map_or(1.0, |display| display.scale);
-        Point {
-            x: (point.0 * scale).floor() as i32,
-            y: (point.1 * scale).floor() as i32,
+        PointRect {
+            x: f64::from(frame.x) / scale,
+            y: f64::from(frame.y) / scale,
+            width: f64::from(frame.width) / scale,
+            height: f64::from(frame.height) / scale,
         }
+        .contains(point)
     }
 
     /// Scale of the display a rectangle in global points is on.
@@ -316,16 +327,17 @@ fn scale_of(mode_pixels: (usize, usize), points: (f64, f64)) -> f64 {
     }
 }
 
-/// Whether a display is still connected. A display that sleeps, or mirrors
-/// another, is connected: its capture pauses and comes back.
-/// A position in global points (origin at the top-left corner of the primary
-/// display) as the engine's desktop pixels, on the displays as they are now.
-/// For the pointer: an overlay's frame is in desktop pixels, and with
-/// displays of different scaling only this mapping agrees with it.
-pub fn global_points_to_desktop_pixels(x: f64, y: f64) -> Point {
-    Desktop::current().point_to_pixels((x, y))
+/// Which overlay frames a position in global points (origin at the top-left
+/// corner of the primary display) is inside, on the displays as they are
+/// now. For the pointer: the frames are in desktop pixels, and with displays
+/// of different scaling only a comparison in points tells two displays apart.
+pub fn frames_under_global_point(x: f64, y: f64) -> impl Fn(Rect) -> bool + Send + Sync + 'static {
+    let desktop = Desktop::current();
+    move |frame| desktop.frame_contains_point(frame, (x, y))
 }
 
+/// Whether a display is still connected. A display that sleeps, or mirrors
+/// another, is connected: its capture pauses and comes back.
 pub(crate) fn display_is_connected(id: u32) -> bool {
     CGDisplayIsOnline(id)
 }
@@ -382,23 +394,24 @@ mod tests {
     }
 
     #[test]
-    fn a_position_is_scaled_by_the_display_it_is_on() {
+    fn the_pointer_is_matched_to_frames_on_its_own_display() {
         // A Retina primary display and an unscaled one to its right.
         let desktop = Desktop::from_point_rects(&[
             (1, points(0.0, 0.0, 1512.0, 982.0), 2.0),
             (2, points(1512.0, 0.0, 1920.0, 1080.0), 1.0),
         ]);
-        assert_eq!(
-            desktop.point_to_pixels((100.0, 50.0)),
-            Point { x: 200, y: 100 }
-        );
-        assert_eq!(
-            desktop.point_to_pixels((2000.0, 300.0)),
-            Point { x: 2000, y: 300 }
-        );
-        // The same mapping an overlay's frame goes through.
-        let frame = desktop.to_pixels(points(1990.0, 290.0, 20.0, 20.0));
-        assert_eq!((frame.x + 10, frame.y + 10), (2000, 300));
+        let on_primary = desktop.to_pixels(points(800.0, 100.0, 300.0, 200.0));
+        assert_eq!(on_primary, Rect::new(1600, 200, 600, 400));
+        assert!(desktop.frame_contains_point(on_primary, (800.0, 100.0)));
+        assert!(desktop.frame_contains_point(on_primary, (1099.5, 299.5)));
+        assert!(!desktop.frame_contains_point(on_primary, (1100.0, 300.0)));
+        // This place on the second display has pixel coordinates inside the
+        // frame on the primary one. The pointer there is not over it.
+        assert!(!desktop.frame_contains_point(on_primary, (1700.0, 300.0)));
+
+        let on_second = desktop.to_pixels(points(1990.0, 290.0, 20.0, 20.0));
+        assert!(desktop.frame_contains_point(on_second, (2000.0, 300.0)));
+        assert!(!desktop.frame_contains_point(on_second, (1000.0, 150.0)));
     }
 
     #[test]

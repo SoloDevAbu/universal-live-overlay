@@ -391,9 +391,9 @@ mod menu_id {
     pub const QUIT: &str = "quit";
 }
 
-/// Adds the tray icon with its menu. The app runs without it when the
-/// system has no tray.
-pub fn create_tray<R: Runtime>(app: &AppHandle<R>) {
+/// Adds the tray icon with its menu and says whether it is there. The app
+/// runs without it when the system has no tray.
+pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> bool {
     let present = match build_tray(app) {
         Ok(()) => true,
         Err(error) => {
@@ -402,6 +402,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) {
         }
     };
     app.manage(TrayPresent(AtomicBool::new(present)));
+    present
 }
 
 fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {

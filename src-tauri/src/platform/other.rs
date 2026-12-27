@@ -20,8 +20,8 @@ pub fn create_backend(_events: EventSink) -> Backend {
     ulo_core::engine::UnavailableBackend
 }
 
-/// Where the pointer is, in desktop pixels.
-pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<ulo_core::Point> {
+/// Where the pointer is. Desktop pixels are one place each here.
+pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::actions::Pointer> {
     super::tauri_pointer(app)
 }
 

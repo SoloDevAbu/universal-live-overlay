@@ -25,8 +25,15 @@ One short entry per phase, newest first. Details are in the pull requests.
 - The tray icon, the single-instance guard, closing to the tray, and the startup entry were
   only run through stand-ins in tests; CI has no desktop session to click in. On Linux the
   real hotkey path was run by hand (a key press shows the hidden window).
-- "Under the pointer" on a Mac with displays of different scaling: the mapping is unit-tested
-  but was never run on such a setup.
+- "Under the pointer" on a Mac with displays of different scaling: the pointer is compared
+  with overlay frames in points, because the pixel rectangles of two such displays can
+  overlap. Unit-tested, never run on such a setup.
+- Keyboards with AltGr on Windows (Polish, US-International and others): Windows reports
+  AltGr as Ctrl+Alt, so AltGr+Shift+N or T triggers the default shortcut and the letter is
+  not typed. Known and not solved: every Ctrl+Alt combination has this on some layout, and
+  the other modifier sets collide with Windows or with other programs. People on such a
+  layout can change the keys on the Shortcuts screen. Phase 13 should try it on a real
+  AltGr layout and decide whether the defaults need to differ there.
 - Windows keyboard layouts other than US: the layout lookup is unit-tested with made-up
   layouts; CI only has the US layout. The Shortcuts screen still shows the US name of a key
   (the key labelled Z on a German keyboard shows as Y); showing the layout's own label is open.
@@ -38,6 +45,13 @@ One short entry per phase, newest first. Details are in the pull requests.
 **For later phases**
 - Phase 6 and later: `emergencyRecover()` in `src/ipc/commands.ts` is there for a button.
   `ShortcutInfo.status` `unavailable` means another program holds the keys.
+- Phase 6: close to tray, launch at startup and start minimized read the stored settings
+  (`settings_update`), not the Settings screen's local store. Until the screen saves through
+  the commands its switches for them do nothing. `settings_update` now fails with nothing
+  saved when the system refuses the startup entry, so the screen must show that error and
+  put the switch back. "Start minimized" (`startMinimized`, off by default) has no row on the
+  screen yet, and it only applies to a start by the system (`--autostart`), so the text
+  "Starts in the background" under "Open at login" is only true with it on.
 - Phase 8: an overlay's shortcut is tied to its `OverlayId` and is dropped at every start. To
   keep it across restarts, a restored overlay needs its shortcut stored with its layout or
   configuration and set again with `ShortcutService::set` after the overlay exists. Restoring a
