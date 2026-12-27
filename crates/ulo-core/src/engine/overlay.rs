@@ -70,6 +70,23 @@ pub struct OverlaySource {
     pub stable_key: SensitiveText,
 }
 
+impl OverlaySource {
+    /// Whether `source` can be the source this describes. The system reuses
+    /// its ids, so after a source was lost the same id can name a window of
+    /// another application. Where both descriptions carry a stable key, the
+    /// keys must agree. Telling two windows of one application apart is the
+    /// matching of Phase 8.
+    pub fn may_be(&self, source: &SourceInfo) -> bool {
+        if source.target() != self.target {
+            // Another source altogether: the user is choosing it now.
+            return true;
+        }
+        let found = Self::from(source);
+        let (known, now) = (self.stable_key.reveal(), found.stable_key.reveal());
+        known.is_empty() || now.is_empty() || known == now
+    }
+}
+
 impl From<&SourceInfo> for OverlaySource {
     fn from(source: &SourceInfo) -> Self {
         match source {

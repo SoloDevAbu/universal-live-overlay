@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use crate::engine::backend::{
     BackendCapabilities, BackendError, BackendEvent, CaptureBackend, CaptureSession,
-    OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionTuning,
+    OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionKey, SessionTuning,
+    SurfaceSpec,
 };
 use crate::engine::lifecycle::Lifecycle;
 use crate::engine::overlay::{
@@ -15,6 +16,7 @@ use crate::engine::overlay::{
 use crate::engine::sessions::SessionManager;
 use crate::engine::source::{SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
+use crate::refresh::RefreshRate;
 
 /// Why the engine could not do what it was asked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -57,6 +59,9 @@ pub struct Engine<B: CaptureBackend> {
     overlays: BTreeMap<OverlayId, Entry<B::Surface>>,
     sessions: SessionManager<B::Session>,
     created: u32,
+    /// Set while captures are being restarted after a lost device, so that a
+    /// restart which dies at once is not answered with yet another restart.
+    recovering: bool,
 }
 
 impl<B: CaptureBackend> std::fmt::Debug for Engine<B> {
@@ -75,6 +80,7 @@ impl<B: CaptureBackend> Engine<B> {
             overlays: BTreeMap::new(),
             sessions: SessionManager::new(),
             created: 0,
+            recovering: false,
         }
     }
 
@@ -184,6 +190,7 @@ impl<B: CaptureBackend> Engine<B> {
         if let Some(session) = entry.session {
             self.retune(session);
         }
+        self.fit_crop_to_source(id);
         self.overlay(id)
     }
 
@@ -206,44 +213,54 @@ impl<B: CaptureBackend> Engine<B> {
         let new_source = new_target
             .map(|target| self.backend.source_info(target))
             .transpose()?;
+        if let Some(source) = &new_source
+            && !old_config.source.may_be(source)
+        {
+            // The system gave the old id to a window of another application.
+            // That is not the source the user chose, so it is not shown.
+            return Err(BackendError::SourceNotFound.into());
+        }
         let source_size = match &new_source {
             Some(source) => Some(source.size()),
             None => self.source_size(old_session),
         };
         let config = old_config.patched(patch, new_source.as_ref(), source_size)?;
         let frozen = patch.frozen.unwrap_or(old_frozen);
+        let key = self.session_key(&config);
         // A lost overlay only gets a session when the patch names a target.
         let switch_session = match old_session {
-            Some(_) => config.session_key() != old_config.session_key(),
+            Some(_) => key != self.session_key(&old_config),
             None => new_target.is_some(),
         };
 
-        let entry = self
-            .overlays
-            .get_mut(&id)
-            .ok_or(EngineError::NotFound(id))?;
-        if let Err(error) = entry.surface.apply(&config.surface_spec(frozen)) {
-            Self::restore_surface(&mut entry.surface, &old_config, old_frozen);
-            return Err(error.into());
-        }
-        entry.config = config;
-        let _ = entry.lifecycle.set_visible(entry.config.visible);
-        let _ = entry.lifecycle.set_frozen(frozen);
-
-        if switch_session && let Err(error) = self.switch_session(id, old_session) {
-            if let Some(entry) = self.overlays.get_mut(&id) {
-                entry.config = old_config.clone();
-                let _ = entry.lifecycle.set_visible(old_config.visible);
-                let _ = entry.lifecycle.set_frozen(old_frozen);
-                Self::restore_surface(&mut entry.surface, &old_config, old_frozen);
-            }
+        let spec = config.surface_spec(frozen);
+        let old_spec = old_config.surface_spec(old_frozen);
+        let changed = if switch_session {
+            let demand = (config.visible && !frozen).then_some(config.refresh_rate);
+            self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
+        } else {
+            self.apply_spec(id, &spec).inspect_err(|_| {
+                self.restore_spec(id, &old_spec);
+            })
+        };
+        if let Err(error) = changed {
             if let Some(session) = old_session {
                 self.retune(session);
             }
             return Err(error.into());
         }
 
-        let session = self.overlays.get(&id).and_then(|entry| entry.session);
+        let entry = self
+            .overlays
+            .get_mut(&id)
+            .ok_or(EngineError::NotFound(id))?;
+        entry.config = config;
+        let _ = entry.lifecycle.set_visible(entry.config.visible);
+        let _ = entry.lifecycle.set_frozen(frozen);
+        let session = entry.session;
+        if switch_session {
+            self.fit_crop_to_source(id);
+        }
         let sessions = [old_session, session.filter(|new| Some(*new) != old_session)];
         for session in sessions.into_iter().flatten() {
             self.retune(session);
@@ -252,14 +269,19 @@ impl<B: CaptureBackend> Engine<B> {
     }
 
     /// Tries to capture the source of a lost overlay again. Does nothing for
-    /// an overlay that has its source.
+    /// an overlay that has its source. Fails with
+    /// [`BackendError::SourceNotFound`] when the source is gone, or when the
+    /// system has given its id to a window of another application.
     pub fn reconnect_overlay(&mut self, id: OverlayId) -> Result<OverlayInfo, EngineError> {
         let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
-        if entry.session.is_none() {
-            self.attach(id)?;
-            self.mark_restored(id);
+        if entry.session.is_some() {
+            return self.overlay(id);
         }
-        self.overlay(id)
+        let again = OverlayPatch {
+            target: Some(entry.config.source.target),
+            ..Default::default()
+        };
+        self.update_overlay(id, &again)
     }
 
     /// Closes an overlay. Its capture session stops when no other overlay
@@ -338,34 +360,53 @@ impl<B: CaptureBackend> Engine<B> {
         }
         self.backend.stop_session(shared.session);
 
-        if reason == SessionEndReason::DeviceLost {
-            // The source is still there. Only the capture died with the device.
+        // The source is still there; only the capture died with the device.
+        // One round of restarts: when the device is lost again right away,
+        // the overlays stay lost instead of restarting each other in circles.
+        if reason == SessionEndReason::DeviceLost && !self.recovering {
+            self.recovering = true;
             for id in &users {
                 match self.attach(*id) {
                     Ok(()) => self.mark_restored(*id),
                     Err(error) => {
+                        // They all share one capture: what failed for one
+                        // overlay would fail, and start a capture, for each.
                         tracing::warn!(%error, "could not restart a capture after device loss");
+                        break;
                     }
                 }
             }
+            self.recovering = false;
         }
         !users.is_empty()
     }
 
-    /// Moves an overlay from `old` to the session its configuration now
-    /// asks for. The old session keeps running until the new one shows
-    /// frames, so a failure costs nothing: the overlay is put back on it.
-    fn switch_session(
+    /// Moves an overlay to the session for `key` and gives it `spec`.
+    /// When anything fails the overlay is back on `old` with `old_spec`.
+    fn move_to_session(
         &mut self,
         id: OverlayId,
         old: Option<SessionId>,
+        key: SessionKey,
+        demand: Option<RefreshRate>,
+        spec: &SurfaceSpec,
+        old_spec: &SurfaceSpec,
     ) -> Result<(), BackendError> {
-        let new = self.acquire(id)?;
+        // Starting a capture can take a moment. Until it runs, the overlay
+        // keeps showing its old source exactly as before.
+        let new = self.acquire(id, key, demand)?;
+        // Between the two sources the overlay holds its last frame. The new
+        // description, with another crop or none, must never be drawn over
+        // the old source: that could show what a crop was there to hide.
         if let Some(old) = old {
             self.disconnect(id, old);
         }
-        if let Err(error) = self.connect(id, new) {
+        let moved = self
+            .apply_spec(id, spec)
+            .and_then(|()| self.connect(id, new));
+        if let Err(error) = moved {
             self.release(id, new);
+            self.restore_spec(id, old_spec);
             if let Some(old) = old
                 && self.connect(id, old).is_err()
             {
@@ -387,7 +428,11 @@ impl<B: CaptureBackend> Engine<B> {
     /// Gives the overlay a session for its current configuration and
     /// connects its surface. Leaves nothing behind when it fails.
     fn attach(&mut self, id: OverlayId) -> Result<(), BackendError> {
-        let session = self.acquire(id)?;
+        let Some(entry) = self.overlays.get(&id) else {
+            return Err(BackendError::Failed("the overlay no longer exists".into()));
+        };
+        let key = self.session_key(&entry.config);
+        let session = self.acquire(id, key, Self::demand_of(entry))?;
         if let Err(error) = self.connect(id, session) {
             self.release(id, session);
             return Err(error);
@@ -407,18 +452,29 @@ impl<B: CaptureBackend> Engine<B> {
         self.release(id, session).then_some(session)
     }
 
-    /// Makes the overlay a user of the session for its configuration: the
-    /// running one for that source, or a new one.
-    fn acquire(&mut self, id: OverlayId) -> Result<SessionId, BackendError> {
-        let Some(entry) = self.overlays.get(&id) else {
-            return Err(BackendError::Failed("the overlay no longer exists".into()));
-        };
-        let key = entry.config.session_key();
+    /// The session an overlay with this configuration uses. Where the mouse
+    /// pointer cannot be left out of a capture, asking for that must not
+    /// cost a second capture of the same source.
+    fn session_key(&self, config: &OverlayConfig) -> SessionKey {
+        let mut key = config.session_key();
+        key.show_cursor |= !self.backend.capabilities().can_hide_cursor;
+        key
+    }
+
+    /// Makes the overlay a user of the session for `key`: the running one,
+    /// or a new one. `demand` is what the overlay needs from it.
+    fn acquire(
+        &mut self,
+        id: OverlayId,
+        key: SessionKey,
+        demand: Option<RefreshRate>,
+    ) -> Result<SessionId, BackendError> {
         // The session for this source may have died a moment ago, with the
         // news still on its way. Joining it would connect the overlay to
         // nothing, so the news is handled now. The event that follows names a
         // session that is gone by then and is ignored.
-        if let Some(running) = self.sessions.id_for(&key)
+        if !self.recovering
+            && let Some(running) = self.sessions.id_for(&key)
             && let Some(reason) = self
                 .sessions
                 .get(running)
@@ -426,12 +482,9 @@ impl<B: CaptureBackend> Engine<B> {
         {
             self.session_ended(running, reason);
         }
-        let Some(entry) = self.overlays.get(&id) else {
-            return Err(BackendError::Failed("the overlay no longer exists".into()));
-        };
         // Tuned for this overlay alone. `retune` corrects it afterwards.
         let tuning = SessionTuning {
-            demand: Self::demand_of(entry),
+            demand,
             adaptive: self.settings.adaptive_refresh,
             resolution_scale_percent: self.settings.resolution_scale_percent,
         };
@@ -477,7 +530,7 @@ impl<B: CaptureBackend> Engine<B> {
     }
 
     /// The refresh rate an overlay needs from its session right now, if any.
-    fn demand_of(entry: &Entry<B::Surface>) -> Option<crate::refresh::RefreshRate> {
+    fn demand_of(entry: &Entry<B::Surface>) -> Option<RefreshRate> {
         (entry.config.visible && !entry.lifecycle.is_frozen()).then_some(entry.config.refresh_rate)
     }
 
@@ -524,10 +577,45 @@ impl<B: CaptureBackend> Engine<B> {
         }
     }
 
+    fn apply_spec(&mut self, id: OverlayId, spec: &SurfaceSpec) -> Result<(), BackendError> {
+        match self.overlays.get_mut(&id) {
+            Some(entry) => entry.surface.apply(spec),
+            None => Err(BackendError::Failed("the overlay no longer exists".into())),
+        }
+    }
+
     /// Puts a surface back the way it was after a change failed half way.
-    fn restore_surface(surface: &mut B::Surface, config: &OverlayConfig, frozen: bool) {
-        if let Err(error) = surface.apply(&config.surface_spec(frozen)) {
+    fn restore_spec(&mut self, id: OverlayId, spec: &SurfaceSpec) {
+        if let Err(error) = self.apply_spec(id, spec) {
             tracing::warn!(%error, "could not put an overlay back after a failed change");
+        }
+    }
+
+    /// Limits the overlay's crop to the frames its session really delivers.
+    /// A crop is first checked against the source as it is listed, and a
+    /// capture can be a little smaller than that: a window's listed bounds
+    /// may include an invisible border. A crop that lies entirely outside
+    /// is dropped, so the overlay shows its source rather than nothing.
+    fn fit_crop_to_source(&mut self, id: OverlayId) {
+        let Some(entry) = self.overlays.get(&id) else {
+            return;
+        };
+        let (Some(crop), Some(size)) = (entry.config.crop, self.source_size(entry.session)) else {
+            return;
+        };
+        let fitted = crop.clamped_to(Rect::new(0, 0, size.width, size.height));
+        if fitted == Some(crop) {
+            return;
+        }
+        let Some(entry) = self.overlays.get_mut(&id) else {
+            return;
+        };
+        entry.config.crop = fitted;
+        let spec = entry.config.surface_spec(entry.lifecycle.is_frozen());
+        // A backend limits the crop to each frame anyway, so the picture is
+        // right even when this fails. Only the record would be behind.
+        if let Err(error) = entry.surface.apply(&spec) {
+            tracing::warn!(%error, "could not apply a crop limited to its source");
         }
     }
 

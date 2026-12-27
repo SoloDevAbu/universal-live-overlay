@@ -2,10 +2,11 @@
 //! Each system has its own file, so the Windows and macOS tracks never edit
 //! the same lines.
 //!
-//! Every file provides the same two functions:
-//! - `create_backend`: builds that system's [`ulo_core::engine::CaptureBackend`],
-//!   on the main thread, during app setup;
-//! - `is_capture_supported`: whether the system offers the capture API.
+//! Every file provides `create_backend`, which builds that system's
+//! [`ulo_core::engine::CaptureBackend`] on the main thread during app setup.
+//! Whether capture works is the backend's own answer
+//! ([`ulo_core::engine::BackendCapabilities`]), so the app has one source
+//! for it.
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -17,4 +18,4 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
-pub use imp::{create_backend, is_capture_supported};
+pub use imp::create_backend;

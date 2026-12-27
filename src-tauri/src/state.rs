@@ -11,6 +11,7 @@ pub struct AppState {
     storage_health: Mutex<StorageHealth>,
     /// Where the database file is, or should be when it could not be used.
     database_path: PathBuf,
+    settings_order: Mutex<()>,
 }
 
 impl AppState {
@@ -19,6 +20,7 @@ impl AppState {
             storage: Mutex::new(storage),
             storage_health: Mutex::new(health),
             database_path,
+            settings_order: Mutex::new(()),
         }
     }
 
@@ -54,6 +56,20 @@ impl AppState {
     /// down with it, so a poisoned lock is recovered instead of propagated.
     pub fn storage(&self) -> MutexGuard<'_, Storage> {
         self.storage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Held by a command from before it saves changed settings until the
+    /// capture engine has them, so two changes reach the engine in the order
+    /// they were saved.
+    ///
+    /// This is a lock of its own, and the database lock is released before
+    /// the engine is called. Holding the database while waiting for the
+    /// engine could freeze the app: the engine may be waiting for the main
+    /// thread, and the main thread may be waiting for the database.
+    pub fn settings_order(&self) -> MutexGuard<'_, ()> {
+        self.settings_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How the database came up when the app started.

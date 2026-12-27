@@ -1201,3 +1201,207 @@ fn an_overlay_of_a_minimized_window_appears_on_a_monitor() {
     fake.fail_next(FakeCall::ListSources, BackendError::Failed("busy".into()));
     assert_eq!(create(&mut engine, WINDOW).state, OverlayState::Live);
 }
+
+#[test]
+fn a_new_crop_is_never_drawn_over_the_old_source() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        crop: Some(Rect::new(0, 0, 400, 300)),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let overlay = engine.create_overlay(&request).expect("create");
+    let before = fake
+        .surface(overlay.id)
+        .expect("surface")
+        .applied_while_on
+        .len();
+
+    // Moving clears the crop. While still on the monitor, the overlay must
+    // keep the crop that hides the rest of that monitor.
+    patch(&mut engine, overlay.id, retarget(WINDOW));
+    let surface = fake.surface(overlay.id).expect("surface");
+    assert_eq!(surface.spec.crop, None);
+    assert_eq!(
+        surface.applied_while_on[before..],
+        [None],
+        "the new description was applied between the two sources, once"
+    );
+    assert_eq!(surface.session, Some(session_of(&fake, WINDOW)));
+}
+
+#[test]
+fn a_move_whose_new_description_is_rejected_returns_to_the_old_source() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        crop: Some(Rect::new(0, 0, 400, 300)),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let overlay = engine.create_overlay(&request).expect("create");
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("no".into()));
+    engine
+        .update_overlay(overlay.id, &retarget(WINDOW))
+        .expect_err("apply fails");
+
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    let surface = fake.surface(overlay.id).expect("surface");
+    assert_eq!(surface.spec, overlay.config.surface_spec(false));
+    assert_eq!(surface.session, Some(session_of(&fake, MONITOR)));
+    assert!(fake.session_for(WINDOW).is_none());
+    assert_eq!(
+        fake.stats().sessions_started,
+        2,
+        "the monitor capture never stopped"
+    );
+}
+
+#[test]
+fn a_device_that_keeps_failing_does_not_restart_captures_in_circles() {
+    let (mut engine, fake) = setup();
+    let ids: Vec<OverlayId> = (0..8).map(|_| create(&mut engine, MONITOR).id).collect();
+    let session = session_of(&fake, MONITOR);
+
+    // Every restarted capture dies at once, as if the device were lost again.
+    fake.end_new_sessions(Some(SessionEndReason::DeviceLost));
+    assert!(engine.handle_event(fake.end_session(session, SessionEndReason::DeviceLost)));
+
+    assert!(
+        fake.stats().sessions_started <= 2,
+        "one round of restarts, not one per overlay: {}",
+        fake.stats().sessions_started
+    );
+    for id in &ids {
+        assert_eq!(
+            engine.overlay(*id).expect("overlay").state,
+            OverlayState::SourceLost
+        );
+    }
+
+    // Once the device holds, the next request brings everything back.
+    fake.end_new_sessions(None);
+    for id in &ids {
+        let info = engine.reconnect_overlay(*id).expect("reconnect");
+        assert_eq!(info.state, OverlayState::Live);
+    }
+    assert_eq!(
+        fake.session_for(MONITOR).expect("one session").connected,
+        ids
+    );
+    assert_eq!(fake.stats().live_sessions, 1);
+}
+
+#[test]
+fn where_the_cursor_cannot_be_hidden_the_choice_costs_no_second_capture() {
+    let (mut engine, fake) = setup();
+    let mut capabilities = engine.capabilities();
+    capabilities.can_hide_cursor = false;
+    fake.set_capabilities(capabilities);
+
+    let with_cursor = create(&mut engine, MONITOR);
+    let request = CreateOverlay {
+        show_cursor: Some(false),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let without = engine.create_overlay(&request).expect("create");
+    assert!(!without.config.show_cursor, "the user's choice is kept");
+    assert_eq!(
+        fake.session_for(MONITOR).expect("one session").connected,
+        vec![with_cursor.id, without.id]
+    );
+
+    patch(
+        &mut engine,
+        with_cursor.id,
+        OverlayPatch {
+            show_cursor: Some(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!(fake.stats().sessions_started, 1);
+}
+
+#[test]
+fn a_crop_is_limited_to_the_frames_the_capture_really_delivers() {
+    let (mut engine, fake) = setup();
+    // The window is listed as 1280x720 and captured as 1266x706.
+    fake.set_captured_size(WINDOW, Size::new(1266, 706));
+    let request = CreateOverlay {
+        crop: Some(Rect::new(1256, 0, 24, 100)),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let overlay = engine.create_overlay(&request).expect("create");
+    assert_eq!(overlay.source_size, Some(Size::new(1266, 706)));
+    assert_eq!(overlay.config.crop, Some(Rect::new(1256, 0, 10, 100)));
+    assert_eq!(
+        fake.surface(overlay.id).expect("surface").spec.crop,
+        overlay.config.crop
+    );
+
+    // The same crop sent later gets the same answer.
+    let same = OverlayPatch {
+        crop: Some(Some(Rect::new(1256, 0, 24, 100))),
+        ..Default::default()
+    };
+    assert_eq!(
+        patch(&mut engine, overlay.id, same).config.crop,
+        overlay.config.crop
+    );
+
+    // A crop that only exists in the listed size shows the whole source instead.
+    let request = CreateOverlay {
+        crop: Some(Rect::new(1270, 0, 10, 100)),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let outside = engine.create_overlay(&request).expect("create");
+    assert_eq!(outside.config.crop, None);
+    assert_eq!(fake.surface(outside.id).expect("surface").spec.crop, None);
+}
+
+#[test]
+fn a_lost_overlay_does_not_reconnect_to_another_applications_window() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let event = fake.end_session(session_of(&fake, WINDOW), SessionEndReason::SourceClosed);
+    engine.handle_event(event);
+
+    // The system gives the id of the closed window to a window of another app.
+    let mut sources = sample_sources();
+    sources.windows[0].title = "Passwords".into();
+    sources.windows[0].app_name = "Vault".into();
+    sources.windows[0].app_key = "sample.vault".into();
+    fake.set_sources(sources);
+
+    for result in [
+        engine.reconnect_overlay(overlay.id),
+        engine.update_overlay(overlay.id, &retarget(WINDOW)),
+    ] {
+        assert_eq!(
+            result,
+            Err(EngineError::Backend(BackendError::SourceNotFound))
+        );
+    }
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.state, OverlayState::SourceLost);
+    assert_eq!(info.config.source.label.reveal(), "Sample video");
+    assert_eq!(fake.stats().live_sessions, 0);
+
+    // Choosing another source on purpose is still possible.
+    assert_eq!(
+        patch(&mut engine, overlay.id, retarget(MONITOR)).state,
+        OverlayState::Live
+    );
+}
+
+#[test]
+fn reconnecting_refreshes_what_is_known_about_the_source() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let event = fake.end_session(session_of(&fake, WINDOW), SessionEndReason::Failed);
+    engine.handle_event(event);
+    let mut sources = sample_sources();
+    sources.windows[0].title = "Sample video, part 2".into();
+    fake.set_sources(sources);
+
+    let info = engine.reconnect_overlay(overlay.id).expect("reconnect");
+    assert_eq!(info.state, OverlayState::Live);
+    assert_eq!(info.config.source.label.reveal(), "Sample video, part 2");
+}

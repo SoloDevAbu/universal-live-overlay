@@ -13,7 +13,8 @@ One short entry per phase, newest first. Details are in the pull requests.
   deliver frames, close a source, refuse a capture, fail any call.
 - Commands `capture_status`, `capture_request_permission`, `sources_list`, `overlay_list`,
   `overlay_create`, `overlay_update`, `overlay_close`, the event `overlays:changed`, their
-  generated TypeScript types and typed wrappers in `src/ipc/commands.ts`.
+  generated TypeScript types and typed wrappers in `src/ipc/commands.ts`. The interface asks
+  `overlay_list` once when it starts and follows the event from then on.
 - Tests: lifecycle, sharing, demand, pacing, pooling and every error path against the fake
   backend; the commands by name through Tauri's mock runtime.
 - Windows and macOS still run on `UnavailableBackend`: overlays cannot be created there until
@@ -48,6 +49,17 @@ One short entry per phase, newest first. Details are in the pull requests.
   source, exactly one session, everything released) and the 1, 4 and 8 overlay benchmarks.
 - A new overlay without a position is kept on a monitor by the engine, using `list_sources`.
   Report a minimized window's bounds as the system gives them.
+- `OverlaySurface::apply` receives the whole wanted state each time. Act only on what differs
+  from the last one applied, so a size change does not also move or re-show the window.
+- `connect` to a session that has ended must fail and leave the surface as it was.
+- Without `can_hide_cursor`, the engine keys every session with the cursor shown, so both
+  cursor choices share one capture. Set the capability truthfully.
+- The engine fits a saved crop into the source size the session reports, and passes on a new
+  size after `SourceResized`. `source_size` must be right as soon as `start_session` returns.
+- After `DeviceLost` the engine restarts each capture once and stops at the first failure;
+  the overlays left show "source lost" until the user reconnects them.
+- `app_info.captureSupported` is the backend's `BackendCapabilities::capture_supported`; there
+  is no separate `is_capture_supported` in `src-tauri/src/platform/` any more.
 
 **For later phases:**
 - Phase 5 adds appearance and zoom as new fields of `OverlayConfig` (with `#[serde(default)]`)

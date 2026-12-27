@@ -13,7 +13,6 @@ use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Storage, StorageError};
 
 use crate::overlays::OverlayService;
-use crate::platform;
 use crate::state::AppState;
 
 /// The engine as commands receive it.
@@ -50,9 +49,12 @@ fn build_app_info(storage: &Storage, capture_supported: bool) -> CommandResult<A
     })
 }
 
-#[tauri::command]
-pub fn app_info(state: State<'_, AppState>) -> CommandResult<AppInfo> {
-    build_app_info(&state.storage(), platform::is_capture_supported())
+/// Asks the engine first and the database second, never one while holding
+/// the other: see `AppState::settings_order`.
+#[tauri::command(async)]
+pub fn app_info(state: State<'_, AppState>, host: Host<'_>) -> CommandResult<AppInfo> {
+    let capture_supported = host.status().capabilities.capture_supported;
+    build_app_info(&state.storage(), capture_supported)
 }
 
 /// How the settings database came up at startup. The frontend asks once and
@@ -81,10 +83,12 @@ pub fn settings_update(
     host: Host<'_>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
-    // The database stays locked until the engine has the new settings, so
-    // two changes reach the engine in the order they were saved.
-    let storage = state.storage();
-    let settings = storage.settings().update(&patch).map_err(storage_error)?;
+    let _in_order = state.settings_order();
+    let settings = state
+        .storage()
+        .settings()
+        .update(&patch)
+        .map_err(storage_error)?;
     host.apply_settings(&settings);
     Ok(settings)
 }
@@ -92,8 +96,8 @@ pub fn settings_update(
 /// Puts every setting back to its default and returns the defaults.
 #[tauri::command(async)]
 pub fn settings_reset(state: State<'_, AppState>, host: Host<'_>) -> CommandResult<Settings> {
-    let storage = state.storage();
-    let settings = storage.settings().reset().map_err(storage_error)?;
+    let _in_order = state.settings_order();
+    let settings = state.storage().settings().reset().map_err(storage_error)?;
     host.apply_settings(&settings);
     Ok(settings)
 }

@@ -72,6 +72,9 @@ pub struct FakeSurfaceView {
     pub frames_presented: u64,
     /// Which native window this is. The same number again means a reused window.
     pub native_window: u32,
+    /// For every description applied since the window was handed out, the
+    /// session it was connected to at that moment.
+    pub applied_while_on: Vec<Option<SessionId>>,
 }
 
 #[derive(Debug)]
@@ -89,12 +92,15 @@ struct SurfaceState {
     session: Option<SessionId>,
     pacer: FramePacer,
     frames_presented: u64,
+    applied_while_on: Vec<Option<SessionId>>,
 }
 
 #[derive(Debug)]
 struct State {
     sources: SourceList,
     refused: BTreeSet<CaptureTarget>,
+    captured_sizes: BTreeMap<CaptureTarget, Size>,
+    new_sessions_end: Option<SessionEndReason>,
     permission: PermissionState,
     capabilities: BackendCapabilities,
     failures: BTreeMap<FakeCall, VecDeque<BackendError>>,
@@ -168,6 +174,8 @@ impl FakeBackend {
             shared: Arc::new(Mutex::new(State {
                 sources: SourceList::default(),
                 refused: BTreeSet::new(),
+                captured_sizes: BTreeMap::new(),
+                new_sessions_end: None,
                 permission: PermissionState::Granted,
                 capabilities: BackendCapabilities {
                     capture_supported: true,
@@ -261,6 +269,19 @@ impl FakeHandle {
         lock(&self.shared).refused.insert(target);
     }
 
+    /// Makes captures of `target` deliver frames of `size` instead of the
+    /// size the source is listed with, like a window whose listed bounds
+    /// include an invisible border.
+    pub fn set_captured_size(&self, target: CaptureTarget, size: Size) {
+        lock(&self.shared).captured_sizes.insert(target, size);
+    }
+
+    /// Makes every session started from now on end at once for `reason`,
+    /// like a graphics device that keeps failing. `None` switches it off.
+    pub fn end_new_sessions(&self, reason: Option<SessionEndReason>) {
+        lock(&self.shared).new_sessions_end = reason;
+    }
+
     pub fn set_permission(&self, permission: PermissionState) {
         lock(&self.shared).permission = permission;
     }
@@ -339,6 +360,7 @@ impl FakeHandle {
                 session: surface.session,
                 frames_presented: surface.frames_presented,
                 native_window: *native_window,
+                applied_while_on: surface.applied_while_on.clone(),
             })
     }
 
@@ -461,18 +483,24 @@ impl CaptureBackend for FakeBackend {
             return Err(BackendError::SourceRefused);
         }
         state.stats.sessions_started += 1;
+        let ended = state.new_sessions_end;
         state.sessions.insert(
             id,
             SessionState {
                 key: *key,
                 tuning: *tuning,
-                ended: None,
+                ended,
                 frames_captured: 0,
             },
         );
+        let source_size = state
+            .captured_sizes
+            .get(&key.target)
+            .copied()
+            .unwrap_or(source.size());
         Ok(FakeSession {
             id,
-            source_size: source.size(),
+            source_size,
             shared: Arc::clone(&self.shared),
         })
     }
@@ -509,6 +537,7 @@ impl CaptureBackend for FakeBackend {
                 session: None,
                 pacer: FramePacer::new(spec.refresh_rate),
                 frames_presented: 0,
+                applied_while_on: Vec::new(),
             },
         );
         Ok(FakeSurface {
@@ -601,6 +630,7 @@ impl OverlaySurface for FakeSurface {
             }
             surface.pacer.set_rate(spec.refresh_rate);
             surface.spec = *spec;
+            surface.applied_while_on.push(surface.session);
         }
         Ok(())
     }

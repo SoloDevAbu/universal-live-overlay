@@ -19,7 +19,3 @@ pub fn create_backend(events: EventSink) -> Backend {
 pub fn create_backend(_events: EventSink) -> Backend {
     ulo_core::engine::UnavailableBackend
 }
-
-pub fn is_capture_supported() -> bool {
-    false
-}

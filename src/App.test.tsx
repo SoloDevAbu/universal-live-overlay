@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -153,6 +154,42 @@ describe("native events", () => {
     expect(useOverlaysStore.getState().overlays).toHaveLength(1);
 
     expect(await screen.findByText("From the engine")).toBeInTheDocument();
+  });
+
+  it("asks for the overlays that already exist when it starts", async () => {
+    mockIPC(
+      (command) => {
+        if (command === "overlay_list") return [makeOverlayInfo("Already open")];
+        throw new Error(`unexpected command: ${command}`);
+      },
+      { shouldMockEvents: true },
+    );
+    renderApp();
+
+    expect(await screen.findByText("Already open")).toBeInTheDocument();
+  });
+
+  it("keeps a reported change over an older answer to its first question", async () => {
+    let answer: (overlays: unknown) => void = () => {};
+    mockIPC(
+      (command) => {
+        if (command === "overlay_list") return new Promise((resolve) => (answer = resolve));
+        throw new Error(`unexpected command: ${command}`);
+      },
+      { shouldMockEvents: true },
+    );
+    renderApp();
+    const { emit } = await import("@tauri-apps/api/event");
+    // Listening starts asynchronously: wait until the event is heard.
+    await waitFor(async () => {
+      await emit("overlays:changed", [makeOverlayInfo("Newer")]);
+      expect(useOverlaysStore.getState().overlays).toHaveLength(1);
+    });
+
+    answer([makeOverlayInfo("Older"), makeOverlayInfo("Older too")]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(useOverlaysStore.getState().overlays.map((overlay) => overlay.name)).toEqual(["Newer"]);
   });
 });
 

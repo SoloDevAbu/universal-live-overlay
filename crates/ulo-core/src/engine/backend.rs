@@ -46,9 +46,13 @@ pub struct SessionTuning {
 }
 
 /// Everything a backend needs to place and draw one overlay. The engine
-/// always sends the whole description; a backend compares it with what it
-/// last applied. Later phases add fields (borders, corner radius, zoom),
-/// which is why it cannot be built outside this crate.
+/// always sends the whole description, and a backend acts on the fields that
+/// differ from the description it was given last, never on how they differ
+/// from the window as it is now. Otherwise a window the user has just
+/// dragged would jump back whenever an unrelated field changes, because the
+/// engine hears of the drag ([`BackendEvent::SurfaceMoved`]) a moment later.
+/// Later phases add fields (borders, corner radius, zoom), which is why it
+/// cannot be built outside this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SurfaceSpec {
@@ -203,6 +207,7 @@ pub trait CaptureBackend: Send {
     type Session: CaptureSession;
     type Surface: OverlaySurface;
 
+    /// What this system can do. Cheap, and the same for as long as the app runs.
     fn capabilities(&self) -> BackendCapabilities;
 
     /// Reads the permission state. Never shows a prompt.
@@ -252,8 +257,9 @@ pub trait CaptureBackend: Send {
     fn release_surface(&mut self, surface: Self::Surface);
 
     /// Makes `surface` show the frames of `session`, from the next frame on.
-    /// The engine connects a surface to at most one session at a time. When
-    /// this fails the surface is connected to nothing.
+    /// The engine connects a surface to at most one session at a time. Fails
+    /// when the session has ended. When this fails the surface is connected
+    /// to nothing.
     fn connect(
         &mut self,
         session: &mut Self::Session,
@@ -286,8 +292,9 @@ pub trait CaptureSession: Send {
 
 /// One native overlay window and what it draws into.
 pub trait OverlaySurface: Send {
-    /// Brings the overlay in line with `spec`. When it fails the overlay may
-    /// be left between the old and the new description; the engine then
-    /// applies the old one again.
+    /// Brings the overlay in line with `spec`, acting on what differs from
+    /// the description applied before (see [`SurfaceSpec`]). When it fails
+    /// the overlay may be left between the old and the new description; the
+    /// engine then applies the old one again.
     fn apply(&mut self, spec: &SurfaceSpec) -> Result<(), BackendError>;
 }

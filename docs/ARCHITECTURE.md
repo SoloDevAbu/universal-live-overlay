@@ -206,7 +206,14 @@ Engine                    overlay list, lifecycle, validation, rollback
   device the engine restarts the captures by itself; anything else waits for the user or for
   Phase 8's matching. `overlay_update` with a `target` reconnects, and keeps the crop when
   the target is the same source. A session that has ended but whose event is still queued is
-  never joined: the engine asks `CaptureSession::ended` first.
+  never joined: the engine asks `CaptureSession::ended` first. Systems reuse ids, so a
+  reconnect to the saved id is refused with "not found" when the source now behind that id has
+  a different stable key than the saved one.
+- **Crops follow the source.** A crop is fitted into the source size the session reports, when
+  an overlay is attached and when the source changes size, so a backend never gets a crop
+  outside the picture.
+- **Settings reach the engine in saved order.** A command holds `AppState::settings_order` from
+  saving to `apply_settings`, and never holds the database lock while it waits for the engine.
 - **Windows are pooled.** `release_surface` returns the native window to a `SurfacePool` and
   `create_surface` reuses it, because macOS leaves memory behind for every destroyed overlay window.
 - **Refusals.** A source list leaves out what is known not to be capturable, and starting a
@@ -225,7 +232,8 @@ Engine                    overlay list, lifecycle, validation, rollback
 - **Personal data.** Window titles, application names and paths travel only as
   `SensitiveText`, which prints as `<hidden>` in debug output. `BackendError` carries none.
 - **Choosing the backend.** `src-tauri/src/platform/` has one file per system with the same
-  two functions (`create_backend`, `is_capture_supported`). Commands reach the engine through
+  one function, `create_backend`; whether capture works is the backend's own answer in
+  `BackendCapabilities`, which `app_info` also reports. Commands reach the engine through
   the `OverlayService` trait and never name a backend, so tests run them on the fake one. Debug builds on other
   systems use `engine::fake::FakeBackend` with made-up sources, so the interface can be
   developed against real commands on a cloud machine.
