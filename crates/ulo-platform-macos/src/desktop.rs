@@ -14,9 +14,11 @@
 //!   display, y pointing up.
 //!
 //! A position in points becomes pixels by multiplying with the scale of the
-//! display it is on. With displays of one scale that is exact everywhere.
-//! With mixed scales the pixel rectangles of two displays can overlap or
-//! leave a gap; resolving that is Phase 5's job (window behaviour).
+//! display it is on. With displays of one scale that is all there is to it.
+//! With mixed scales the pixel rectangles so computed could overlap, so the
+//! displays are laid out anew in pixels, each next to the one it touches
+//! (`ulo_core::desktop::DesktopLayout::from_logical`). Every position in
+//! desktop pixels then belongs to exactly one display.
 
 use objc2_core_foundation::{CFDictionary, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -26,6 +28,7 @@ use objc2_core_graphics::{
     CGWindowListOption, kCGWindowBounds,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSString};
+use ulo_core::desktop::{DesktopLayout, LogicalDisplay, LogicalRect};
 use ulo_core::{Rect, Size};
 
 /// More displays than any Mac drives.
@@ -53,6 +56,23 @@ impl PointRect {
         let dx = (self.x - x).max(x - (self.x + self.width)).max(0.0);
         let dy = (self.y - y).max(y - (self.y + self.height)).max(0.0);
         dx * dx + dy * dy
+    }
+}
+
+impl From<PointRect> for LogicalRect {
+    fn from(rect: PointRect) -> Self {
+        Self::new(rect.x, rect.y, rect.width, rect.height)
+    }
+}
+
+impl From<LogicalRect> for PointRect {
+    fn from(rect: LogicalRect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
     }
 }
 
@@ -90,17 +110,6 @@ impl Display {
         )
     }
 
-    /// Position and size in desktop pixels.
-    pub(crate) fn pixel_bounds(&self) -> Rect {
-        let size = self.pixel_size();
-        Rect::new(
-            (self.points.x * self.scale).round() as i32,
-            (self.points.y * self.scale).round() as i32,
-            size.width,
-            size.height,
-        )
-    }
-
     pub(crate) fn scale_percent(&self) -> u32 {
         (self.scale * 100.0).round() as u32
     }
@@ -123,6 +132,31 @@ fn to_pixels(points: f64, scale: f64) -> u32 {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Desktop {
     displays: Vec<Display>,
+    /// Where each display is in desktop pixels.
+    layout: DesktopLayout,
+}
+
+/// The pixel layout of `displays`. `work_areas` are the parts the menu bar
+/// and the Dock leave free, in global points by display id; a display
+/// without one counts as free all over.
+fn layout_of(displays: &[Display], work_areas: &[(u32, PointRect)]) -> DesktopLayout {
+    let logical: Vec<LogicalDisplay> = displays
+        .iter()
+        .map(|display| {
+            let work_area = work_areas
+                .iter()
+                .find(|(id, _)| *id == display.id)
+                .map_or(display.points, |(_, area)| *area);
+            LogicalDisplay {
+                id: u64::from(display.id),
+                bounds: display.points.into(),
+                work_area: work_area.into(),
+                scale: display.scale,
+                primary: display.primary,
+            }
+        })
+        .collect();
+    DesktopLayout::from_logical(&logical)
 }
 
 impl Desktop {
@@ -145,26 +179,74 @@ impl Desktop {
             display.primary = display.id == primary;
         }
         displays.sort_by_key(|display| !display.primary);
-        Self { displays }
+        let layout = layout_of(&displays, &[]);
+        Self { displays, layout }
+    }
+
+    /// The same desktop with the parts of the displays that the menu bar
+    /// and the Dock leave free, which only AppKit knows: `work_areas` are in
+    /// AppKit points by display id. Snapping uses them.
+    pub(crate) fn with_work_areas(mut self, work_areas: &[(u32, PointRect)]) -> Self {
+        let primary_height = self.primary_height();
+        let global: Vec<(u32, PointRect)> = work_areas
+            .iter()
+            .map(|(id, area)| {
+                (
+                    *id,
+                    PointRect {
+                        y: primary_height - area.y - area.height,
+                        ..*area
+                    },
+                )
+            })
+            .collect();
+        self.layout = layout_of(&self.displays, &global);
+        self
     }
 
     #[cfg(test)]
     fn from_point_rects(displays: &[(u32, PointRect, f64)]) -> Self {
-        Self {
-            displays: displays
-                .iter()
-                .enumerate()
-                .map(|(index, (id, points, scale))| Display {
-                    id: *id,
-                    points: *points,
-                    scale: *scale,
-                    primary: index == 0,
-                    vendor: 0,
-                    model: 0,
-                    serial: 0,
-                })
-                .collect(),
-        }
+        let displays: Vec<Display> = displays
+            .iter()
+            .enumerate()
+            .map(|(index, (id, points, scale))| Display {
+                id: *id,
+                points: *points,
+                scale: *scale,
+                primary: index == 0,
+                vendor: 0,
+                model: 0,
+                serial: 0,
+            })
+            .collect();
+        let layout = layout_of(&displays, &[]);
+        Self { displays, layout }
+    }
+
+    /// Where every display is in desktop pixels.
+    pub(crate) fn layout(&self) -> &DesktopLayout {
+        &self.layout
+    }
+
+    /// Position and size of a display in desktop pixels.
+    pub(crate) fn pixel_bounds(&self, id: u32) -> Option<Rect> {
+        self.layout
+            .display(u64::from(id))
+            .map(|display| display.pixels)
+    }
+
+    /// Height of the primary display in points: where AppKit's y axis starts.
+    fn primary_height(&self) -> f64 {
+        self.displays
+            .iter()
+            .find(|display| display.primary)
+            .map_or(0.0, |display| display.points.height)
+    }
+
+    /// A position in AppKit points (as `NSEvent.mouseLocation` gives it) as
+    /// a desktop pixel.
+    pub(crate) fn appkit_point_to_pixels(&self, x: f64, y: f64) -> ulo_core::Point {
+        self.layout.point_to_pixels((x, self.primary_height() - y))
     }
 
     pub(crate) fn displays(&self) -> &[Display] {
@@ -189,32 +271,6 @@ impl Desktop {
             })
     }
 
-    /// The display a position in desktop pixels is on, or the nearest one,
-    /// by the pixel bounds each display is reported with. Where displays of
-    /// different scales make those bounds overlap, the first display wins,
-    /// primary first; see the module documentation.
-    fn display_at_pixel(&self, pixel: (f64, f64)) -> Option<&Display> {
-        let bounds = |display: &Display| {
-            let bounds = display.pixel_bounds();
-            PointRect {
-                x: f64::from(bounds.x),
-                y: f64::from(bounds.y),
-                width: f64::from(bounds.width),
-                height: f64::from(bounds.height),
-            }
-        };
-        self.displays
-            .iter()
-            .find(|display| bounds(display).contains(pixel))
-            .or_else(|| {
-                self.displays.iter().min_by(|a, b| {
-                    bounds(a)
-                        .distance_squared_to(pixel)
-                        .total_cmp(&bounds(b).distance_squared_to(pixel))
-                })
-            })
-    }
-
     /// Scale of the display a rectangle in global points is on.
     pub(crate) fn scale_at(&self, rect: PointRect) -> f64 {
         self.display_at_point(rect.center())
@@ -223,40 +279,21 @@ impl Desktop {
 
     /// A rectangle in global points as desktop pixels.
     pub(crate) fn to_pixels(&self, rect: PointRect) -> Rect {
-        let scale = self.scale_at(rect);
-        Rect::new(
-            (rect.x * scale).round() as i32,
-            (rect.y * scale).round() as i32,
-            to_pixels(rect.width, scale),
-            to_pixels(rect.height, scale),
-        )
+        self.layout.to_pixels(rect.into())
     }
 
     /// Where AppKit must put a window so that it covers `frame`, which is in
     /// desktop pixels: the rectangle in AppKit points and the scale of the
     /// display it lands on.
     pub(crate) fn to_appkit(&self, frame: Rect) -> (PointRect, f64) {
-        let center = (
-            f64::from(frame.x) + f64::from(frame.width) / 2.0,
-            f64::from(frame.y) + f64::from(frame.height) / 2.0,
-        );
-        let scale = self
-            .display_at_pixel(center)
-            .map_or(1.0, |display| display.scale);
-        let primary_height = self
-            .displays
-            .iter()
-            .find(|display| display.primary)
-            .map_or(0.0, |display| display.points.height);
-        let height = f64::from(frame.height) / scale;
-        let top = f64::from(frame.y) / scale;
+        let (logical, scale) = self.layout.to_logical(frame);
         (
             PointRect {
-                x: f64::from(frame.x) / scale,
+                x: logical.x,
                 // AppKit measures from the bottom of the primary display, upwards.
-                y: primary_height - top - height,
-                width: f64::from(frame.width) / scale,
-                height,
+                y: self.primary_height() - logical.y - logical.height,
+                width: logical.width,
+                height: logical.height,
             },
             scale,
         )
@@ -349,7 +386,7 @@ mod tests {
     fn an_unscaled_display_maps_one_to_one() {
         let desktop = Desktop::from_point_rects(&[(1, points(0.0, 0.0, 1920.0, 1080.0), 1.0)]);
         let display = desktop.display(1).expect("display");
-        assert_eq!(display.pixel_bounds(), Rect::new(0, 0, 1920, 1080));
+        assert_eq!(desktop.pixel_bounds(1), Some(Rect::new(0, 0, 1920, 1080)));
         assert_eq!(display.scale_percent(), 100);
         assert_eq!(
             desktop.to_pixels(points(100.0, 50.0, 640.0, 360.0)),
@@ -365,7 +402,7 @@ mod tests {
     fn a_retina_display_has_twice_the_pixels() {
         let desktop = Desktop::from_point_rects(&[(1, points(0.0, 0.0, 1512.0, 982.0), 2.0)]);
         let display = desktop.display(1).expect("display");
-        assert_eq!(display.pixel_bounds(), Rect::new(0, 0, 3024, 1964));
+        assert_eq!(desktop.pixel_bounds(1), Some(Rect::new(0, 0, 3024, 1964)));
         assert_eq!(display.scale_percent(), 200);
         assert_eq!(
             desktop.to_pixels(points(10.0, 20.0, 300.0, 200.0)),
@@ -383,8 +420,8 @@ mod tests {
             (2, points(-1280.0, -720.0, 1280.0, 720.0), 1.0),
         ]);
         assert_eq!(
-            desktop.display(2).expect("display").pixel_bounds(),
-            Rect::new(-1280, -720, 1280, 720)
+            desktop.pixel_bounds(2),
+            Some(Rect::new(-1280, -720, 1280, 720))
         );
         let frame = Rect::new(-1000, -600, 400, 300);
         let (appkit, _) = desktop.to_appkit(frame);
@@ -404,23 +441,49 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_placed_on_the_monitor_whose_reported_bounds_hold_it() {
-        // A 1x display to the right of a 2x one. Their pixel bounds, as the
-        // source list reports them, are 0..3024 and 1512..3432: they overlap,
-        // which Phase 5 resolves. A frame inside one monitor's reported
-        // bounds and outside the other's lands on that monitor.
+    fn displays_of_different_scales_do_not_overlap_in_pixels() {
+        // A 1x display to the right of a 2x one. Multiplying each by its
+        // own scale would put them at 0..3024 and 1512..3432, on top of
+        // each other. Laid out in pixels, the second begins where the
+        // first ends, and every frame belongs to one of them.
         let desktop = Desktop::from_point_rects(&[
             (1, points(0.0, 0.0, 1512.0, 982.0), 2.0),
             (2, points(1512.0, 0.0, 1920.0, 1080.0), 1.0),
         ]);
-        assert_eq!(
-            desktop.display(2).expect("display").pixel_bounds(),
-            Rect::new(1512, 0, 1920, 1080)
-        );
+        let first = desktop.pixel_bounds(1).expect("display");
+        let second = desktop.pixel_bounds(2).expect("display");
+        assert_eq!(first, Rect::new(0, 0, 3024, 1964));
+        assert_eq!(second, Rect::new(3024, 0, 1920, 1080));
+        assert!(first.intersection(second).is_none());
+
+        // A frame on the second display: 76 pixels from its left edge is 76
+        // points from where it begins in points.
         let (appkit, scale) = desktop.to_appkit(Rect::new(3100, 100, 200, 100));
         assert_eq!(scale, 1.0);
-        assert_eq!(appkit, points(3100.0, 782.0, 200.0, 100.0));
+        assert_eq!(appkit, points(1588.0, 782.0, 200.0, 100.0));
+        assert_eq!(
+            desktop.to_pixels(points(1588.0, 100.0, 200.0, 100.0)),
+            Rect::new(3100, 100, 200, 100)
+        );
+        // What used to be claimed by both displays is the first one's alone.
+        let (appkit, scale) = desktop.to_appkit(Rect::new(2000, 100, 200, 100));
+        assert_eq!(scale, 2.0);
+        assert_eq!(appkit, points(1000.0, 882.0, 100.0, 50.0));
         assert_eq!(desktop.to_appkit(Rect::new(100, 100, 200, 100)).1, 2.0);
+    }
+
+    #[test]
+    fn the_free_part_of_a_display_comes_from_appkit_and_the_pointer_maps_to_pixels() {
+        // A menu bar of 25 points at the top and a Dock of 70 at the bottom.
+        let desktop = Desktop::from_point_rects(&[(1, points(0.0, 0.0, 1512.0, 982.0), 2.0)])
+            .with_work_areas(&[(1, points(0.0, 70.0, 1512.0, 887.0))]);
+        let display = desktop.layout().display(1).expect("display");
+        assert_eq!(display.work_area, Rect::new(0, 50, 3024, 1774));
+        // AppKit counts from the bottom: 882 points up is 100 points down.
+        assert_eq!(
+            desktop.appkit_point_to_pixels(10.0, 882.0),
+            ulo_core::Point { x: 20, y: 200 }
+        );
     }
 
     #[test]
@@ -458,8 +521,8 @@ mod tests {
         if let Some(first) = desktop.displays().first() {
             assert!(first.primary);
             assert_eq!(
-                first.pixel_bounds().origin(),
-                ulo_core::Point { x: 0, y: 0 }
+                desktop.pixel_bounds(first.id).map(Rect::origin),
+                Some(ulo_core::Point { x: 0, y: 0 })
             );
             assert_eq!(desktop.displays().iter().filter(|d| d.primary).count(), 1);
         }

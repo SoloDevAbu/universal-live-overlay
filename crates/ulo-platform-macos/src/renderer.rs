@@ -11,6 +11,9 @@ use objc2_metal::{
     MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLSize,
     MTLStoreAction, MTLTexture,
 };
+use ulo_core::engine::OverlayStyle;
+use ulo_core::look::{DRAW_CONSTANTS, draw_constants};
+use ulo_core::view::{ContentFit, ViewSpec, layout};
 use ulo_core::{Rect, Size};
 
 use crate::MacError;
@@ -18,19 +21,38 @@ use crate::frame::{BYTES_PER_PIXEL, Frame};
 use crate::gpu::GpuContext;
 
 /// How a frame is drawn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawParams {
     /// Part of the source to show, in source pixels. `None` shows all of it.
     /// A crop reaching outside the source is limited to the source.
     pub crop: Option<Rect>,
+    /// Fit, magnification and pan.
+    pub view: ViewSpec,
+    /// Corners, border and background. Lengths are logical units.
+    pub style: OverlayStyle,
+    /// Scale of the display the overlay is on: pixels per 100 points.
+    pub scale_percent: u32,
 }
 
-/// Layout must match `Uniforms` in the shader: one float4.
+impl Default for DrawParams {
+    /// The bare picture, stretched over the whole target.
+    fn default() -> Self {
+        Self {
+            crop: None,
+            view: ViewSpec {
+                fit: ContentFit::Stretch,
+                ..ViewSpec::default()
+            },
+            style: OverlayStyle::default(),
+            scale_percent: 100,
+        }
+    }
+}
+
+/// Layout must match `Uniforms` in the shader: five float4.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
-struct Uniforms {
-    source_rect: [f32; 4],
-}
+struct Uniforms([f32; DRAW_CONSTANTS]);
 
 /// How many source textures are remembered. ScreenCaptureKit cycles through a
 /// small pool of surfaces, so this many entries make wrapping a one-time cost.
@@ -78,7 +100,8 @@ impl Renderer {
         self.textures.clear();
     }
 
-    /// Encodes one render pass that draws `frame` over the whole of `target`.
+    /// Encodes one render pass that draws `frame` into `target` as `params`
+    /// describe. Every pixel of the target is written.
     pub(crate) fn encode(
         &mut self,
         commands: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -96,17 +119,21 @@ impl Renderer {
             Some(crop) => crop.clamped_to(whole).ok_or(MacError::EmptySize)?,
             None => whole,
         };
-        let uniforms = Uniforms {
-            source_rect: [
-                crop.x as f32 / source_size.width as f32,
-                crop.y as f32 / source_size.height as f32,
-                crop.width as f32 / source_size.width as f32,
-                crop.height as f32 / source_size.height as f32,
-            ],
-        };
+        let placed = layout(crop, target_size, &params.view).ok_or(MacError::EmptySize)?;
+        let uniforms = Uniforms(
+            draw_constants(
+                source_size,
+                crop,
+                target_size,
+                &params.view,
+                &params.style,
+                params.scale_percent,
+            )
+            .ok_or(MacError::EmptySize)?,
+        );
         let source = self.source_texture(frame)?;
         // Pixel-exact when nothing is scaled, smooth otherwise.
-        let sampler = if crop.size() == target_size {
+        let sampler = if placed.source.size() == placed.dest.size() {
             &self.gpu.sampler_nearest
         } else {
             &self.gpu.sampler_linear
@@ -130,11 +157,12 @@ impl Renderer {
         encoder.setRenderPipelineState(&self.gpu.pipeline);
         let bytes = NonNull::from(&uniforms).cast::<c_void>();
         // SAFETY: `bytes` points to `size_of::<Uniforms>()` readable bytes that
-        // Metal copies during the call; the texture and sampler are valid
+        // Metal copies during the call, and the fragment shader declares
+        // buffer 0 with that layout; the texture and sampler are valid
         // objects of this device; three vertices are generated in the shader
         // from the vertex id, so no vertex buffer is needed.
         unsafe {
-            encoder.setVertexBytes_length_atIndex(bytes, size_of::<Uniforms>(), 0);
+            encoder.setFragmentBytes_length_atIndex(bytes, size_of::<Uniforms>(), 0);
             encoder.setFragmentTexture_atIndex(Some(&source), 0);
             encoder.setFragmentSamplerState_atIndex(Some(sampler), 0);
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);

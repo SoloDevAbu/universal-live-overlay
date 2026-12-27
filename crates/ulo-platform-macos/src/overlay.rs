@@ -1,6 +1,5 @@
 //! The overlay window and the object that puts frames into it.
 
-use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,7 +10,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel, NSView,
+    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSNormalWindowLevel, NSPanel, NSWindow,
     NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -19,12 +18,18 @@ use objc2_metal::{
     MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDrawable,
     MTLLoadAction, MTLRenderPassDescriptor, MTLStoreAction,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{
+    CAAutoresizingMask, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
+};
 use ulo_core::Size;
+use ulo_core::engine::OverlayStyle;
+use ulo_core::look::is_opaque;
 
 use crate::MacError;
+use crate::desktop::PointRect;
 use crate::frame::{Frame, host_time_now};
 use crate::gpu::{GpuContext, PIXEL_FORMAT};
+use crate::pointer::OverlayView;
 use crate::renderer::{DrawParams, Renderer, read_pixels};
 use crate::stats::PresenterStats;
 
@@ -91,6 +96,51 @@ impl Default for OverlayOptions {
     }
 }
 
+/// Puts a window at `points` (AppKit points) with a picture of
+/// `pixel_size`. `metal` is the layer of that window the picture is drawn
+/// into. The one place that moves an overlay window, whether a description
+/// or the user's hand asks for it.
+pub(crate) fn place_window(
+    window: &NSWindow,
+    metal: &CAMetalLayer,
+    points: PointRect,
+    pixel_size: Size,
+) {
+    if !(points.width >= 1.0 && points.height >= 1.0) || pixel_size.is_empty() {
+        return;
+    }
+    window.setFrame_display(
+        CGRect::new(
+            CGPoint::new(points.x, points.y),
+            CGSize::new(points.width, points.height),
+        ),
+        true,
+    );
+    // Without the transaction the layer would glide to its new size.
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    metal.setFrame(CGRect::new(
+        CGPoint::new(0.0, 0.0),
+        CGSize::new(points.width, points.height),
+    ));
+    if pixel_size != drawable_size(metal) {
+        metal.setContentsScale(f64::from(pixel_size.width) / points.width);
+        metal.setDrawableSize(CGSize::new(
+            f64::from(pixel_size.width),
+            f64::from(pixel_size.height),
+        ));
+    }
+    CATransaction::commit();
+}
+
+fn drawable_size(metal: &CAMetalLayer) -> Size {
+    let size = metal.drawableSize();
+    Size::new(
+        size.width.round().max(0.0) as u32,
+        size.height.round().max(0.0) as u32,
+    )
+}
+
 /// A borderless, non-activating panel whose content is a Metal layer.
 ///
 /// A panel rather than a window, so showing or clicking an overlay never
@@ -100,16 +150,16 @@ impl Default for OverlayOptions {
 pub struct OverlayPanel {
     panel: Retained<NSPanel>,
     layer: Retained<CAMetalLayer>,
+    view: Retained<OverlayView>,
     gpu: Arc<GpuContext>,
     stats: Arc<PresenterStats>,
     shared: Arc<Shared>,
-    pixel_size: Cell<Size>,
 }
 
 impl std::fmt::Debug for OverlayPanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OverlayPanel")
-            .field("pixel_size", &self.pixel_size.get())
+            .field("pixel_size", &self.pixel_size())
             .finish_non_exhaustive()
     }
 }
@@ -187,22 +237,34 @@ impl OverlayPanel {
         // Animation transactions on the main thread.
         layer.setPresentsWithTransaction(false);
 
-        let view = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(options.width, options.height),
-            ),
+        let bounds = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(options.width, options.height),
         );
-        // Layer first, then wantsLayer: that makes the view host our layer
+        layer.setFrame(bounds);
+        layer.setAutoresizingMask(
+            CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
+        );
+        // The floating controls: a small picture above the overlay's own,
+        // hidden until the pointer rests on the overlay.
+        let controls = CALayer::new();
+        controls.setHidden(true);
+        controls.setZPosition(1.0);
+        let root = CALayer::new();
+        root.addSublayer(&layer);
+        root.addSublayer(&controls);
+
+        let view = OverlayView::new(mtm, bounds, layer.clone(), controls);
+        // Layer first, then wantsLayer: that makes the view host our layers
         // instead of creating its own.
-        view.setLayer(Some(&layer));
+        view.setLayer(Some(&root));
         view.setWantsLayer(true);
         panel.setContentView(Some(&view));
 
         Ok(Self {
             panel,
             layer,
+            view,
             gpu,
             stats: Arc::new(PresenterStats::default()),
             shared: Arc::new(Shared {
@@ -211,7 +273,6 @@ impl OverlayPanel {
                 visible: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             }),
-            pixel_size: Cell::new(pixel_size),
         })
     }
 
@@ -265,22 +326,70 @@ impl OverlayPanel {
     /// Moves and resizes the overlay. The rectangle is in AppKit points;
     /// `pixel_size` is the size of the drawable area that goes with it.
     pub fn set_frame(&self, x: f64, y: f64, width: f64, height: f64, pixel_size: Size) {
-        if !(width >= 1.0 && height >= 1.0) || pixel_size.is_empty() {
-            return;
+        let points = PointRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        place_window(&self.panel, &self.layer, points, pixel_size);
+        if self.panel.hasShadow() {
+            self.panel.invalidateShadow();
         }
-        self.panel.setFrame_display(
-            CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)),
-            true,
-        );
-        if pixel_size != self.pixel_size.get() {
-            self.pixel_size.set(pixel_size);
-            self.layer
-                .setContentsScale(f64::from(pixel_size.width) / width);
-            self.layer.setDrawableSize(CGSize::new(
-                f64::from(pixel_size.width),
-                f64::from(pixel_size.height),
-            ));
+    }
+
+    /// Gives the window what of an overlay's style the window server draws
+    /// or has to know: the shadow, and whether the picture has transparent
+    /// parts (round corners, a see-through background). Corners, border and
+    /// background themselves are drawn with each frame.
+    pub fn set_style(&self, style: &OverlayStyle) {
+        self.layer.setOpaque(is_opaque(style));
+        self.panel.setHasShadow(style.shadow);
+        if style.shadow {
+            self.panel.invalidateShadow();
         }
+    }
+
+    /// The view that takes the overlay's mouse events.
+    pub(crate) fn view(&self) -> &OverlayView {
+        &self.view
+    }
+
+    /// 0.0 to 1.0, as the window server applies it.
+    pub fn opacity(&self) -> f64 {
+        self.panel.alphaValue()
+    }
+
+    pub fn is_click_through(&self) -> bool {
+        self.panel.ignoresMouseEvents()
+    }
+
+    pub fn is_always_on_top(&self) -> bool {
+        self.panel.level() == NSFloatingWindowLevel
+    }
+
+    pub fn is_excluded_from_capture(&self) -> bool {
+        self.panel.sharingType() == NSWindowSharingType::None
+    }
+
+    pub fn has_shadow(&self) -> bool {
+        self.panel.hasShadow()
+    }
+
+    /// Whether the picture is declared free of transparent parts.
+    pub fn is_opaque(&self) -> bool {
+        self.layer.isOpaque()
+    }
+
+    /// Position and size in AppKit points.
+    pub fn frame(&self) -> (f64, f64, f64, f64) {
+        let frame = self.panel.frame();
+        (
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        )
     }
 
     /// Waits, for a bounded time, until no frame for this overlay is on its
@@ -302,7 +411,7 @@ impl OverlayPanel {
 
     /// Size of the drawable area in pixels.
     pub fn pixel_size(&self) -> Size {
-        self.pixel_size.get()
+        drawable_size(&self.layer)
     }
 
     /// The window server's number for this window. Capture uses it to keep
@@ -339,6 +448,7 @@ impl Drop for OverlayPanel {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.settle();
         autoreleasepool(|_| {
+            self.view.retire();
             self.panel.orderOut(None);
             self.panel.setContentView(None);
             self.panel.close();

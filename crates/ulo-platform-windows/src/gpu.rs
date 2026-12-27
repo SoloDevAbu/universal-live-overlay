@@ -301,8 +301,8 @@ pub(crate) fn created<T>(value: Option<T>, context: &'static str) -> Result<T> {
     })
 }
 
-/// How many floats the draw call's constants are, see [`SHADER_SOURCE`].
-pub(crate) const DRAW_CONSTANTS: usize = 20;
+// How many floats the constants of a draw call are.
+pub(crate) use ulo_core::look::DRAW_CONSTANTS;
 
 /// One full-window triangle. The pixel shader finds, for the pixel it is
 /// asked for, what the overlay shows there: the part of the source texture

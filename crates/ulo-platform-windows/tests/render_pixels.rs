@@ -347,7 +347,8 @@ fn round_corners_are_cut_out_and_the_border_runs_along_the_edge() {
         );
     }
     // Inside the border the picture is untouched.
-    assert_eq!(image.rgba(100, 8), Some([255, 0, 0, 255]));
+    // In the top-left quarter of the source, which is red.
+    assert_eq!(image.rgba(50, 8), Some([255, 0, 0, 255]));
     assert_quadrants(&image, [RED, GREEN, BLUE, YELLOW]);
     // The corner follows the circle: on its diagonal, the edge is at
     // 40 - 40 / sqrt(2), about 11.7 pixels in. Border from there, 6 wide.
@@ -371,8 +372,9 @@ fn lengths_of_the_style_grow_with_the_monitors_scale() {
         scale_percent: 200,
     });
     let image = drawn(&gpu, &mut overlay);
-    assert_eq!(image.rgba(100, 7), Some([255, 255, 255, 255]));
-    assert_eq!(image.rgba(100, 8), Some([255, 0, 0, 255]));
+    assert_eq!(image.rgba(50, 7), Some([255, 255, 255, 255]));
+    // In the top-left quarter of the source, which is red.
+    assert_eq!(image.rgba(50, 8), Some([255, 0, 0, 255]));
 }
 
 #[test]

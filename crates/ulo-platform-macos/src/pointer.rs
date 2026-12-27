@@ -1,0 +1,687 @@
+//! What the user does to an overlay with the pointer: moving it, resizing
+//! it and pressing its floating controls.
+//!
+//! The overlay's content view takes the mouse events itself. AppKit's own
+//! window dragging is not used: it knows nothing of snapping, of the aspect
+//! lock or of displays with different scales. The arithmetic is the shared
+//! one of `ulo_core::interact`; this file only feeds it and moves the
+//! window. Everything here runs on the main thread.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
+use objc2_app_kit::{
+    NSCursor, NSEvent, NSEventModifierFlags, NSResponder, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
+};
+use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+};
+use objc2_foundation::{NSNumber, NSObject, NSString};
+use objc2_quartz_core::{CALayer, CAMetalLayer, CATransaction};
+use ulo_core::controls::{ControlImage, ControlLayout, OverlayControl, paint};
+use ulo_core::engine::{BackendEvent, EventSink, OverlayId, SurfaceSpec};
+use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, grip_at, scaled};
+use ulo_core::{Point, Rect};
+
+use crate::desktop::{Desktop, PointRect};
+use crate::hub::lock;
+use crate::overlay::place_window;
+
+/// How long the arrangement of the displays is trusted while the pointer
+/// only hovers. A drag reads it afresh when it begins.
+const DESKTOP_MAX_AGE: Duration = Duration::from_secs(1);
+
+/// What the pointer does. Positions come with it, in desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerAction {
+    /// The button goes down.
+    Down,
+    /// The pointer moves, with the button up or down.
+    Move,
+    /// The button comes up.
+    Up,
+    /// The pointer leaves the overlay.
+    Leave,
+}
+
+/// Keys held while dragging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DragKeys {
+    /// Option: do not snap.
+    pub no_snap: bool,
+    /// Shift: resize as if the aspect lock were the other way round.
+    pub flip_aspect_lock: bool,
+}
+
+/// Where the visible overlays of one backend are, in desktop pixels, so a
+/// dragged overlay can snap to the others.
+#[derive(Debug, Default)]
+pub(crate) struct Places(Mutex<HashMap<u64, (Rect, bool)>>);
+
+impl Places {
+    fn set(&self, key: u64, frame: Rect, visible: bool) {
+        lock(&self.0).insert(key, (frame, visible));
+    }
+
+    fn remove(&self, key: u64) {
+        lock(&self.0).remove(&key);
+    }
+
+    /// The frames of the visible overlays other than `key`.
+    fn others(&self, key: u64) -> Vec<Rect> {
+        lock(&self.0)
+            .iter()
+            .filter(|(other, (_, visible))| **other != key && *visible)
+            .map(|(_, (frame, _))| *frame)
+            .collect()
+    }
+}
+
+/// What a window needs to act for the overlay it currently shows.
+pub(crate) struct Binding {
+    pub overlay: OverlayId,
+    /// Names the surface, see `MacSurface`.
+    pub key: u64,
+    pub events: EventSink,
+    pub places: Arc<Places>,
+    /// Asks for the overlay's picture to be drawn again, after its size
+    /// changed under a source that may be standing still. Never waits.
+    pub redraw: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// The parts of an overlay's description that decide how it answers the
+/// pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Manner {
+    pub visible: bool,
+    pub click_through: bool,
+    pub snap: bool,
+    pub aspect_locked: bool,
+    pub show_controls: bool,
+    pub frozen: bool,
+}
+
+impl Manner {
+    pub(crate) fn of(spec: &SurfaceSpec) -> Self {
+        Self {
+            visible: spec.visible,
+            click_through: spec.click_through,
+            snap: spec.snap,
+            aspect_locked: spec.aspect_locked,
+            show_controls: spec.show_controls,
+            frozen: spec.frozen,
+        }
+    }
+}
+
+/// What the pointer is doing to an overlay right now, for tests and
+/// diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PointerStatus {
+    /// Where the window is, in desktop pixels.
+    pub placed: Rect,
+    pub dragging: bool,
+    pub controls_shown: bool,
+}
+
+struct Dragging {
+    drag: Drag,
+    /// The displays as they were when the drag began.
+    desktop: Desktop,
+}
+
+/// The controls that are on screen: their layout, whether they show the
+/// overlay as frozen, and the control under the pointer.
+type ShownControls = (ControlLayout, bool, Option<OverlayControl>);
+
+#[derive(Default)]
+struct Hands {
+    binding: Option<Binding>,
+    manner: Manner,
+    /// Where the window is, in desktop pixels.
+    placed: Rect,
+    /// Scale of the display the window is on.
+    scale_percent: u32,
+    dragging: Option<Dragging>,
+    /// The control the button went down on.
+    pressed: Option<OverlayControl>,
+    hover: bool,
+    hot: Option<OverlayControl>,
+    shown: Option<ShownControls>,
+    /// The frame last reported with `SurfaceMoved`. The engine answers such
+    /// a report with a description that has this frame.
+    reported: Option<Rect>,
+    desktop: Option<(Instant, Desktop)>,
+}
+
+pub(crate) struct ViewState {
+    /// The layer the picture is drawn into.
+    metal: Retained<CAMetalLayer>,
+    /// The layer of the floating controls, above the picture.
+    controls: Retained<CALayer>,
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+    hands: RefCell<Hands>,
+}
+
+define_class!(
+    // SAFETY:
+    // - `NSView` may be subclassed, and none of the overridden methods has
+    //   requirements beyond those of the methods themselves.
+    // - The class is main-thread-only, like its superclass.
+    // - `ViewState` does not implement `Drop`.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ULOOverlayView"]
+    #[ivars = ViewState]
+    pub(crate) struct OverlayView;
+
+    impl OverlayView {
+        /// A click on an overlay acts at once, also while another
+        /// application is in front, which is always the case.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.event(PointerAction::Down, event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.event(PointerAction::Move, event);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            self.event(PointerAction::Up, event);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.event(PointerAction::Move, event);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.event(PointerAction::Move, event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, event: &NSEvent) {
+            self.event(PointerAction::Leave, event);
+        }
+    }
+);
+
+impl OverlayView {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        frame: CGRect,
+        metal: Retained<CAMetalLayer>,
+        controls: Retained<CALayer>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ViewState {
+            metal,
+            controls,
+            tracking: RefCell::new(None),
+            hands: RefCell::new(Hands::default()),
+        });
+        // SAFETY: `initWithFrame:` is the designated initialiser of the
+        // superclass, called once on the freshly allocated object.
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // The whole view, whatever its size becomes, and also while
+        // another application is active.
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::ActiveAlways
+            | NSTrackingAreaOptions::InVisibleRect;
+        // SAFETY: the owner is the view itself, which implements the mouse
+        // methods the options ask for, and no user info is passed.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0)),
+                options,
+                Some(&this),
+                None,
+            )
+        };
+        this.addTrackingArea(&area);
+        *this.ivars().tracking.borrow_mut() = Some(area);
+        this
+    }
+
+    /// Lets go of what would keep the view alive past its window.
+    pub(crate) fn retire(&self) {
+        self.unbind();
+        if let Some(area) = self.ivars().tracking.borrow_mut().take() {
+            self.removeTrackingArea(&area);
+        }
+    }
+
+    /// Makes the window act for an overlay. Whatever an earlier overlay
+    /// left in the window's pointer state is gone.
+    pub(crate) fn bind(&self, binding: Binding) {
+        self.unbind();
+        if let Ok(mut hands) = self.ivars().hands.try_borrow_mut() {
+            hands.binding = Some(binding);
+        }
+    }
+
+    /// Ends the window's work for its overlay: no drag, no controls, and
+    /// no place among the overlays others snap to.
+    pub(crate) fn unbind(&self) {
+        let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
+            return;
+        };
+        if let Some(binding) = &hands.binding {
+            binding.places.remove(binding.key);
+        }
+        *hands = Hands::default();
+        self.show_controls(&mut hands);
+    }
+
+    /// Whether a description's new frame is to be applied to the window.
+    /// It is not when it is the engine's answer to a move the user just
+    /// made: the window is there already, or the user has taken hold of it
+    /// again and is moving on from there.
+    pub(crate) fn takes_frame(&self, frame: Rect) -> bool {
+        let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
+            return true;
+        };
+        hands.reported.take() != Some(frame)
+    }
+
+    /// Takes over an overlay's description. `placed` is the window's frame
+    /// when the description moved it.
+    pub(crate) fn configure(&self, manner: Manner, placed: Option<Rect>, scale_percent: u32) {
+        let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
+            return;
+        };
+        let hands = &mut *hands;
+        let unreachable = !manner.visible || manner.click_through;
+        // A frame that comes from elsewhere ends a drag: two hands cannot
+        // both place the window.
+        if placed.is_some() || unreachable {
+            hands.dragging = None;
+            hands.pressed = None;
+        }
+        if unreachable {
+            hands.hover = false;
+            hands.hot = None;
+        }
+        if let Some(placed) = placed {
+            hands.placed = placed;
+        }
+        hands.manner = manner;
+        hands.scale_percent = scale_percent;
+        if let Some(binding) = &hands.binding {
+            binding
+                .places
+                .set(binding.key, hands.placed, manner.visible);
+        }
+        self.show_controls(hands);
+    }
+
+    pub(crate) fn status(&self) -> Option<PointerStatus> {
+        let hands = self.ivars().hands.try_borrow().ok()?;
+        Some(PointerStatus {
+            placed: hands.placed,
+            dragging: hands.dragging.is_some(),
+            controls_shown: hands.shown.is_some(),
+        })
+    }
+
+    /// A mouse event from AppKit.
+    fn event(&self, action: PointerAction, event: &NSEvent) {
+        let flags = event.modifierFlags();
+        let keys = DragKeys {
+            no_snap: flags.contains(NSEventModifierFlags::Option),
+            flip_aspect_lock: flags.contains(NSEventModifierFlags::Shift),
+        };
+        let Some(at) = self.pointer() else {
+            return;
+        };
+        self.act(action, at, keys);
+    }
+
+    /// Where the pointer is, in desktop pixels.
+    fn pointer(&self) -> Option<Point> {
+        let mut hands = self.ivars().hands.try_borrow_mut().ok()?;
+        let location = NSEvent::mouseLocation();
+        if let Some(dragging) = &hands.dragging {
+            return Some(
+                dragging
+                    .desktop
+                    .appkit_point_to_pixels(location.x, location.y),
+            );
+        }
+        let stale = hands
+            .desktop
+            .as_ref()
+            .is_none_or(|(read, _)| read.elapsed() > DESKTOP_MAX_AGE);
+        if stale {
+            hands.desktop = Some((Instant::now(), Desktop::current()));
+        }
+        let (_, desktop) = hands.desktop.as_ref()?;
+        Some(desktop.appkit_point_to_pixels(location.x, location.y))
+    }
+
+    /// What the pointer does at `at`, a position in desktop pixels. Mouse
+    /// events end up here, and so do tests, which have no mouse.
+    pub(crate) fn act(&self, action: PointerAction, at: Point, keys: DragKeys) {
+        let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
+            return;
+        };
+        let hands = &mut *hands;
+        if hands.binding.is_none() || !hands.manner.visible || hands.manner.click_through {
+            return;
+        }
+        match action {
+            PointerAction::Down => self.down(hands, at),
+            PointerAction::Move => self.moved(hands, at, keys),
+            PointerAction::Up => self.up(hands, at),
+            PointerAction::Leave => {
+                hands.hover = false;
+                hands.hot = None;
+                self.show_controls(hands);
+            }
+        }
+    }
+
+    fn down(&self, hands: &mut Hands, at: Point) {
+        if hands.dragging.is_some() || hands.pressed.is_some() {
+            return;
+        }
+        let local = local_point(hands.placed, at);
+        if let Some((controls, ..)) = hands.shown {
+            if let Some(control) = controls.control_at(local) {
+                hands.pressed = Some(control);
+                return;
+            }
+            if controls.is_on_bar(local) {
+                return;
+            }
+        }
+        let Some(binding) = &hands.binding else {
+            return;
+        };
+        // Snapping wants the part of each display that the menu bar and
+        // the Dock leave free, which AppKit knows.
+        let desktop = Desktop::current().with_work_areas(&work_areas(self.mtm()));
+        let grip = grip_at(
+            hands.placed.size(),
+            local.x,
+            local.y,
+            scaled(GRIP_WIDTH, hands.scale_percent),
+        );
+        let others = binding.places.others(binding.key);
+        let drag = Drag::begin(grip, hands.placed, at, desktop.layout(), others);
+        hands.dragging = Some(Dragging { drag, desktop });
+        // The overlay the user takes hold of comes to the front.
+        if let Some(window) = self.window() {
+            window.orderFrontRegardless();
+        }
+        show_cursor(grip, true);
+        self.show_controls(hands);
+    }
+
+    fn moved(&self, hands: &mut Hands, at: Point, keys: DragKeys) {
+        hands.hover = true;
+        if hands.pressed.is_some() {
+            return;
+        }
+        let Some(dragging) = &hands.dragging else {
+            let local = local_point(hands.placed, at);
+            let controls = controls_layout(hands);
+            hands.hot = controls.and_then(|controls| controls.control_at(local));
+            let on_bar = controls.is_some_and(|controls| controls.is_on_bar(local));
+            let grip = if on_bar {
+                Grip::Move
+            } else {
+                grip_at(
+                    hands.placed.size(),
+                    local.x,
+                    local.y,
+                    scaled(GRIP_WIDTH, hands.scale_percent),
+                )
+            };
+            show_cursor(grip, false);
+            self.show_controls(hands);
+            return;
+        };
+        let options = DragOptions {
+            snap: hands.manner.snap && !keys.no_snap,
+            lock_aspect: hands.manner.aspect_locked != keys.flip_aspect_lock,
+        };
+        let frame = dragging
+            .drag
+            .frame_at(at, dragging.desktop.layout(), options);
+        if frame == hands.placed {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        let (points, _) = dragging.desktop.to_appkit(frame);
+        place_window(&window, &self.ivars().metal, points, frame.size());
+        let resized = frame.size() != hands.placed.size();
+        hands.placed = frame;
+        if let Some(binding) = &hands.binding {
+            binding.places.set(binding.key, frame, true);
+            if resized {
+                // The picture is stretched until it is drawn at the new
+                // size. A source that stands still sends nothing to draw.
+                (binding.redraw)();
+            }
+        }
+    }
+
+    fn up(&self, hands: &mut Hands, at: Point) {
+        if let Some(control) = hands.pressed.take() {
+            // A press counts when the button comes up on the same control.
+            let released_on = hands
+                .shown
+                .and_then(|(controls, ..)| controls.control_at(local_point(hands.placed, at)));
+            if released_on == Some(control)
+                && let Some(binding) = &hands.binding
+            {
+                binding.events.send(BackendEvent::ControlPressed {
+                    overlay: binding.overlay,
+                    control,
+                });
+            }
+            return;
+        }
+        let Some(dragging) = hands.dragging.take() else {
+            return;
+        };
+        // Nothing says that the pointer left while it was held.
+        hands.hover = hands.placed.contains(at);
+        if !hands.hover {
+            hands.hot = None;
+        }
+        if hands.placed != dragging.drag.start_frame()
+            && let Some(binding) = &hands.binding
+        {
+            // The engine's record follows. Its next description has this
+            // frame, and the window is already there.
+            hands.reported = Some(hands.placed);
+            binding.events.send(BackendEvent::SurfaceMoved {
+                overlay: binding.overlay,
+                frame: hands.placed,
+            });
+        }
+        if let Some(window) = self.window()
+            && window.hasShadow()
+        {
+            window.invalidateShadow();
+        }
+        show_cursor(Grip::Move, false);
+        self.show_controls(hands);
+    }
+
+    /// Brings the floating controls in line with `hands`: on screen while
+    /// the pointer rests on an overlay that has them, repainted when what
+    /// they show changes.
+    fn show_controls(&self, hands: &mut Hands) {
+        let wanted = controls_layout(hands).map(|layout| (layout, hands.manner.frozen, hands.hot));
+        if wanted == hands.shown {
+            return;
+        }
+        let layer = &self.ivars().controls;
+        // Without the transaction Core Animation would fade and slide the
+        // layer into its new state.
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        let shown = match wanted {
+            None => {
+                layer.setHidden(true);
+                None
+            }
+            Some((layout, frozen, hot)) => {
+                let picture = paint(&layout, frozen, hot);
+                match control_picture(&picture) {
+                    Some(image) => {
+                        let scale = f64::from(hands.scale_percent.max(1)) / 100.0;
+                        let bar = layout.bar;
+                        // Layers count from the bottom, the layout from the top.
+                        let below = i64::from(hands.placed.height) - bar.bottom();
+                        let object: &AnyObject = image.as_ref();
+                        // SAFETY: a `CGImage` is what a layer's contents
+                        // are documented to take.
+                        unsafe { layer.setContents(Some(object)) };
+                        layer.setContentsScale(scale);
+                        layer.setFrame(CGRect::new(
+                            CGPoint::new(f64::from(bar.x) / scale, below as f64 / scale),
+                            CGSize::new(
+                                f64::from(bar.width) / scale,
+                                f64::from(bar.height) / scale,
+                            ),
+                        ));
+                        layer.setHidden(false);
+                        wanted
+                    }
+                    None => {
+                        layer.setHidden(true);
+                        None
+                    }
+                }
+            }
+        };
+        CATransaction::commit();
+        hands.shown = shown;
+    }
+}
+
+/// A point of the desktop as pixels from the top-left corner of `frame`.
+fn local_point(frame: Rect, at: Point) -> Point {
+    Point {
+        x: at.x.saturating_sub(frame.x),
+        y: at.y.saturating_sub(frame.y),
+    }
+}
+
+/// Where the floating controls of an overlay go, when it shows any now.
+fn controls_layout(hands: &Hands) -> Option<ControlLayout> {
+    let wanted = hands.binding.is_some()
+        && hands.manner.visible
+        && hands.manner.show_controls
+        && !hands.manner.click_through
+        && hands.hover
+        && hands.dragging.is_none();
+    if !wanted {
+        return None;
+    }
+    ControlLayout::for_surface(hands.placed.size(), hands.scale_percent)
+}
+
+/// The cursor for what a press at this place would do, or is doing.
+// The cursors that replace the two resize cursors exist from macOS 15 on;
+// the app runs on macOS 14.
+#[allow(deprecated)]
+fn show_cursor(grip: Grip, held: bool) {
+    let cursor = match grip {
+        Grip::Move if held => NSCursor::closedHandCursor(),
+        Grip::Move => NSCursor::arrowCursor(),
+        Grip::Resize(edges) => {
+            let horizontal = edges.left || edges.right;
+            let vertical = edges.top || edges.bottom;
+            match (horizontal, vertical) {
+                (true, false) => NSCursor::resizeLeftRightCursor(),
+                (false, true) => NSCursor::resizeUpDownCursor(),
+                // AppKit has no diagonal resize cursors before macOS 15.
+                _ => NSCursor::crosshairCursor(),
+            }
+        }
+    };
+    cursor.set();
+}
+
+/// The painted controls as an image a layer can show.
+fn control_picture(picture: &ControlImage) -> Option<CFRetained<CGImage>> {
+    let (width, height) = (picture.size.width as usize, picture.size.height as usize);
+    if width == 0 || height == 0 || picture.rgba.len() != width * height * 4 {
+        return None;
+    }
+    let data = CFData::from_bytes(&picture.rgba);
+    let provider = CGDataProvider::with_cf_data(Some(&data))?;
+    // The device's own colours, like the picture of the overlay itself.
+    let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: the provider holds exactly `height` rows of `width` pixels
+    // of four premultiplied 8-bit components, as described, and no decode
+    // array is given.
+    unsafe {
+        CGImage::new(
+            width,
+            height,
+            8,
+            32,
+            width * 4,
+            Some(&space),
+            CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+            Some(&provider),
+            ptr::null(),
+            false,
+            CGColorRenderingIntent::RenderingIntentDefault,
+        )
+    }
+}
+
+/// The part of each display that the menu bar and the Dock leave free, in
+/// AppKit points, by display id.
+pub(crate) fn work_areas(mtm: MainThreadMarker) -> Vec<(u32, PointRect)> {
+    let key = NSString::from_str("NSScreenNumber");
+    NSScreen::screens(mtm)
+        .iter()
+        .filter_map(|screen| {
+            let number = screen
+                .deviceDescription()
+                .objectForKey(&key)?
+                .downcast::<NSNumber>()
+                .ok()?;
+            let free = screen.visibleFrame();
+            Some((
+                number.unsignedIntValue(),
+                PointRect {
+                    x: free.origin.x,
+                    y: free.origin.y,
+                    width: free.size.width,
+                    height: free.size.height,
+                },
+            ))
+        })
+        .collect()
+}

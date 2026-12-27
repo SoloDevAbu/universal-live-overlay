@@ -28,19 +28,23 @@ mod gpu;
 mod hub;
 mod main_thread;
 mod overlay;
+mod pointer;
 mod renderer;
 pub mod standalone;
 mod stats;
 pub mod synthetic;
 
 pub use activity::LiveActivity;
-pub use backend::{BackendDiagnostics, MacBackend, MacBackendOptions, MacSession, MacSurface};
+pub use backend::{
+    BackendDiagnostics, MacBackend, MacBackendOptions, MacSession, MacSurface, SurfaceProbe,
+};
 pub use error::MacError;
 pub use frame::{Frame, Surface, host_time_now};
 pub use gpu::GpuContext;
 /// Proof of running on the main thread, needed to create overlay windows.
 pub use objc2::MainThreadMarker;
 pub use overlay::{OverlayOptions, OverlayPanel, OverlayPresenter, PresentOutcome};
+pub use pointer::{DragKeys, PointerAction};
 pub use renderer::{DrawParams, Renderer};
 pub use stats::{PresenterStats, StatsSnapshot};
 

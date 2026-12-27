@@ -10,6 +10,7 @@ pub mod engine;
 pub mod geometry;
 pub mod interact;
 pub mod ipc;
+pub mod look;
 pub mod refresh;
 pub mod settings;
 pub mod shadow;

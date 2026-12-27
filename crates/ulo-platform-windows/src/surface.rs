@@ -4,7 +4,6 @@ use std::ffi::c_void;
 
 use ulo_core::controls::ControlImage;
 use ulo_core::engine::OverlayStyle;
-use ulo_core::interact::scaled;
 use ulo_core::view::{ContentFit, ViewSpec};
 use ulo_core::{Rect, Size};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
@@ -638,38 +637,14 @@ fn draw_constants(
     look: &DrawLook,
 ) -> Option<[f32; DRAW_CONSTANTS]> {
     let shown = shown_part(texture, content, crop)?;
-    let layout = ulo_core::view::layout(shown, Size::new(target.width, target.height), &look.view)?;
-    let (source, dest) = (layout.source, layout.dest);
-    let (texture_width, texture_height) = (texture.width as f32, texture.height as f32);
-    let style = &look.style;
-    let radius = scaled(u32::from(style.corner_radius), look.scale_percent)
-        .min(target.width.min(target.height) / 2);
-    let border = scaled(u32::from(style.border_width), look.scale_percent)
-        .min(target.width.min(target.height) / 2);
-    let border_color = style.border_color.premultiplied();
-    let background = style.background.premultiplied();
-    Some([
-        source.x as f32 / texture_width,
-        source.y as f32 / texture_height,
-        source.width as f32 / texture_width,
-        source.height as f32 / texture_height,
-        dest.x as f32,
-        dest.y as f32,
-        dest.width as f32,
-        dest.height as f32,
-        target.width as f32,
-        target.height as f32,
-        radius as f32,
-        border as f32,
-        border_color[0],
-        border_color[1],
-        border_color[2],
-        border_color[3],
-        background[0],
-        background[1],
-        background[2],
-        background[3],
-    ])
+    ulo_core::look::draw_constants(
+        Size::new(texture.width, texture.height),
+        shown,
+        Size::new(target.width, target.height),
+        &look.view,
+        &look.style,
+        look.scale_percent,
+    )
 }
 
 /// Copies the content of `frame` into a texture of its own, so the picture

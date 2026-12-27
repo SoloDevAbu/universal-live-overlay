@@ -17,6 +17,8 @@ mod macos {
     use std::time::Duration;
 
     use ulo_bench::ProcessSample;
+    use ulo_core::engine::{Color, OverlayStyle};
+    use ulo_core::view::{ContentFit, ViewSpec};
     use ulo_core::{Rect, Size};
     use ulo_platform_macos::capture::{
         self, CaptureConfig, CaptureSession, CaptureTarget, ShareableContent,
@@ -56,6 +58,18 @@ mod macos {
             crop_outside_the_source_is_limited_to_it,
         ),
         ("scaling_keeps_flat_colours", scaling_keeps_flat_colours),
+        (
+            "a_picture_keeps_its_proportions_on_the_background",
+            a_picture_keeps_its_proportions_on_the_background,
+        ),
+        (
+            "corners_and_border_are_drawn_with_the_picture",
+            corners_and_border_are_drawn_with_the_picture,
+        ),
+        (
+            "magnification_shows_the_chosen_part_exactly",
+            magnification_shows_the_chosen_part_exactly,
+        ),
         (
             "overlay_drawable_shows_the_frame",
             overlay_drawable_shows_the_frame,
@@ -243,7 +257,10 @@ mod macos {
         let pixels = ok(renderer.render_to_pixels(
             &frame_from(size, &pattern),
             crop.size(),
-            &DrawParams { crop: Some(crop) },
+            &DrawParams {
+                crop: Some(crop),
+                ..DrawParams::default()
+            },
         ));
         assert_same_pixels(&pixels, &cut(&pattern, size, crop), crop.width);
         Ok(())
@@ -261,12 +278,14 @@ mod macos {
             visible.size(),
             &DrawParams {
                 crop: Some(Rect::new(32, 32, 132, 132)),
+                ..DrawParams::default()
             },
         ));
         assert_same_pixels(&pixels, &cut(&pattern, size, visible), visible.width);
         // Entirely outside: an error, not a picture of something else.
         let outside = DrawParams {
             crop: Some(Rect::new(500, 500, 10, 10)),
+            ..DrawParams::default()
         };
         assert_eq!(
             renderer.render_to_pixels(&frame, size, &outside).err(),
@@ -306,6 +325,121 @@ mod macos {
                 assert_eq!(&out[at..at + 4], colour, "quadrant {quadrant} at {side}px");
             }
         }
+        Ok(())
+    }
+
+    /// A frame of one colour, given as blue, green, red, alpha.
+    fn flat_frame(size: Size, bgra: [u8; 4]) -> Frame {
+        let pixels: Vec<u8> = (0..size.width * size.height).flat_map(|_| bgra).collect();
+        frame_from(size, &pixels)
+    }
+
+    fn pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * width + x) * 4) as usize;
+        [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+    }
+
+    fn a_picture_keeps_its_proportions_on_the_background(context: &Context) -> Outcome {
+        // A source twice as wide as high in a square overlay: the picture
+        // in the middle, the background above and below.
+        let colour = [200u8, 100, 50, 255];
+        let frame = flat_frame(Size::new(64, 32), colour);
+        let mut renderer = Renderer::new(context.gpu.clone());
+        let params = DrawParams {
+            view: ViewSpec::default(),
+            style: OverlayStyle {
+                background: Color::rgba(10, 20, 30, 255),
+                ..OverlayStyle::default()
+            },
+            ..DrawParams::default()
+        };
+        let out = ok(renderer.render_to_pixels(&frame, Size::new(64, 64), &params));
+        let background = [30u8, 20, 10, 255];
+        assert_eq!(pixel_at(&out, 64, 32, 4), background);
+        assert_eq!(pixel_at(&out, 64, 32, 15), background);
+        assert_eq!(pixel_at(&out, 64, 32, 16), colour);
+        assert_eq!(pixel_at(&out, 64, 32, 47), colour);
+        assert_eq!(pixel_at(&out, 64, 32, 48), background);
+
+        // Filling the overlay instead cuts the sides off and leaves no
+        // background anywhere.
+        let cover = DrawParams {
+            view: ViewSpec {
+                fit: ContentFit::Cover,
+                ..ViewSpec::default()
+            },
+            ..params
+        };
+        let out = ok(renderer.render_to_pixels(&frame, Size::new(64, 64), &cover));
+        for (x, y) in [(0, 0), (63, 0), (32, 32), (0, 63), (63, 63)] {
+            assert_eq!(pixel_at(&out, 64, x, y), colour, "at {x}, {y}");
+        }
+        Ok(())
+    }
+
+    fn corners_and_border_are_drawn_with_the_picture(context: &Context) -> Outcome {
+        let colour = [200u8, 100, 50, 255];
+        let frame = flat_frame(Size::new(64, 64), colour);
+        let mut renderer = Renderer::new(context.gpu.clone());
+        let mut params = DrawParams {
+            style: OverlayStyle {
+                corner_radius: 16,
+                border_width: 4,
+                border_color: Color::rgba(255, 0, 0, 255),
+                ..OverlayStyle::default()
+            },
+            ..DrawParams::default()
+        };
+        let out = ok(renderer.render_to_pixels(&frame, Size::new(64, 64), &params));
+        let red = [0u8, 0, 255, 255];
+        let nothing = [0u8, 0, 0, 0];
+        // Outside the round corners nothing is drawn, not even the border.
+        for (x, y) in [(0, 0), (63, 0), (0, 63), (63, 63), (2, 2)] {
+            assert_eq!(pixel_at(&out, 64, x, y), nothing, "at {x}, {y}");
+        }
+        // The border runs along the edge, the picture begins inside it.
+        for (x, y) in [(32, 0), (32, 2), (0, 32), (63, 32), (32, 63)] {
+            assert_eq!(pixel_at(&out, 64, x, y), red, "at {x}, {y}");
+        }
+        for (x, y) in [(32, 6), (6, 32), (32, 32), (57, 32)] {
+            assert_eq!(pixel_at(&out, 64, x, y), colour, "at {x}, {y}");
+        }
+
+        // On a display of twice the scale both lengths are twice as many pixels.
+        params.scale_percent = 200;
+        let out = ok(renderer.render_to_pixels(&frame, Size::new(128, 128), &params));
+        assert_eq!(pixel_at(&out, 128, 64, 6), red);
+        assert_eq!(pixel_at(&out, 128, 64, 10), colour);
+        assert_eq!(pixel_at(&out, 128, 5, 5), nothing);
+
+        // The bare picture is opaque to its corners.
+        let out = ok(renderer.render_to_pixels(&frame, Size::new(64, 64), &DrawParams::default()));
+        assert_eq!(pixel_at(&out, 64, 0, 0), colour);
+        Ok(())
+    }
+
+    fn magnification_shows_the_chosen_part_exactly(context: &Context) -> Outcome {
+        let size = Size::new(64, 64);
+        let pattern = test_pattern(size, 0);
+        let frame = frame_from(size, &pattern);
+        let mut renderer = Renderer::new(context.gpu.clone());
+        let magnified = |pan_x: i16, pan_y: i16| DrawParams {
+            view: ViewSpec {
+                fit: ContentFit::Stretch,
+                zoom_percent: 200,
+                pan_x,
+                pan_y,
+            },
+            ..DrawParams::default()
+        };
+        // Twice the size in an overlay half as large: one pixel for one.
+        let target = Size::new(32, 32);
+        let middle = ok(renderer.render_to_pixels(&frame, target, &magnified(0, 0)));
+        assert_same_pixels(&middle, &cut(&pattern, size, Rect::new(16, 16, 32, 32)), 32);
+        let corner = ok(renderer.render_to_pixels(&frame, target, &magnified(-1000, -1000)));
+        assert_same_pixels(&corner, &cut(&pattern, size, Rect::new(0, 0, 32, 32)), 32);
+        let other = ok(renderer.render_to_pixels(&frame, target, &magnified(1000, 1000)));
+        assert_same_pixels(&other, &cut(&pattern, size, Rect::new(32, 32, 32, 32)), 32);
         Ok(())
     }
 
