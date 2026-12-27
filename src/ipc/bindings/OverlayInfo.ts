@@ -21,4 +21,9 @@ sourceSize: Size | null,
 /**
  * Why the source was lost. Present exactly when `state` is `sourceLost`.
  */
-lostReason: SessionEndReason | null, };
+lostReason: SessionEndReason | null, 
+/**
+ * The overlay is off the screen because privacy mode is on, not
+ * because the user hid it. It comes back when privacy mode ends.
+ */
+hiddenByPrivacyMode: boolean, };

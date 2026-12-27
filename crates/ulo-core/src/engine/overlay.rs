@@ -10,6 +10,7 @@ use crate::engine::source::{CaptureTarget, MonitorInfo, SensitiveText, SourceInf
 use crate::geometry::{Point, Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::settings::{DEFAULT_OPACITY_PERCENT, Settings};
+use crate::view::ViewSpec;
 
 /// Names one overlay while the app runs. Not kept across restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -29,6 +30,74 @@ pub const FRAME_MAX_SIDE: u32 = 16_384;
 /// Box a new overlay is fitted into when the request does not say where it goes.
 pub const DEFAULT_FRAME_BOX: Size = Size::new(480, 270);
 
+/// Largest [`OverlayStyle::corner_radius`], in logical units.
+pub const CORNER_RADIUS_MAX: u16 = 64;
+/// Largest [`OverlayStyle::border_width`], in logical units.
+pub const BORDER_WIDTH_MAX: u16 = 16;
+
+/// A colour with transparency, not premultiplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    /// 0 is transparent, 255 opaque.
+    pub a: u8,
+}
+
+impl Color {
+    pub const BLACK: Self = Self::rgba(0, 0, 0, 255);
+    pub const WHITE: Self = Self::rgba(255, 255, 255, 255);
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Red, green, blue and alpha from 0 to 1, colour multiplied by alpha:
+    /// the form both systems' compositors blend.
+    pub fn premultiplied(self) -> [f32; 4] {
+        let alpha = f32::from(self.a) / 255.0;
+        [
+            f32::from(self.r) / 255.0 * alpha,
+            f32::from(self.g) / 255.0 * alpha,
+            f32::from(self.b) / 255.0 * alpha,
+            alpha,
+        ]
+    }
+}
+
+/// How an overlay is dressed. The default is the bare picture: square
+/// corners, no border, no shadow. Lengths are logical units, so an overlay
+/// looks the same on monitors of different scales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OverlayStyle {
+    /// 0 to [`CORNER_RADIUS_MAX`]. Never more than half the shorter side.
+    pub corner_radius: u16,
+    /// 0 (no border) to [`BORDER_WIDTH_MAX`], drawn inside the frame.
+    pub border_width: u16,
+    pub border_color: Color,
+    /// A drop shadow around the overlay, drawn by the system.
+    pub shadow: bool,
+    /// Shown where the picture does not cover the overlay, and before the
+    /// first frame arrives.
+    pub background: Color,
+}
+
+impl Default for OverlayStyle {
+    fn default() -> Self {
+        Self {
+            corner_radius: 0,
+            border_width: 0,
+            border_color: Color::WHITE,
+            shadow: false,
+            background: Color::BLACK,
+        }
+    }
+}
+
 /// A value in a request that cannot be used. The messages are shown to the
 /// user and contain no screen content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -47,6 +116,16 @@ pub enum ConfigError {
     CropEmpty,
     #[error("The selected area lies outside the source.")]
     CropOutsideSource,
+    #[error("The corner radius must not be more than {CORNER_RADIUS_MAX}.")]
+    CornerRadiusOutOfRange,
+    #[error("The border must not be wider than {BORDER_WIDTH_MAX}.")]
+    BorderWidthOutOfRange,
+    #[error(
+        "Zoom must be between {} and {} percent.", crate::view::ZOOM_PERCENT.0, crate::view::ZOOM_PERCENT.1
+    )]
+    ZoomOutOfRange,
+    #[error("The view cannot be moved that far.")]
+    PanOutOfRange,
 }
 
 /// What an overlay shows, described well enough to find it again later.
@@ -136,6 +215,31 @@ pub struct OverlayConfig {
     pub exclude_from_capture: bool,
     /// `false` while the user has hidden the overlay.
     pub visible: bool,
+    /// Corners, border, shadow and background.
+    #[serde(default)]
+    pub style: OverlayStyle,
+    /// Fit, magnification and pan.
+    #[serde(default)]
+    pub view: ViewSpec,
+    /// Resizing the overlay with the pointer keeps its proportions.
+    #[serde(default)]
+    pub aspect_locked: bool,
+    /// Moving or resizing the overlay with the pointer snaps it to monitor
+    /// edges and other overlays.
+    #[serde(default = "yes")]
+    pub snap: bool,
+    /// Show the floating controls while the pointer is on the overlay.
+    #[serde(default = "yes")]
+    pub show_controls: bool,
+    /// The overlay shows something private. It is kept out of other
+    /// applications' screen captures where the system can do that, and it
+    /// is hidden while privacy mode is on.
+    #[serde(default)]
+    pub sensitive: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl OverlayConfig {
@@ -147,18 +251,30 @@ impl OverlayConfig {
         }
     }
 
-    /// What the backend is told to show.
-    pub fn surface_spec(&self, frozen: bool) -> SurfaceSpec {
+    /// Whether the overlay is on screen: not hidden by the user, and not
+    /// hidden by privacy mode.
+    pub fn shown(&self, privacy_mode: bool) -> bool {
+        self.visible && !(privacy_mode && self.sensitive)
+    }
+
+    /// What the backend is told to show. `privacy_mode` is whether the app's
+    /// privacy mode is on.
+    pub fn surface_spec(&self, frozen: bool, privacy_mode: bool) -> SurfaceSpec {
         SurfaceSpec {
             frame: self.frame,
             crop: self.crop,
             opacity_percent: self.opacity_percent,
             click_through: self.click_through,
             always_on_top: self.always_on_top,
-            exclude_from_capture: self.exclude_from_capture,
-            visible: self.visible,
+            exclude_from_capture: self.exclude_from_capture || self.sensitive,
+            visible: self.shown(privacy_mode),
             frozen,
             refresh_rate: self.refresh_rate,
+            style: self.style,
+            view: self.view,
+            aspect_locked: self.aspect_locked,
+            snap: self.snap,
+            show_controls: self.show_controls,
         }
     }
 
@@ -203,6 +319,12 @@ impl OverlayConfig {
                 .exclude_from_capture
                 .unwrap_or(defaults.exclude_overlays_from_capture),
             visible: request.visible.unwrap_or(true),
+            style: request.style.unwrap_or_default(),
+            view: request.view.unwrap_or_default(),
+            aspect_locked: request.aspect_locked.unwrap_or(false),
+            snap: request.snap.unwrap_or(true),
+            show_controls: request.show_controls.unwrap_or(true),
+            sensitive: request.sensitive.unwrap_or(false),
         };
         config.validate()?;
         Ok(config)
@@ -263,6 +385,24 @@ impl OverlayConfig {
         if let Some(value) = patch.visible {
             config.visible = value;
         }
+        if let Some(value) = patch.style {
+            config.style = value;
+        }
+        if let Some(value) = patch.view {
+            config.view = value;
+        }
+        if let Some(value) = patch.aspect_locked {
+            config.aspect_locked = value;
+        }
+        if let Some(value) = patch.snap {
+            config.snap = value;
+        }
+        if let Some(value) = patch.show_controls {
+            config.show_controls = value;
+        }
+        if let Some(value) = patch.sensitive {
+            config.sensitive = value;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -284,6 +424,19 @@ impl OverlayConfig {
         }
         if self.crop.is_some_and(Rect::is_empty) {
             return Err(ConfigError::CropEmpty);
+        }
+        if self.style.corner_radius > CORNER_RADIUS_MAX {
+            return Err(ConfigError::CornerRadiusOutOfRange);
+        }
+        if self.style.border_width > BORDER_WIDTH_MAX {
+            return Err(ConfigError::BorderWidthOutOfRange);
+        }
+        let zoom = crate::view::ZOOM_PERCENT;
+        if !(zoom.0..=zoom.1).contains(&self.view.zoom_percent) {
+            return Err(ConfigError::ZoomOutOfRange);
+        }
+        if !self.view.is_valid() {
+            return Err(ConfigError::PanOutOfRange);
         }
         Ok(())
     }
@@ -391,6 +544,18 @@ pub struct CreateOverlay {
     pub exclude_from_capture: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<OverlayStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_controls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
 }
 
 impl CreateOverlay {
@@ -408,6 +573,12 @@ impl CreateOverlay {
             show_cursor: None,
             exclude_from_capture: None,
             visible: None,
+            style: None,
+            view: None,
+            aspect_locked: None,
+            snap: None,
+            show_controls: None,
+            sensitive: None,
         }
     }
 }
@@ -448,6 +619,20 @@ pub struct OverlayPatch {
     /// Freezes the overlay on its current frame, or lets it run again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<bool>,
+    /// The whole style: a patch replaces all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<OverlayStyle>,
+    /// The whole view: a patch replaces all of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snap: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_controls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
 }
 
 /// Tells a field that is present, even as `null`, from one that is missing.
@@ -474,6 +659,9 @@ pub struct OverlayInfo {
     pub source_size: Option<Size>,
     /// Why the source was lost. Present exactly when `state` is `sourceLost`.
     pub lost_reason: Option<SessionEndReason>,
+    /// The overlay is off the screen because privacy mode is on, not
+    /// because the user hid it. It comes back when privacy mode ends.
+    pub hidden_by_privacy_mode: bool,
 }
 
 /// The user settings the engine works with.
