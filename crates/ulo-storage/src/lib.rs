@@ -35,7 +35,7 @@ pub use migrations::LATEST_SCHEMA_VERSION;
 pub use open::Opened;
 pub use overlays::{OverlayList, Overlays, StoredOverlay};
 pub use settings::SettingsStore;
-pub use shortcuts::{ShortcutBinding, Shortcuts};
+pub use shortcuts::{ShortcutBinding, ShortcutWrite, Shortcuts};
 
 /// The `Display` text of this error must not be written to a log: SQLite
 /// puts the database path, which contains the user name, into some messages,

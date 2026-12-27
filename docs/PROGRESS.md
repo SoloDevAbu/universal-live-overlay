@@ -2,6 +2,71 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 7: Shortcuts, tray, emergency recovery, startup (done)
+
+**Delivered**
+- Global shortcuts through the global-shortcut plugin: emergency recovery, hide or show all,
+  new capture, click-through and freeze for the overlay under the pointer, and one optional
+  shortcut per overlay. Commands `shortcuts_list`, `shortcut_set`, `shortcut_reset`,
+  `shortcuts_reset_all`, `shortcuts_set_recording`, events `shortcuts:changed` and
+  `shortcuts:recorded`, and the Shortcuts screen on top of them.
+- Final spelling and defaults (see ARCHITECTURE.md, "Shortcuts, tray and startup"):
+  Ctrl+Alt+Shift with Backspace, H, N, T, F.
+- Emergency recovery as one engine-level step, from the shortcut, the tray and the command
+  `overlays_emergency_recover`. It does not need the webview.
+- Tray icon with Open, New capture, Hide or show all, Emergency recovery, Quit.
+- Single-instance guard, launch at startup, start minimized, close to tray, clean quit.
+- Tests: spelling and conflict rules (`ulo-core`), the service against a fake hotkey table,
+  the actions against the fake backend (after emergency no window is visible or
+  click-through, also when the backend fails), IPC tests for every new command, screen tests
+  against a mocked native side.
+
+**Not verified here, for Phases 12 and 13 (real hardware)**
+- The tray icon, the single-instance guard, closing to the tray, and the startup entry were
+  only run through stand-ins in tests; CI has no desktop session to click in. On Linux the
+  real hotkey path was run by hand (a key press shows the hidden window).
+- "Under the pointer" on a Mac with displays of different scaling: the pointer is compared
+  with overlay frames in points, because the pixel rectangles of two such displays can
+  overlap. Unit-tested, never run on such a setup. The backend itself (Phase 4M,
+  `Desktop::to_appkit`) puts a frame whose pixels lie in such an overlap on the primary
+  display; the pointer follows where the window really is. Phase 13 needs a Mac with two
+  differently scaled displays to see whether overlays on the second display land right.
+- Keyboards with AltGr on Windows (Polish, US-International and others): Windows reports
+  AltGr as Ctrl+Alt, so AltGr+Shift+N or T triggers the default shortcut and the letter is
+  not typed. Known and not solved: every Ctrl+Alt combination has this on some layout, and
+  the other modifier sets collide with Windows or with other programs. People on such a
+  layout can change the keys on the Shortcuts screen. Phase 13 should try it on a real
+  AltGr layout and decide whether the defaults need to differ there.
+- Windows keyboard layouts other than US: the layout lookup is unit-tested with made-up
+  layouts; CI only has the US layout. The Shortcuts screen still shows the US name of a key
+  (the key labelled Z on a German keyboard shows as Y); showing the layout's own label is open.
+- Whether Command+Q on macOS passes through `RunEvent::ExitRequested` (overlays closed first)
+  or ends the process directly.
+- macOS has no Insert key and may refuse F21 to F24; such a combination is reported as
+  `shortcutUnavailable` when it is saved.
+
+**For later phases**
+- Phase 6 and later: `emergencyRecover()` in `src/ipc/commands.ts` is there for a button.
+  `ShortcutInfo.status` `unavailable` means another program holds the keys.
+- Phase 6: close to tray, launch at startup and start minimized read the stored settings
+  (`settings_update`), not the Settings screen's local store. Until the screen saves through
+  the commands its switches for them do nothing. `settings_update` now fails with nothing
+  saved when the system refuses the startup entry, so the screen must show that error and
+  put the switch back. "Start minimized" (`startMinimized`, off by default) has no row on the
+  screen yet, and it only applies to a start by the system (`--autostart`), so the text
+  "Starts in the background" under "Open at login" is only true with it on.
+- Phase 8: an overlay's shortcut is tied to its `OverlayId` and is dropped at every start. To
+  keep it across restarts, a restored overlay needs its shortcut stored with its layout or
+  configuration and set again with `ShortcutService::set` after the overlay exists. Restoring a
+  layout at startup must respect `--autostart` the same way the window does.
+- Phase 9: custom global shortcuts are a Pro feature in the pricing table; nothing limits them
+  yet. The emergency shortcut must stay free and changeable.
+- Phase 11: `Job::Quit` is the only clean way to end the process (it closes captures first);
+  an update that restarts the app should go through it.
+- Phase 12: logging has no subscriber yet, so the warnings here go nowhere.
+- Any new tray or shortcut action: add a `ShortcutAction`, handle it in `actions.rs`, never
+  call the engine from the handler.
+
 ## Phase 4W: Windows capture engine (done)
 
 - `ulo_platform_windows::WindowsBackend` implements the Phase 4C contract, and

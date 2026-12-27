@@ -34,6 +34,18 @@ pub trait OverlayService: Send + Sync {
     fn close(&self, id: OverlayId) -> Result<(), CommandError>;
     /// Takes over changed user settings.
     fn apply_settings(&self, settings: &Settings);
+    /// Emergency recovery: turns click-through off for every overlay and
+    /// hides it, in one step that nothing else can interleave with. An
+    /// overlay that cannot be brought into that state is closed, so that
+    /// afterwards no overlay is visible or lets the mouse through, whatever
+    /// went wrong. Returns the overlays that were visible before.
+    fn emergency(&self) -> Vec<OverlayId>;
+    /// Shows or hides the named overlays and announces the result once.
+    /// Overlays that no longer exist are skipped.
+    fn set_visible(&self, ids: &[OverlayId], visible: bool);
+    /// Closes every overlay and stops every capture, without announcing it.
+    /// Called before the process exits, so that captures end cleanly.
+    fn shutdown(&self);
 }
 
 /// The engine and what connects it to the rest of the app.
@@ -110,6 +122,59 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         }
         result.map_err(engine_error)
     }
+
+    /// Runs several changes as one and tells the frontend the new list once,
+    /// if anything is different afterwards.
+    fn batch(&self, work: impl FnOnce(&mut Engine<B>)) {
+        let mut engine = self.engine();
+        let before = engine.overlays();
+        work(&mut engine);
+        let after = engine.overlays();
+        if after != before {
+            (self.notify)(&after);
+        }
+    }
+}
+
+/// Makes one overlay invisible and solid to the mouse, or closes it.
+fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
+    let is_safe = |engine: &Engine<B>| {
+        engine
+            .overlay(id)
+            .map(|overlay| !overlay.config.visible && !overlay.config.click_through)
+            .unwrap_or(true)
+    };
+    if is_safe(engine) {
+        return;
+    }
+    let solid = OverlayPatch {
+        click_through: Some(false),
+        ..Default::default()
+    };
+    let hidden = OverlayPatch {
+        visible: Some(false),
+        ..Default::default()
+    };
+    let both = OverlayPatch {
+        visible: Some(false),
+        ..solid.clone()
+    };
+    // A patch takes effect as a whole or not at all, so when the two changes
+    // fail together each one is still tried on its own.
+    if engine.update_overlay(id, &both).is_err() {
+        for patch in [&solid, &hidden] {
+            if let Err(error) = engine.update_overlay(id, patch) {
+                tracing::error!(overlay = id.0, %error, "emergency recovery could not change an overlay");
+            }
+        }
+    }
+    if !is_safe(engine) {
+        tracing::error!(
+            overlay = id.0,
+            "emergency recovery closes an overlay it could not hide"
+        );
+        let _ = engine.close_overlay(id);
+    }
 }
 
 impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
@@ -147,6 +212,40 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
 
     fn apply_settings(&self, settings: &Settings) {
         self.engine().apply_settings(EngineSettings::from(settings));
+    }
+
+    fn emergency(&self) -> Vec<OverlayId> {
+        let mut were_visible = Vec::new();
+        self.batch(|engine| {
+            for overlay in engine.overlays() {
+                if overlay.config.visible {
+                    were_visible.push(overlay.id);
+                }
+                make_safe(engine, overlay.id);
+            }
+        });
+        were_visible
+    }
+
+    fn set_visible(&self, ids: &[OverlayId], visible: bool) {
+        let patch = OverlayPatch {
+            visible: Some(visible),
+            ..Default::default()
+        };
+        self.batch(|engine| {
+            for id in ids {
+                match engine.update_overlay(*id, &patch) {
+                    Ok(_) | Err(EngineError::NotFound(_)) => {}
+                    Err(error) => {
+                        tracing::warn!(overlay = id.0, %error, "could not show or hide an overlay");
+                    }
+                }
+            }
+        });
+    }
+
+    fn shutdown(&self) {
+        self.engine().close_all();
     }
 }
 
