@@ -1,0 +1,616 @@
+//! The meeting point of one capture and the overlays that show it.
+//!
+//! A [`Hub`] belongs to one capture session. Frames arrive on the capture's
+//! own thread and are drawn from there into every connected overlay that
+//! wants them; the engine's worker threads connect and disconnect overlays
+//! and change what they want. One lock guards both sides, and it is never
+//! held while waiting for another thread.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use ulo_core::engine::{
+    AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, SessionEndReason, SessionId,
+    SessionTuning,
+};
+use ulo_core::{Rect, RefreshRate, Size};
+
+use crate::activity::ActivityGauge;
+use crate::capture::{StreamControl, StreamSettings};
+use crate::desktop::{self, Desktop};
+use crate::frame::{Frame, host_time_now};
+use crate::overlay::OverlayPresenter;
+use crate::renderer::DrawParams;
+
+/// How often a session looks whether its source still exists and how large
+/// it is. Only while samples arrive; a silent capture is not polled.
+const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Time between frames while no overlay wants any. ScreenCaptureKit cannot
+/// pause a stream without ending it, so it is slowed until it costs next to
+/// nothing; the rare frame keeps the picture a returning overlay starts
+/// with reasonably fresh.
+const NO_DEMAND_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a session captures, for the checks a hub makes by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceRef {
+    Display(u32),
+    Window(u32),
+    /// Generated frames. Nothing to check.
+    Synthetic,
+}
+
+/// What one overlay currently wants drawn. Written by the engine's thread
+/// when a description is applied, read by the capture thread for each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct View {
+    pub visible: bool,
+    pub frozen: bool,
+    /// In source pixels.
+    pub crop: Option<Rect>,
+    pub rate: RefreshRate,
+}
+
+impl View {
+    fn wants_frames(&self) -> bool {
+        self.visible && !self.frozen
+    }
+}
+
+pub(crate) type SharedView = Arc<Mutex<View>>;
+pub(crate) type SharedPresenter = Arc<Mutex<OverlayPresenter>>;
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Everything behind these locks is plain state that stays usable after
+    // a panic elsewhere.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Connection {
+    /// Names the surface among the connections of this hub.
+    key: u64,
+    presenter: SharedPresenter,
+    view: SharedView,
+    pacer: FramePacer,
+}
+
+impl Connection {
+    /// Draws `frame` if the overlay wants one now. `forced` skips the pacing,
+    /// for a picture that is shown out of turn: the first after connecting,
+    /// or after the overlay changed.
+    fn draw(&mut self, frame: &Frame, source_size: Size, now: Duration, forced: bool) {
+        let view = *lock(&self.view);
+        if !view.wants_frames() {
+            return;
+        }
+        self.pacer.set_rate(view.rate);
+        if forced {
+            self.pacer.reset();
+        }
+        if !self.pacer.admit(now) {
+            return;
+        }
+        let mut presenter = lock(&self.presenter);
+        presenter.set_params(DrawParams {
+            crop: view
+                .crop
+                .map(|crop| crop_in_frame(crop, source_size, frame.size())),
+        });
+        presenter.present(frame);
+    }
+}
+
+/// A crop in source pixels as pixels of a frame that shows the whole source
+/// at another size (a capture at reduced resolution, or a source that has
+/// just changed size).
+pub(crate) fn crop_in_frame(crop: Rect, source: Size, frame: Size) -> Rect {
+    if source == frame || source.is_empty() {
+        return crop;
+    }
+    let scale = |value: i64, from: u32, to: u32| value * i64::from(to) / i64::from(from);
+    let left = scale(i64::from(crop.x.max(0)), source.width, frame.width);
+    let top = scale(i64::from(crop.y.max(0)), source.height, frame.height);
+    let right = scale(crop.right().max(0), source.width, frame.width);
+    let bottom = scale(crop.bottom().max(0), source.height, frame.height);
+    Rect::new(
+        left as i32,
+        top as i32,
+        (right - left).max(1) as u32,
+        (bottom - top).max(1) as u32,
+    )
+}
+
+/// A size reduced to `percent` of itself, never to nothing.
+pub(crate) fn scaled(size: Size, percent: u8) -> Size {
+    let percent = u64::from(percent.clamp(1, 100));
+    let scale = |side: u32| ((u64::from(side) * percent / 100).max(1)) as u32;
+    Size::new(scale(size.width), scale(size.height))
+}
+
+struct State {
+    /// Set when the session is stopped. Nothing is drawn after that.
+    closed: bool,
+    connections: Vec<Connection>,
+    /// The newest frame, kept so that an overlay joining a still source, or
+    /// one that was just shown or resized, has a picture at once.
+    last_frame: Option<Frame>,
+    source_size: Size,
+    show_cursor: bool,
+    tuning: SessionTuning,
+    adaptive: AdaptiveRate,
+    /// Whether this session currently holds the app's live activity.
+    active: bool,
+    /// The settings the stream was last asked to run with.
+    requested: StreamSettings,
+    control: Option<StreamControl>,
+    last_source_check: Duration,
+}
+
+impl State {
+    fn settings(&self) -> StreamSettings {
+        StreamSettings {
+            frame_size: scaled(self.source_size, self.tuning.resolution_scale_percent),
+            frame_interval: self
+                .tuning
+                .demand
+                .map_or(NO_DEMAND_INTERVAL, RefreshRate::frame_interval),
+            show_cursor: self.show_cursor,
+        }
+    }
+
+    /// Brings the running stream in line with the current tuning and source size.
+    fn reconfigure(&mut self) {
+        let settings = self.settings();
+        if settings == self.requested {
+            return;
+        }
+        self.requested = settings;
+        if let Some(control) = &self.control {
+            control.reconfigure(&settings);
+        }
+    }
+}
+
+/// See the [module documentation](self).
+pub(crate) struct Hub {
+    id: SessionId,
+    source: SourceRef,
+    events: EventSink,
+    gauge: Arc<ActivityGauge>,
+    /// 0 while the capture runs, otherwise why it ended. Separate from the
+    /// lock so that asking never waits for a frame being drawn.
+    ended: AtomicU8,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub")
+            .field("id", &self.id)
+            .field("source", &self.source)
+            .finish_non_exhaustive()
+    }
+}
+
+const fn reason_code(reason: SessionEndReason) -> u8 {
+    match reason {
+        SessionEndReason::SourceClosed => 1,
+        SessionEndReason::StoppedBySystem => 2,
+        SessionEndReason::DeviceLost => 3,
+        SessionEndReason::Failed => 4,
+    }
+}
+
+fn now() -> Duration {
+    Duration::from_secs_f64(host_time_now().max(0.0))
+}
+
+impl Hub {
+    pub(crate) fn new(
+        id: SessionId,
+        source: SourceRef,
+        source_size: Size,
+        show_cursor: bool,
+        tuning: SessionTuning,
+        events: EventSink,
+        gauge: Arc<ActivityGauge>,
+    ) -> Arc<Self> {
+        let mut state = State {
+            closed: false,
+            connections: Vec::new(),
+            last_frame: None,
+            source_size,
+            show_cursor,
+            tuning,
+            adaptive: AdaptiveRate::new(tuning.demand.unwrap_or_default(), tuning.adaptive),
+            active: false,
+            requested: StreamSettings {
+                frame_size: source_size,
+                frame_interval: NO_DEMAND_INTERVAL,
+                show_cursor,
+            },
+            control: None,
+            last_source_check: now(),
+        };
+        state.requested = state.settings();
+        let hub = Arc::new(Self {
+            id,
+            source,
+            events,
+            gauge,
+            ended: AtomicU8::new(0),
+            state: Mutex::new(state),
+        });
+        {
+            let mut state = lock(&hub.state);
+            hub.set_active(&mut state, tuning.demand.is_some());
+        }
+        hub
+    }
+
+    /// The settings the stream has to start with.
+    pub(crate) fn settings(&self) -> StreamSettings {
+        lock(&self.state).settings()
+    }
+
+    /// Gives the hub the means to change the running stream.
+    pub(crate) fn set_control(&self, control: StreamControl) {
+        let mut state = lock(&self.state);
+        if !state.closed {
+            state.control = Some(control);
+        }
+    }
+
+    pub(crate) fn ended(&self) -> Option<SessionEndReason> {
+        match self.ended.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(SessionEndReason::SourceClosed),
+            2 => Some(SessionEndReason::StoppedBySystem),
+            3 => Some(SessionEndReason::DeviceLost),
+            _ => Some(SessionEndReason::Failed),
+        }
+    }
+
+    fn set_active(&self, state: &mut State, active: bool) {
+        if state.active == active {
+            return;
+        }
+        state.active = active;
+        if active {
+            self.gauge.acquire();
+        } else {
+            self.gauge.release();
+        }
+    }
+
+    /// Records the end of the capture and reports it, once.
+    fn end(&self, state: &mut State, reason: SessionEndReason) {
+        if self
+            .ended
+            .compare_exchange(0, reason_code(reason), Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.set_active(state, false);
+        self.events.send(BackendEvent::SessionEnded {
+            session: self.id,
+            reason,
+        });
+    }
+
+    /// A new frame from the capture. Runs on the capture's thread.
+    pub(crate) fn frame(&self, frame: Frame) {
+        let now = Duration::from_secs_f64(frame.host_time().max(0.0));
+        let mut state = lock(&self.state);
+        if state.closed || self.ended().is_some() {
+            return;
+        }
+        state.adaptive.note_change(now);
+        state.last_frame = Some(frame.clone());
+        self.check_source(&mut state, now);
+        if state.tuning.demand.is_none() || self.ended().is_some() {
+            return;
+        }
+        self.set_active(&mut state, true);
+        let source_size = state.source_size;
+        for connection in &mut state.connections {
+            connection.draw(&frame, source_size, now, false);
+        }
+    }
+
+    /// The capture reports that its source has not changed. Runs on the
+    /// capture's thread.
+    pub(crate) fn idle(&self) {
+        let now = now();
+        let mut state = lock(&self.state);
+        if state.closed || self.ended().is_some() {
+            return;
+        }
+        self.check_source(&mut state, now);
+        // A source that has been still for the longest step of the adaptive
+        // slowdown no longer needs the system kept at full attention. The
+        // first new frame takes the activity back.
+        let floor = IDLE_STEPS[IDLE_STEPS.len() - 1].1;
+        if state.active && state.tuning.adaptive && state.adaptive.fps(now) <= floor {
+            self.set_active(&mut state, false);
+        }
+    }
+
+    /// The system ended the capture, with ScreenCaptureKit's error code.
+    pub(crate) fn stopped(&self, code: isize) {
+        let gone = match self.source {
+            SourceRef::Display(id) => !desktop::display_is_active(id),
+            SourceRef::Window(id) => desktop::window_bounds(id).is_none(),
+            SourceRef::Synthetic => false,
+        };
+        let reason = if gone {
+            SessionEndReason::SourceClosed
+        } else {
+            reason_for_stop(code)
+        };
+        let mut state = lock(&self.state);
+        if !state.closed {
+            self.end(&mut state, reason);
+        }
+    }
+
+    /// Looks, at most every [`SOURCE_CHECK_INTERVAL`], whether the source
+    /// still exists and whether its size changed.
+    fn check_source(&self, state: &mut State, now: Duration) {
+        if now.saturating_sub(state.last_source_check) < SOURCE_CHECK_INTERVAL {
+            return;
+        }
+        state.last_source_check = now;
+        let size = match self.source {
+            SourceRef::Synthetic => return,
+            SourceRef::Display(id) => {
+                if !desktop::display_is_active(id) {
+                    return self.end(state, SessionEndReason::SourceClosed);
+                }
+                Desktop::current().display(id).map(|d| d.pixel_size())
+            }
+            SourceRef::Window(id) => {
+                let Some(bounds) = desktop::window_bounds(id) else {
+                    return self.end(state, SessionEndReason::SourceClosed);
+                };
+                let scale = Desktop::current().scale_at(bounds);
+                Some(Size::new(
+                    (bounds.width * scale).round().max(0.0) as u32,
+                    (bounds.height * scale).round().max(0.0) as u32,
+                ))
+            }
+        };
+        let Some(size) = size.filter(|size| !size.is_empty()) else {
+            return;
+        };
+        if size != state.source_size {
+            state.source_size = size;
+            state.reconfigure();
+            self.events.send(BackendEvent::SourceResized {
+                session: self.id,
+                size,
+            });
+        }
+    }
+
+    /// Takes a new demand from the engine.
+    pub(crate) fn tune(&self, tuning: SessionTuning) {
+        let mut state = lock(&self.state);
+        if state.closed || self.ended().is_some() {
+            return;
+        }
+        let returning = state.tuning.demand.is_none() && tuning.demand.is_some();
+        state.tuning = tuning;
+        state
+            .adaptive
+            .configure(tuning.demand.unwrap_or_default(), tuning.adaptive);
+        if returning {
+            // Whatever stillness was measured while nobody watched is over.
+            state.adaptive.note_change(now());
+        }
+        self.set_active(&mut state, tuning.demand.is_some());
+        state.reconfigure();
+    }
+
+    /// Starts showing this session in an overlay, with the newest frame at once.
+    pub(crate) fn attach(&self, key: u64, presenter: SharedPresenter, view: SharedView) {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        state.connections.retain(|connection| connection.key != key);
+        let rate = lock(&view).rate;
+        let mut connection = Connection {
+            key,
+            presenter,
+            view,
+            pacer: FramePacer::new(rate),
+        };
+        if let Some(frame) = state.last_frame.clone() {
+            connection.draw(&frame, state.source_size, now(), true);
+        }
+        state.connections.push(connection);
+    }
+
+    /// Stops showing this session in an overlay. It keeps its last frame.
+    pub(crate) fn detach(&self, key: u64) {
+        lock(&self.state)
+            .connections
+            .retain(|connection| connection.key != key);
+    }
+
+    /// Draws the newest frame into one overlay again, after its description
+    /// changed in a way the next frame alone would show too late or, with a
+    /// still source, never.
+    pub(crate) fn refresh(&self, key: u64) {
+        let mut state = lock(&self.state);
+        if state.closed || self.ended().is_some() {
+            return;
+        }
+        let Some(frame) = state.last_frame.clone() else {
+            return;
+        };
+        let source_size = state.source_size;
+        if let Some(connection) = state.connections.iter_mut().find(|c| c.key == key) {
+            connection.draw(&frame, source_size, now(), true);
+        }
+    }
+
+    /// Ends the hub's work for good: nothing is drawn any more, every
+    /// overlay is let go with its last frame, and the stream and the kept
+    /// frame are released.
+    pub(crate) fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.connections.clear();
+        state.last_frame = None;
+        state.control = None;
+        self.set_active(&mut state, false);
+    }
+
+    #[cfg(test)]
+    fn connection_count(&self) -> usize {
+        lock(&self.state).connections.len()
+    }
+}
+
+/// What ScreenCaptureKit's error code says about why a stream stopped.
+fn reason_for_stop(code: isize) -> SessionEndReason {
+    match code {
+        // No window list, no display list, no capture source.
+        -3815..=-3813 => SessionEndReason::SourceClosed,
+        // Declined by the user, stopped by the user, stopped by the system.
+        -3801 | -3817 | -3821 => SessionEndReason::StoppedBySystem,
+        _ => SessionEndReason::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn tuning(demand: Option<RefreshRate>) -> SessionTuning {
+        SessionTuning {
+            demand,
+            adaptive: true,
+            resolution_scale_percent: 100,
+        }
+    }
+
+    fn hub(
+        demand: Option<RefreshRate>,
+    ) -> (Arc<Hub>, Arc<ActivityGauge>, mpsc::Receiver<BackendEvent>) {
+        let (sender, receiver) = mpsc::channel();
+        let gauge = Arc::new(ActivityGauge::default());
+        let hub = Hub::new(
+            SessionId(7),
+            SourceRef::Synthetic,
+            Size::new(1920, 1080),
+            true,
+            tuning(demand),
+            EventSink::new(move |event| {
+                let _ = sender.send(event);
+            }),
+            gauge.clone(),
+        );
+        (hub, gauge, receiver)
+    }
+
+    #[test]
+    fn a_crop_follows_the_frame_size() {
+        let source = Size::new(1920, 1080);
+        let crop = Rect::new(960, 540, 960, 540);
+        assert_eq!(crop_in_frame(crop, source, source), crop);
+        assert_eq!(
+            crop_in_frame(crop, source, Size::new(960, 540)),
+            Rect::new(480, 270, 480, 270)
+        );
+        // Never empty, whatever the rounding.
+        assert_eq!(
+            crop_in_frame(Rect::new(0, 0, 1, 1), source, Size::new(480, 270)),
+            Rect::new(0, 0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_reduced_resolution_is_never_empty() {
+        assert_eq!(scaled(Size::new(1920, 1080), 50), Size::new(960, 540));
+        assert_eq!(scaled(Size::new(1920, 1080), 100), Size::new(1920, 1080));
+        assert_eq!(scaled(Size::new(2, 2), 25), Size::new(1, 1));
+        assert_eq!(scaled(Size::new(100, 100), 0), Size::new(1, 1));
+    }
+
+    #[test]
+    fn the_stream_follows_demand_and_resolution() {
+        let (hub, _, _) = hub(Some(RefreshRate::Fps60));
+        assert_eq!(
+            hub.settings(),
+            StreamSettings {
+                frame_size: Size::new(1920, 1080),
+                frame_interval: RefreshRate::Fps60.frame_interval(),
+                show_cursor: true,
+            }
+        );
+        hub.tune(SessionTuning {
+            demand: None,
+            adaptive: true,
+            resolution_scale_percent: 50,
+        });
+        assert_eq!(
+            hub.settings(),
+            StreamSettings {
+                frame_size: Size::new(960, 540),
+                frame_interval: NO_DEMAND_INTERVAL,
+                show_cursor: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_live_activity_is_held_only_while_there_is_demand() {
+        let (hub, gauge, _) = hub(None);
+        assert!(!gauge.held());
+        hub.tune(tuning(Some(RefreshRate::Fps30)));
+        assert!(gauge.held());
+        hub.tune(tuning(None));
+        assert!(!gauge.held());
+        hub.tune(tuning(Some(RefreshRate::Fps30)));
+        hub.close();
+        assert!(!gauge.held());
+        // A closed hub takes nothing back.
+        hub.tune(tuning(Some(RefreshRate::Fps30)));
+        assert!(!gauge.held());
+    }
+
+    #[test]
+    fn the_end_is_reported_once_and_answers_at_once() {
+        let (hub, gauge, events) = hub(Some(RefreshRate::Fps30));
+        assert_eq!(hub.ended(), None);
+        hub.stopped(-3817);
+        hub.stopped(-3815);
+        assert_eq!(hub.ended(), Some(SessionEndReason::StoppedBySystem));
+        assert!(!gauge.held());
+        assert_eq!(
+            events.try_recv(),
+            Ok(BackendEvent::SessionEnded {
+                session: SessionId(7),
+                reason: SessionEndReason::StoppedBySystem,
+            })
+        );
+        assert!(events.try_recv().is_err());
+        assert_eq!(hub.connection_count(), 0);
+    }
+
+    #[test]
+    fn stop_codes_are_told_apart() {
+        assert_eq!(reason_for_stop(-3815), SessionEndReason::SourceClosed);
+        assert_eq!(reason_for_stop(-3801), SessionEndReason::StoppedBySystem);
+        assert_eq!(reason_for_stop(-3821), SessionEndReason::StoppedBySystem);
+        assert_eq!(reason_for_stop(-3811), SessionEndReason::Failed);
+    }
+}

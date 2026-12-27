@@ -33,8 +33,10 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 use ulo_core::Size;
+use ulo_core::engine::SensitiveText;
 
 use crate::MacError;
+use crate::desktop::PointRect;
 use crate::frame::{Frame, PIXEL_FORMAT_BGRA, Surface, host_time_now};
 
 /// How long to wait for ScreenCaptureKit to answer an asynchronous request.
@@ -73,6 +75,23 @@ pub struct WindowInfo {
     pub on_screen: bool,
     /// 0 for normal application windows.
     pub layer: isize,
+}
+
+/// A window with everything the source list shows about it. The title and
+/// the application's name and identifier are personal data: they travel as
+/// [`SensitiveText`] and are never logged.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WindowDetails {
+    pub id: u32,
+    pub process_id: Option<i32>,
+    /// Position and size in global points (origin at the top-left corner of
+    /// the primary display).
+    pub frame: PointRect,
+    pub on_screen: bool,
+    pub layer: isize,
+    pub title: SensitiveText,
+    pub app_name: SensitiveText,
+    pub app_key: SensitiveText,
 }
 
 /// A snapshot of what can be captured right now.
@@ -156,6 +175,38 @@ impl ShareableContent {
         }
     }
 
+    /// Every window with its title and application, topmost first as the
+    /// system lists them.
+    pub(crate) fn window_details(&self) -> Vec<WindowDetails> {
+        // SAFETY: plain property reads on immutable objects.
+        unsafe {
+            self.inner
+                .windows()
+                .iter()
+                .map(|window| {
+                    let application = window.owningApplication();
+                    let text = |value: Option<Retained<NSString>>| {
+                        SensitiveText::new(value.map(|v| v.to_string()).unwrap_or_default())
+                    };
+                    WindowDetails {
+                        id: window.windowID(),
+                        process_id: application.as_ref().map(|app| app.processID()),
+                        frame: PointRect::from(window.frame()),
+                        on_screen: window.isOnScreen(),
+                        layer: window.windowLayer(),
+                        title: text(window.title()),
+                        app_name: text(application.as_ref().map(|app| app.applicationName())),
+                        app_key: text(application.as_ref().map(|app| app.bundleIdentifier())),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    pub(crate) fn has_display(&self, id: u32) -> bool {
+        self.display(id).is_some()
+    }
+
     fn display(&self, id: u32) -> Option<Retained<SCDisplay>> {
         // SAFETY: plain property reads on immutable objects.
         unsafe {
@@ -214,8 +265,42 @@ pub struct CaptureConfig {
 
 type Sink = Box<dyn FnMut(Frame) + Send>;
 
+/// What a capture reports besides frames. Both run on ScreenCaptureKit's
+/// threads and must not block.
+#[derive(Default)]
+pub(crate) struct StreamEvents {
+    /// The source did not change since the last frame, so there is no new
+    /// picture. Arrives at most as often as frames would.
+    pub idle: Option<Box<dyn FnMut() + Send>>,
+    /// The system ended the capture. The argument is ScreenCaptureKit's
+    /// error code, which names no window or application.
+    pub stopped: Option<Box<dyn Fn(isize) + Send + Sync>>,
+}
+
+/// The settings of a stream that can change while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamSettings {
+    /// Size of the delivered frames in pixels.
+    pub frame_size: Size,
+    /// Shortest time between two frames.
+    pub frame_interval: Duration,
+    pub show_cursor: bool,
+}
+
+impl From<&CaptureConfig> for StreamSettings {
+    fn from(config: &CaptureConfig) -> Self {
+        Self {
+            frame_size: config.frame_size,
+            frame_interval: Duration::from_secs(1) / config.frames_per_second.max(1),
+            show_cursor: config.show_cursor,
+        }
+    }
+}
+
 struct OutputState {
     sink: Mutex<Sink>,
+    idle: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    stopped: Option<Box<dyn Fn(isize) + Send + Sync>>,
     sequence: AtomicU64,
     stopped_by_system: AtomicBool,
 }
@@ -243,7 +328,18 @@ define_class!(
             }
             // Only complete frames carry new content. Idle, blank, suspended
             // and start or stop markers are not pictures to show.
-            if frame_status(sample_buffer).is_some_and(|status| status != SCFrameStatus::Complete) {
+            let status = frame_status(sample_buffer);
+            if status.is_some_and(|status| status != SCFrameStatus::Complete) {
+                if status == Some(SCFrameStatus::Idle) {
+                    let mut idle = self
+                        .ivars()
+                        .idle
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(idle) = idle.as_mut() {
+                        idle();
+                    }
+                }
                 return;
             }
             // SAFETY: the sample buffer is valid for the duration of the call.
@@ -277,14 +373,19 @@ define_class!(
                 code = error.code(),
                 "capture stream stopped by the system"
             );
+            if let Some(stopped) = &self.ivars().stopped {
+                stopped(error.code());
+            }
         }
     }
 );
 
 impl StreamOutput {
-    fn new(sink: Sink) -> Retained<Self> {
+    fn new(sink: Sink, events: StreamEvents) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputState {
             sink: Mutex::new(sink),
+            idle: Mutex::new(events.idle),
+            stopped: events.stopped,
             sequence: AtomicU64::new(0),
             stopped_by_system: AtomicBool::new(false),
         });
@@ -338,31 +439,36 @@ impl CaptureSession {
         config: &CaptureConfig,
         sink: impl FnMut(Frame) + Send + 'static,
     ) -> Result<Self, MacError> {
-        if config.frame_size.is_empty() || config.frames_per_second == 0 {
+        if config.frames_per_second == 0 {
             return Err(MacError::EmptySize);
         }
-        let filter = content_filter(content, target, config)?;
+        Self::start_with_events(
+            content,
+            target,
+            &StreamSettings::from(config),
+            config.exclude_own_windows,
+            sink,
+            StreamEvents::default(),
+        )
+    }
 
-        // SAFETY: plain setters on a configuration object we own.
-        let configuration = unsafe {
-            let configuration = SCStreamConfiguration::new();
-            configuration.setWidth(config.frame_size.width as usize);
-            configuration.setHeight(config.frame_size.height as usize);
-            configuration.setPixelFormat(PIXEL_FORMAT_BGRA);
-            configuration.setMinimumFrameInterval(CMTime {
-                value: 1,
-                timescale: config.frames_per_second as i32,
-                flags: objc2_core_media::CMTimeFlags::Valid,
-                epoch: 0,
-            });
-            configuration.setShowsCursor(config.show_cursor);
-            // The smallest pool that still lets one frame be on screen while
-            // the next is drawn and a third is captured.
-            configuration.setQueueDepth(3);
-            configuration
-        };
+    /// Like [`CaptureSession::start`], and also reports idle samples and the
+    /// end of the capture.
+    pub(crate) fn start_with_events(
+        content: &ShareableContent,
+        target: CaptureTarget,
+        settings: &StreamSettings,
+        exclude_own_windows: bool,
+        sink: impl FnMut(Frame) + Send + 'static,
+        events: StreamEvents,
+    ) -> Result<Self, MacError> {
+        if settings.frame_size.is_empty() || settings.frame_interval.is_zero() {
+            return Err(MacError::EmptySize);
+        }
+        let filter = content_filter(content, target, exclude_own_windows)?;
+        let configuration = stream_configuration(settings);
 
-        let output = StreamOutput::new(Box::new(sink));
+        let output = StreamOutput::new(Box::new(sink), events);
         // Frames are drawn on this queue, so it runs at the scheduling class
         // of work the user is watching, not as background work.
         let interactive = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
@@ -414,6 +520,13 @@ impl CaptureSession {
         }
         session.running = true;
         Ok(session)
+    }
+
+    /// A handle that changes the stream's settings while it runs.
+    pub(crate) fn control(&self) -> StreamControl {
+        StreamControl {
+            stream: self.stream.clone(),
+        }
     }
 
     /// Frames delivered so far.
@@ -477,10 +590,75 @@ impl Drop for CaptureSession {
     }
 }
 
+fn stream_configuration(settings: &StreamSettings) -> Retained<SCStreamConfiguration> {
+    // SAFETY: plain setters on a configuration object we own.
+    unsafe {
+        let configuration = SCStreamConfiguration::new();
+        configuration.setWidth(settings.frame_size.width as usize);
+        configuration.setHeight(settings.frame_size.height as usize);
+        configuration.setPixelFormat(PIXEL_FORMAT_BGRA);
+        configuration.setMinimumFrameInterval(CMTime {
+            value: i64::try_from(settings.frame_interval.as_micros()).unwrap_or(i64::MAX),
+            timescale: 1_000_000,
+            flags: objc2_core_media::CMTimeFlags::Valid,
+            epoch: 0,
+        });
+        configuration.setShowsCursor(settings.show_cursor);
+        // The source always fills the frame, whatever size was asked for: a
+        // capture at reduced resolution, or a window that has just been
+        // resized, is scaled instead of being padded.
+        configuration.setScalesToFit(true);
+        // A window is captured without the shadow the system draws around it.
+        configuration.setIgnoreShadowsSingleWindow(true);
+        // One frame on screen, one being drawn, one being captured, and the
+        // one the session keeps to show a still source to a new overlay.
+        configuration.setQueueDepth(4);
+        configuration
+    }
+}
+
+/// Changes the settings of a running capture from any thread.
+pub(crate) struct StreamControl {
+    stream: Retained<SCStream>,
+}
+
+// SAFETY: SCStream's methods may be called from any thread.
+unsafe impl Send for StreamControl {}
+// SAFETY: see above.
+unsafe impl Sync for StreamControl {}
+
+impl StreamControl {
+    /// Asks the stream to continue with new settings. Does not wait: the
+    /// stream switches over within a few frames. A stream that has ended
+    /// ignores the request.
+    pub(crate) fn reconfigure(&self, settings: &StreamSettings) {
+        if settings.frame_size.is_empty() || settings.frame_interval.is_zero() {
+            return;
+        }
+        let configuration = stream_configuration(settings);
+        let handler = RcBlock::new(|error: *mut NSError| {
+            // SAFETY: null or a valid error for the duration of the call.
+            if let Some(error) = unsafe { error.as_ref() } {
+                tracing::debug!(
+                    domain = %error.domain(),
+                    code = error.code(),
+                    "capture settings were not applied"
+                );
+            }
+        });
+        // SAFETY: the configuration is valid and the block is copied by
+        // ScreenCaptureKit.
+        unsafe {
+            self.stream
+                .updateConfiguration_completionHandler(&configuration, Some(&handler));
+        }
+    }
+}
+
 fn content_filter(
     content: &ShareableContent,
     target: CaptureTarget,
-    config: &CaptureConfig,
+    exclude_own_windows: bool,
 ) -> Result<Retained<SCContentFilter>, MacError> {
     match target {
         CaptureTarget::Window(id) => {
@@ -492,8 +670,7 @@ fn content_filter(
         }
         CaptureTarget::Display(id) => {
             let display = content.display(id).ok_or(MacError::SourceUnavailable)?;
-            let own_application = config
-                .exclude_own_windows
+            let own_application = exclude_own_windows
                 .then(|| content.current_application())
                 .flatten();
             let no_windows = NSArray::<SCWindow>::new();
