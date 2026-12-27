@@ -11,14 +11,17 @@ use ulo_bench::metrics::{
 use ulo_bench::process::ProcessSample;
 use ulo_bench::report::{Report, ScenarioResult, SourceKind};
 use ulo_bench::stats::{Samples, bytes_to_mb};
-use ulo_core::Size;
+use ulo_core::engine::{
+    CaptureTarget as EngineTarget, CreateOverlay, Engine, EngineSettings, EventSink, OverlayId,
+};
+use ulo_core::{Rect, RefreshRate, Size};
 use ulo_platform_macos::capture::{
     self, CaptureConfig, CaptureSession, CaptureTarget, ShareableContent,
 };
 use ulo_platform_macos::synthetic::SyntheticSource;
 use ulo_platform_macos::{
-    GpuContext, LiveActivity, MainThreadMarker, OverlayOptions, OverlayPanel, OverlayPresenter,
-    StatsSnapshot, standalone,
+    GpuContext, LiveActivity, MacBackend, MacBackendOptions, MainThreadMarker, OverlayOptions,
+    OverlayPanel, OverlayPresenter, PresenterStats, StatsSnapshot, standalone,
 };
 
 pub const PLATFORM: &str = "macos-arm64";
@@ -63,6 +66,20 @@ fn run_scenarios() -> Result<Report, String> {
     }
     report.scenarios.push(bench.frozen_overlay()?);
     report.scenarios.push(bench.session_churn()?);
+    // The same path as the application takes: the capture engine on the
+    // macOS backend, one shared capture, 1, 4 and 8 overlays.
+    for (name, overlays) in [
+        ("engine_720p_30_x1", 1),
+        ("engine_720p_30_x4", 4),
+        ("engine_720p_30_x8", 8),
+    ] {
+        let (scenario, note) = bench.engine_overlays(name, overlays, Duration::from_secs(3))?;
+        report.scenarios.push(scenario);
+        report.notes.extend(note);
+    }
+    let (scenario, note) = bench.engine_churn()?;
+    report.scenarios.push(scenario);
+    report.notes.push(note);
 
     if capture::has_permission() {
         let (scenario, note) = bench.display_capture(Duration::from_secs(5))?;
@@ -166,7 +183,7 @@ impl Bench {
         let mut scenario = ScenarioResult::new(name, SourceKind::Synthetic);
         (scenario.width, scenario.height) = (size.width, size.height);
         (scenario.target_fps, scenario.overlays) = (fps, overlays);
-        let note = self.measure(&mut scenario, &panels, duration)?;
+        let note = self.measure(&mut scenario, &stats_of(&panels), duration)?;
         source.stop();
         Ok((scenario, note))
     }
@@ -209,27 +226,28 @@ impl Bench {
         let mut scenario = ScenarioResult::new("display_capture_60", SourceKind::Display);
         (scenario.width, scenario.height) = (display.size.width, display.size.height);
         (scenario.target_fps, scenario.overlays) = (60, 1);
-        let note = self.measure(&mut scenario, &panels[1..], duration)?;
+        let note = self.measure(&mut scenario, &stats_of(&panels[1..]), duration)?;
         session.stop().map_err(|e| e.to_string())?;
         animation_source.stop();
         Ok((scenario, note))
     }
 
-    /// Measures the overlays in `panels` for `duration` while their source runs.
+    /// Measures the overlays with these statistics for `duration` while
+    /// their source runs.
     fn measure(
         &self,
         scenario: &mut ScenarioResult,
-        panels: &[OverlayPanel],
+        panels: &[Arc<PresenterStats>],
         duration: Duration,
     ) -> Result<Option<String>, String> {
         standalone::pump(self.mtm, WARM_UP);
-        for panel in panels {
-            panel.stats().reset();
+        for stats in panels {
+            stats.reset();
         }
         let before = self.sample()?;
         standalone::pump(self.mtm, duration);
         let after = self.sample()?;
-        let snapshots: Vec<StatsSnapshot> = panels.iter().map(|p| p.stats().snapshot()).collect();
+        let snapshots: Vec<StatsSnapshot> = panels.iter().map(|stats| stats.snapshot()).collect();
 
         let seconds = after.taken_at.duration_since(before.taken_at).as_secs_f64();
         let presented: u64 = snapshots.iter().map(|s| s.presented).sum();
@@ -287,6 +305,174 @@ impl Bench {
         }))
     }
 
+    /// An engine on the macOS backend, fed with generated frames, which a
+    /// hosted machine can produce without a changing screen.
+    fn engine(&self, source: Size) -> Engine<MacBackend> {
+        let backend = MacBackend::with_options(
+            EventSink::discard(),
+            MacBackendOptions {
+                synthetic_frames: Some(source),
+                ..MacBackendOptions::default()
+            },
+        );
+        Engine::new(
+            backend,
+            EngineSettings {
+                default_refresh_rate: RefreshRate::Fps30,
+                default_opacity_percent: 100,
+                adaptive_refresh: true,
+                resolution_scale_percent: 100,
+                exclude_overlays_from_capture: false,
+            },
+        )
+    }
+
+    /// Calls the engine from a worker thread while this thread serves
+    /// AppKit, which is how the application calls it.
+    fn call<R: Send>(
+        &self,
+        engine: &mut Engine<MacBackend>,
+        work: impl FnOnce(&mut Engine<MacBackend>) -> R + Send,
+    ) -> Result<R, String> {
+        let mtm = self.mtm;
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || work(engine));
+            while !worker.is_finished() {
+                standalone::pump(mtm, Duration::from_millis(2));
+            }
+            worker
+                .join()
+                .map_err(|_| "an engine call panicked".to_owned())
+        })
+    }
+
+    fn primary_monitor(&self, engine: &mut Engine<MacBackend>) -> Result<EngineTarget, String> {
+        let sources = self
+            .call(engine, |engine| engine.list_sources())?
+            .map_err(|e| e.to_string())?;
+        sources
+            .monitors
+            .iter()
+            .find(|monitor| monitor.primary)
+            .map(|monitor| EngineTarget::monitor(monitor.id))
+            .ok_or_else(|| "no monitor to place overlays on".to_owned())
+    }
+
+    fn create_overlay(
+        &self,
+        engine: &mut Engine<MacBackend>,
+        target: EngineTarget,
+        frame: Rect,
+    ) -> Result<OverlayId, String> {
+        let request = CreateOverlay {
+            frame: Some(frame),
+            refresh_rate: Some(RefreshRate::Fps30),
+            ..CreateOverlay::of(target)
+        };
+        self.call(engine, |engine| engine.create_overlay(&request))?
+            .map(|overlay| overlay.id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// `overlays` overlays of one 720p source at 30 FPS, created through the
+    /// engine: one capture session, each overlay paced on its own.
+    fn engine_overlays(
+        &self,
+        name: &str,
+        overlays: u32,
+        duration: Duration,
+    ) -> Result<(ScenarioResult, Option<String>), String> {
+        let source = Size::new(1280, 720);
+        let mut engine = self.engine(source);
+        let target = self.primary_monitor(&mut engine)?;
+        for index in 0..overlays {
+            let frame = Rect::new(
+                40 + (index as i32 % 4) * 340,
+                80 + (index as i32 / 4) * 200,
+                320,
+                180,
+            );
+            self.create_overlay(&mut engine, target, frame)?;
+        }
+        if engine.stats().sessions != 1 {
+            return Err(format!(
+                "{name}: {} capture sessions for one source",
+                engine.stats().sessions
+            ));
+        }
+        let stats: Vec<Arc<PresenterStats>> = engine
+            .backend()
+            .surface_stats()
+            .into_iter()
+            .map(|(_, stats)| stats)
+            .collect();
+
+        let mut scenario = ScenarioResult::new(name, SourceKind::Synthetic);
+        (scenario.width, scenario.height) = (source.width, source.height);
+        (scenario.target_fps, scenario.overlays) = (30, overlays);
+        let note = self.measure(&mut scenario, &stats, duration)?;
+        self.call(&mut engine, |engine| engine.close_all())?;
+        Ok((scenario, note))
+    }
+
+    /// Opens and closes 100 overlays through the engine and reports what
+    /// memory is left behind. The backend reuses closed overlay windows, so
+    /// unlike `session_churn_100`, which destroys every window, this must
+    /// not grow: it is the measure of whether pooling contains the leak of
+    /// docs/PROGRESS.md (Phase 1M). Sizes alternate, so a reused window
+    /// also changes its drawable size every time.
+    fn engine_churn(&self) -> Result<(ScenarioResult, String), String> {
+        const OVERLAYS: u32 = 100;
+        let mut engine = self.engine(Size::new(320, 180));
+        let target = self.primary_monitor(&mut engine)?;
+        let mut round = 0u32;
+        let mut cycle = |engine: &mut Engine<MacBackend>| -> Result<(), String> {
+            round += 1;
+            let (width, height) = if round.is_multiple_of(2) {
+                (480, 270)
+            } else {
+                (320, 180)
+            };
+            let id = self.create_overlay(engine, target, Rect::new(40, 80, width, height))?;
+            standalone::pump(self.mtm, Duration::from_millis(30));
+            self.call(engine, |engine| engine.close_overlay(id))?
+                .map_err(|e| e.to_string())?;
+            standalone::pump(self.mtm, Duration::from_millis(5));
+            Ok(())
+        };
+        let settle = || -> Result<(f64, f64), String> {
+            let mut lowest = f64::MAX;
+            for _ in 0..12 {
+                standalone::pump(self.mtm, Duration::from_millis(500));
+                lowest = lowest.min(bytes_to_mb(self.sample()?.memory_bytes));
+            }
+            Ok((lowest, bytes_to_mb(self.gpu.allocated_bytes())))
+        };
+        for _ in 0..40 {
+            cycle(&mut engine)?;
+        }
+        let (memory_before, gpu_before) = settle()?;
+        let started = std::time::Instant::now();
+        for _ in 0..OVERLAYS {
+            cycle(&mut engine)?;
+        }
+        let elapsed = started.elapsed();
+        let (memory_after, gpu_after) = settle()?;
+        let diagnostics = engine.backend().diagnostics();
+
+        let mut scenario = ScenarioResult::new("engine_churn_100", SourceKind::Synthetic);
+        (scenario.width, scenario.height) = (320, 180);
+        scenario.overlays = OVERLAYS;
+        scenario.duration_ms = elapsed.as_millis() as u64;
+        scenario.set(&MEMORY_GROWTH_MB, memory_after - memory_before);
+        scenario.set(&GPU_MEMORY_GROWTH_MB, gpu_after - gpu_before);
+        let note = format!(
+            "engine_churn_100: {} overlay windows created, {} reused from the pool, {} destroyed",
+            diagnostics.panels_created, diagnostics.panels_reused, diagnostics.panels_destroyed
+        );
+        Ok((scenario, note))
+    }
+
     /// Creates and destroys 100 overlay sessions and reports what memory is
     /// left behind. A leak of any session resource shows up as growth.
     fn session_churn(&self) -> Result<ScenarioResult, String> {
@@ -337,4 +523,8 @@ impl Bench {
         scenario.set(&GPU_MEMORY_GROWTH_MB, gpu_after - gpu_before);
         Ok(scenario)
     }
+}
+
+fn stats_of(panels: &[OverlayPanel]) -> Vec<Arc<PresenterStats>> {
+    panels.iter().map(|panel| panel.stats().clone()).collect()
 }

@@ -12,13 +12,21 @@
 //!    ▼
 //! CAMetalLayer inside a borderless NSPanel
 //! ```
+//!
+//! [`MacBackend`] puts this path behind the capture engine's platform
+//! contract (`ulo_core::engine`): it shares one capture between the overlays
+//! of a source, paces each overlay, and reuses overlay windows.
 #![cfg(target_os = "macos")]
 
 mod activity;
+mod backend;
 pub mod capture;
+mod desktop;
 mod error;
 mod frame;
 mod gpu;
+mod hub;
+mod main_thread;
 mod overlay;
 mod renderer;
 pub mod standalone;
@@ -26,6 +34,7 @@ mod stats;
 pub mod synthetic;
 
 pub use activity::LiveActivity;
+pub use backend::{BackendDiagnostics, MacBackend, MacBackendOptions, MacSession, MacSurface};
 pub use error::MacError;
 pub use frame::{Frame, Surface, host_time_now};
 pub use gpu::GpuContext;

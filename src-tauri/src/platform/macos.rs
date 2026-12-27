@@ -1,11 +1,12 @@
-//! macOS. Phase 4M replaces `UnavailableBackend` with the real backend, which
-//! reports `capture_supported` from `ulo_platform_macos::is_capture_supported()`, built
-//! on `ulo_platform_macos`.
+//! macOS: ScreenCaptureKit capture and Metal overlay panels, from
+//! `ulo_platform_macos`.
 
-use ulo_core::engine::{EventSink, UnavailableBackend};
+use ulo_core::engine::EventSink;
 
-pub type Backend = UnavailableBackend;
+pub type Backend = ulo_platform_macos::MacBackend;
 
-pub fn create_backend(_events: EventSink) -> Backend {
-    UnavailableBackend
+/// Builds the backend. It touches neither the screen nor the GPU until the
+/// first overlay is created, and asks for no permission by itself.
+pub fn create_backend(events: EventSink) -> Backend {
+    Backend::new(events)
 }
