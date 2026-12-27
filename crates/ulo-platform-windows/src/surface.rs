@@ -2,9 +2,14 @@
 
 use std::ffi::c_void;
 
+use ulo_core::controls::ControlImage;
+use ulo_core::engine::OverlayStyle;
+use ulo_core::view::{ContentFit, ViewSpec};
+use ulo_core::{Rect, Size};
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIEWPORT, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
@@ -17,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain2,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain1, IDXGISwapChain2,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
@@ -26,7 +31,7 @@ use windows_numerics::Matrix3x2;
 use crate::error::{Context, PlatformError, Result, classify};
 use crate::event::OwnedHandle;
 use crate::frame::{Frame, PixelSize};
-use crate::gpu::{GpuDevice, created};
+use crate::gpu::{DRAW_CONSTANTS, GpuDevice, created};
 
 /// Which part of a frame's content to show, in source pixels from the
 /// content's top-left corner.
@@ -40,6 +45,39 @@ pub struct SourceCrop {
     pub width: u32,
     /// Height.
     pub height: u32,
+}
+
+/// How a frame is laid out and dressed on the surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawLook {
+    /// Fit, magnification and pan.
+    pub view: ViewSpec,
+    /// Corners, border and background. Lengths are logical units.
+    pub style: OverlayStyle,
+    /// Scale of the monitor the surface is on: pixels per 100 logical units.
+    pub scale_percent: u32,
+}
+
+impl DrawLook {
+    /// The bare picture, stretched over the whole surface.
+    pub fn stretched() -> Self {
+        Self {
+            view: ViewSpec {
+                fit: ContentFit::Stretch,
+                ..ViewSpec::default()
+            },
+            style: OverlayStyle::default(),
+            scale_percent: 100,
+        }
+    }
+}
+
+/// The floating controls: a small picture above the overlay's own.
+#[derive(Debug)]
+struct ControlsVisual {
+    visual: IDCompositionVisual,
+    // Held for the visual, which shows it.
+    _swap_chain: IDXGISwapChain1,
 }
 
 /// How many texture views are remembered. A capture frame pool cycles through
@@ -62,7 +100,12 @@ pub struct OverlaySurface {
     ready: OwnedHandle,
     composition: IDCompositionDevice,
     target: IDCompositionTarget,
+    /// Holds everything the window shows. Has no picture of its own.
+    root: IDCompositionVisual,
+    /// The overlay's picture.
     visual: IDCompositionVisual,
+    /// Above the picture, while the pointer is on the overlay.
+    controls: Option<ControlsVisual>,
     /// Created the first time the overlay is made translucent.
     effect: Option<IDCompositionEffectGroup>,
     opacity: f32,
@@ -118,17 +161,20 @@ impl OverlaySurface {
         let composition = gpu.composition();
         // SAFETY: plain COM calls on live interfaces; `hwnd` is a live window
         // owned by the calling thread.
-        let (target, visual) = unsafe {
+        let (target, root, visual) = unsafe {
             let target = composition
                 .CreateTargetForHwnd(hwnd, true)
                 .context("create composition target")?;
+            let root = composition.CreateVisual().context("create visual")?;
             let visual = composition.CreateVisual().context("create visual")?;
             visual
                 .SetContent(&swap_chain)
                 .context("set visual content")?;
-            target.SetRoot(&visual).context("set composition root")?;
+            root.AddVisual(&visual, false, None)
+                .context("add picture visual")?;
+            target.SetRoot(&root).context("set composition root")?;
             composition.Commit().context("commit composition")?;
-            (target, visual)
+            (target, root, visual)
         };
 
         Ok(Self {
@@ -136,7 +182,9 @@ impl OverlaySurface {
             ready,
             composition: composition.clone(),
             target,
+            root,
             visual,
+            controls: None,
             effect: None,
             opacity: 1.0,
             render_target: None,
@@ -278,7 +326,7 @@ impl OverlaySurface {
         self.wait_until_ready(std::time::Duration::ZERO)
     }
 
-    /// Draws `frame`, scaled to fill the surface. `crop` picks a part of the
+    /// Draws `frame` as `look` lays it out. `crop` picks a part of the
     /// frame's content; `None` shows all of it. Nothing is on screen until
     /// [`OverlaySurface::present`] is called.
     ///
@@ -288,8 +336,15 @@ impl OverlaySurface {
         gpu: &GpuDevice,
         frame: &Frame,
         crop: Option<SourceCrop>,
+        look: &DrawLook,
     ) -> Result<bool> {
-        let Some(uv_rect) = uv_rect(frame.texture_size, frame.content_size, crop) else {
+        let Some(constants) = draw_constants(
+            frame.texture_size,
+            frame.content_size,
+            crop,
+            self.size,
+            look,
+        ) else {
             return Ok(false);
         };
         // The source's buffers were replaced, for example because the captured
@@ -301,30 +356,59 @@ impl OverlaySurface {
         let view = self.view_for(gpu, &frame.texture)?;
         let render_target = self.render_target(gpu)?;
         let context = gpu.context();
-        let viewport = D3D11_VIEWPORT {
-            Width: self.size.width as f32,
-            Height: self.size.height as f32,
-            MaxDepth: 1.0,
-            ..Default::default()
+        // Round corners and a border are the pixel shader's work, over the
+        // whole target. Anything else is the bare picture drawn where it
+        // goes, on the background where it does not cover the target.
+        let dressed = constants[10] > 0.0 || constants[11] > 0.0;
+        let (dest_x, dest_y) = (constants[4], constants[5]);
+        let (dest_width, dest_height) = (constants[6], constants[7]);
+        let (width, height) = (self.size.width as f32, self.size.height as f32);
+        let covers = dest_x <= 0.0 && dest_y <= 0.0 && dest_width >= width && dest_height >= height;
+        let viewport = if dressed {
+            D3D11_VIEWPORT {
+                Width: width,
+                Height: height,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }
+        } else {
+            D3D11_VIEWPORT {
+                TopLeftX: dest_x,
+                TopLeftY: dest_y,
+                Width: dest_width,
+                Height: dest_height,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }
+        };
+        let background = [constants[16], constants[17], constants[18], constants[19]];
+        let shader = if dressed {
+            gpu.dressed_shader()
+        } else {
+            gpu.pixel_shader()
         };
         // SAFETY: every pointer refers to a value that lives until the end of
         // this block, and all interfaces belong to `gpu`'s device.
         unsafe {
             context.UpdateSubresource(
-                gpu.crop_buffer(),
+                gpu.draw_buffer(),
                 0,
                 None,
-                uv_rect.as_ptr().cast::<c_void>(),
+                constants.as_ptr().cast::<c_void>(),
                 0,
                 0,
             );
+            if !dressed && !covers {
+                context.ClearRenderTargetView(&render_target, &background);
+            }
             context.OMSetRenderTargets(Some(&[Some(render_target)]), None);
             context.RSSetViewports(Some(&[viewport]));
             context.IASetInputLayout(None);
             context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(gpu.vertex_shader(), None);
-            context.VSSetConstantBuffers(0, Some(&[Some(gpu.crop_buffer().clone())]));
-            context.PSSetShader(gpu.pixel_shader(), None);
+            context.VSSetConstantBuffers(0, Some(&[Some(gpu.draw_buffer().clone())]));
+            context.PSSetShader(shader, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(gpu.draw_buffer().clone())]));
             context.PSSetSamplers(0, Some(&[Some(gpu.sampler().clone())]));
             context.PSSetShaderResources(0, Some(&[Some(view)]));
             context.Draw(3, 0);
@@ -334,6 +418,110 @@ impl OverlaySurface {
             context.OMSetRenderTargets(None, None);
         }
         Ok(true)
+    }
+
+    /// Shows `image`, the floating controls, above the picture with its
+    /// top-left corner `at` pixels from the surface's. Replaces what was
+    /// shown before. The compositor shows it at its next refresh, without
+    /// a new frame of the overlay.
+    pub fn show_controls(
+        &mut self,
+        gpu: &GpuDevice,
+        image: &ControlImage,
+        at: (i32, i32),
+    ) -> Result<()> {
+        let (width, height) = (image.size.width, image.size.height);
+        if width == 0 || height == 0 || image.rgba.len() != (width * height * 4) as usize {
+            return Err(PlatformError::InvalidArgument(
+                "the controls picture has no pixels",
+            ));
+        }
+        // The swap chain wants blue first.
+        let mut bgra = image.rgba.clone();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        let factory = gpu.dxgi_factory()?;
+        // A new, tiny swap chain for every picture: its first present never
+        // waits for the compositor, which a second one on the same chain
+        // would.
+        // SAFETY: `desc` and the pixels outlive the calls, the pixels are
+        // `width * height * 4` bytes as checked above, and the device is live.
+        let (swap_chain, visual) = unsafe {
+            let swap_chain = factory
+                .CreateSwapChainForComposition(gpu.device(), &desc, None)
+                .map_err(|error| classify("create controls swap chain", error))?;
+            let buffer: ID3D11Texture2D = swap_chain
+                .GetBuffer(0)
+                .map_err(|error| classify("get controls buffer", error))?;
+            gpu.context().UpdateSubresource(
+                &buffer,
+                0,
+                None,
+                bgra.as_ptr().cast::<c_void>(),
+                width * 4,
+                0,
+            );
+            drop(buffer);
+            swap_chain
+                .Present(0, DXGI_PRESENT(0))
+                .ok()
+                .map_err(|error| classify("present controls", error))?;
+            let visual = self
+                .composition
+                .CreateVisual()
+                .context("create controls visual")?;
+            visual
+                .SetContent(&swap_chain)
+                .context("set controls content")?;
+            visual.SetOffsetX2(at.0 as f32).context("place controls")?;
+            visual.SetOffsetY2(at.1 as f32).context("place controls")?;
+            if let Some(old) = self.controls.take() {
+                let _ = self.root.RemoveVisual(&old.visual);
+            }
+            // Above the picture.
+            self.root
+                .AddVisual(&visual, true, &self.visual)
+                .context("add controls visual")?;
+            self.composition.Commit().context("commit composition")?;
+            (swap_chain, visual)
+        };
+        self.controls = Some(ControlsVisual {
+            visual,
+            _swap_chain: swap_chain,
+        });
+        Ok(())
+    }
+
+    /// Takes the floating controls away.
+    pub fn hide_controls(&mut self) {
+        if let Some(old) = self.controls.take() {
+            // SAFETY: plain COM calls on live interfaces.
+            unsafe {
+                let _ = self.root.RemoveVisual(&old.visual);
+                let _ = self.composition.Commit();
+            }
+        }
+    }
+
+    /// Whether the floating controls are shown.
+    pub fn shows_controls(&self) -> bool {
+        self.controls.is_some()
     }
 
     /// Signalled when the swap chain can take a frame without queueing it
@@ -438,52 +626,126 @@ impl Drop for OverlaySurface {
     }
 }
 
-/// Texture coordinates of the crop: offset `xy` and extent `zw`, as fractions
-/// of the texture. A crop that reaches outside the content is clamped to it,
-/// and one that lies outside it altogether shows the whole content instead:
-/// the source may shrink under a crop at any time, and that must not stop the
-/// overlay. `None` when the frame has no content at all.
-fn uv_rect(texture: PixelSize, content: PixelSize, crop: Option<SourceCrop>) -> Option<[f32; 4]> {
+/// The part of a frame to show, in pixels of its texture. A crop that
+/// reaches outside the content is clamped to it, and one that lies outside
+/// it altogether shows the whole content instead: the source may shrink
+/// under a crop at any time, and that must not stop the overlay. `None`
+/// when the frame has no content at all.
+fn shown_part(texture: PixelSize, content: PixelSize, crop: Option<SourceCrop>) -> Option<Rect> {
     let content_width = content.width.min(texture.width);
     let content_height = content.height.min(texture.height);
     if content_width == 0 || content_height == 0 {
         return None;
     }
-    let whole = (0, 0, content_width, content_height);
-    let (x, y, width, height) = match crop {
-        None => whole,
-        Some(crop) => {
-            let x = crop.x.min(content_width);
-            let y = crop.y.min(content_height);
-            let width = crop.width.min(content_width - x);
-            let height = crop.height.min(content_height - y);
-            if width == 0 || height == 0 {
-                whole
-            } else {
-                (x, y, width, height)
-            }
-        }
+    let whole = Rect::new(0, 0, content_width, content_height);
+    let Some(crop) = crop else {
+        return Some(whole);
     };
-    // The fullscreen triangle spans twice the window in each direction, so
-    // the extent is the size of the crop itself.
-    Some([
-        x as f32 / texture.width as f32,
-        y as f32 / texture.height as f32,
-        width as f32 / texture.width as f32,
-        height as f32 / texture.height as f32,
-    ])
+    let x = crop.x.min(content_width);
+    let y = crop.y.min(content_height);
+    let width = crop.width.min(content_width - x);
+    let height = crop.height.min(content_height - y);
+    if width == 0 || height == 0 {
+        return Some(whole);
+    }
+    Some(Rect::new(
+        i32::try_from(x).unwrap_or(i32::MAX),
+        i32::try_from(y).unwrap_or(i32::MAX),
+        width,
+        height,
+    ))
+}
+
+/// The constants of one draw call, in the order the shader declares them.
+/// `None` when there is nothing to draw.
+fn draw_constants(
+    texture: PixelSize,
+    content: PixelSize,
+    crop: Option<SourceCrop>,
+    target: PixelSize,
+    look: &DrawLook,
+) -> Option<[f32; DRAW_CONSTANTS]> {
+    let shown = shown_part(texture, content, crop)?;
+    ulo_core::look::draw_constants(
+        Size::new(texture.width, texture.height),
+        shown,
+        Size::new(target.width, target.height),
+        &look.view,
+        &look.style,
+        look.scale_percent,
+    )
+}
+
+/// Copies the content of `frame` into a texture of its own, so the picture
+/// can be drawn again after the source took its buffer back.
+pub(crate) fn copy_frame(gpu: &GpuDevice, frame: &Frame) -> Result<Frame> {
+    let width = frame.content_size.width.min(frame.texture_size.width);
+    let height = frame.content_size.height.min(frame.texture_size.height);
+    if width == 0 || height == 0 {
+        return Err(PlatformError::InvalidArgument("the frame has no content"));
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        ..Default::default()
+    };
+    let part = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width,
+        bottom: height,
+        back: 1,
+    };
+    let mut texture = None;
+    // SAFETY: the descriptor and the box outlive the calls, the out pointer
+    // refers to a local `Option`, and both textures belong to `gpu`'s device.
+    let texture = unsafe {
+        gpu.device()
+            .CreateTexture2D(&desc, None, Some(&mut texture))
+            .map_err(|error| classify("create still texture", error))?;
+        let texture = created(texture, "create still texture")?;
+        gpu.context()
+            .CopySubresourceRegion(&texture, 0, 0, 0, 0, &frame.texture, 0, Some(&part));
+        texture
+    };
+    let size = PixelSize::new(width, height);
+    Ok(Frame {
+        texture,
+        texture_size: size,
+        content_size: size,
+        timestamp: frame.timestamp,
+        lease: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use ulo_core::engine::Color;
+
     use super::*;
 
     const TEXTURE: PixelSize = PixelSize::new(200, 100);
 
-    #[test]
-    fn no_crop_covers_the_content() {
-        let uv = uv_rect(TEXTURE, PixelSize::new(100, 50), None);
-        assert_eq!(uv, Some([0.0, 0.0, 0.5, 0.5]));
+    fn stretched(
+        content: PixelSize,
+        crop: Option<SourceCrop>,
+        target: PixelSize,
+    ) -> Option<[f32; DRAW_CONSTANTS]> {
+        draw_constants(TEXTURE, content, crop, target, &DrawLook::stretched())
+    }
+
+    fn uv(constants: Option<[f32; DRAW_CONSTANTS]>) -> Option<[f32; 4]> {
+        constants.map(|c| [c[0], c[1], c[2], c[3]])
     }
 
     fn crop(x: u32, y: u32, width: u32, height: u32) -> Option<SourceCrop> {
@@ -496,15 +758,21 @@ mod tests {
     }
 
     #[test]
+    fn no_crop_covers_the_content() {
+        let constants = stretched(PixelSize::new(100, 50), None, TEXTURE);
+        assert_eq!(uv(constants), Some([0.0, 0.0, 0.5, 0.5]));
+    }
+
+    #[test]
     fn crop_is_expressed_as_fractions_of_the_texture() {
-        let uv = uv_rect(TEXTURE, TEXTURE, crop(50, 25, 100, 50));
-        assert_eq!(uv, Some([0.25, 0.25, 0.5, 0.5]));
+        let constants = stretched(TEXTURE, crop(50, 25, 100, 50), TEXTURE);
+        assert_eq!(uv(constants), Some([0.25, 0.25, 0.5, 0.5]));
     }
 
     #[test]
     fn crop_is_clamped_to_the_content() {
-        let uv = uv_rect(TEXTURE, TEXTURE, crop(150, 0, 500, 500));
-        assert_eq!(uv, Some([0.75, 0.0, 0.25, 1.0]));
+        let constants = stretched(TEXTURE, crop(150, 0, 500, 500), TEXTURE);
+        assert_eq!(uv(constants), Some([0.75, 0.0, 0.25, 1.0]));
     }
 
     #[test]
@@ -512,13 +780,72 @@ mod tests {
         // The source shrank to 100 wide under a crop that starts at 150.
         let content = PixelSize::new(100, 100);
         let whole = Some([0.0, 0.0, 0.5, 1.0]);
-        assert_eq!(uv_rect(TEXTURE, content, crop(150, 0, 40, 40)), whole);
-        assert_eq!(uv_rect(TEXTURE, content, crop(10, 10, 0, 10)), whole);
+        assert_eq!(uv(stretched(content, crop(150, 0, 40, 40), TEXTURE)), whole);
+        assert_eq!(uv(stretched(content, crop(10, 10, 0, 10), TEXTURE)), whole);
     }
 
     #[test]
     fn a_frame_without_content_is_not_drawn() {
-        assert_eq!(uv_rect(TEXTURE, PixelSize::new(0, 50), None), None);
-        assert_eq!(uv_rect(PixelSize::new(0, 0), TEXTURE, None), None);
+        assert_eq!(stretched(PixelSize::new(0, 50), None, TEXTURE), None);
+        let look = DrawLook::stretched();
+        assert_eq!(
+            draw_constants(PixelSize::new(0, 0), TEXTURE, None, TEXTURE, &look),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stretched_picture_fills_the_target() {
+        let constants = stretched(TEXTURE, None, PixelSize::new(300, 300)).expect("constants");
+        assert_eq!(constants[4..8], [0.0, 0.0, 300.0, 300.0]);
+        assert_eq!(constants[8..12], [300.0, 300.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_contained_picture_keeps_its_proportions() {
+        let look = DrawLook {
+            view: ViewSpec::default(),
+            ..DrawLook::stretched()
+        };
+        let constants = draw_constants(TEXTURE, TEXTURE, None, PixelSize::new(300, 300), &look)
+            .expect("constants");
+        // 200 x 100 in 300 x 300: 300 x 150, in the middle.
+        assert_eq!(constants[4..8], [0.0, 75.0, 300.0, 150.0]);
+    }
+
+    #[test]
+    fn zoom_draws_a_smaller_part_of_the_source() {
+        let look = DrawLook {
+            view: ViewSpec {
+                zoom_percent: 200,
+                ..DrawLook::stretched().view
+            },
+            ..DrawLook::stretched()
+        };
+        let constants = draw_constants(TEXTURE, TEXTURE, None, TEXTURE, &look).expect("constants");
+        assert_eq!(constants[0..4], [0.25, 0.25, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn lengths_of_the_style_follow_the_monitors_scale() {
+        let look = DrawLook {
+            style: OverlayStyle {
+                corner_radius: 12,
+                border_width: 2,
+                border_color: Color::rgba(255, 0, 0, 255),
+                background: Color::rgba(0, 0, 255, 255),
+                ..OverlayStyle::default()
+            },
+            scale_percent: 150,
+            ..DrawLook::stretched()
+        };
+        let constants = draw_constants(TEXTURE, TEXTURE, None, TEXTURE, &look).expect("constants");
+        assert_eq!(constants[10..12], [18.0, 3.0]);
+        assert_eq!(constants[12..16], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(constants[16..20], [0.0, 0.0, 1.0, 1.0]);
+        // Corners never meet in the middle.
+        let tiny = draw_constants(TEXTURE, TEXTURE, None, PixelSize::new(20, 10), &look)
+            .expect("constants");
+        assert_eq!(tiny[10], 5.0);
     }
 }

@@ -22,12 +22,13 @@ use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString};
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, CaptureBackend, CaptureSession, CaptureTarget, EventSink,
     MonitorInfo, OverlayId, OverlaySurface, PermissionState, SessionEndReason, SessionId,
     SessionKey, SessionTuning, SourceInfo, SourceList, SurfacePool, SurfaceSpec, WindowInfo,
 };
-use ulo_core::{Rect, Size};
+use ulo_core::{Point, Rect, Size};
 
 use crate::activity::ActivityGauge;
 use crate::capture::{self, OwnWindows, ShareableContent, StreamEvents, WindowDetails};
@@ -36,6 +37,7 @@ use crate::gpu::GpuContext;
 use crate::hub::{Hub, Outlet, SharedView, SourceRef, SourceSpec, View, lock};
 use crate::main_thread::{MainBound, on_main};
 use crate::overlay::{OverlayOptions, OverlayPanel};
+use crate::pointer::{Binding, DragKeys, Manner, Places, PointerAction};
 use crate::stats::PresenterStats;
 use crate::synthetic::SyntheticSource;
 use crate::{MacError, is_capture_supported};
@@ -112,6 +114,36 @@ struct Counters {
 /// The statistics of every overlay that exists, by overlay.
 type StatsRegistry = Arc<Mutex<HashMap<u64, (OverlayId, Arc<PresenterStats>)>>>;
 
+/// The session a surface shows, if any. Shared with the surface's window,
+/// which asks for a new picture while the user resizes it.
+type HubLink = Arc<Mutex<Weak<Hub>>>;
+
+/// An overlay's window as the system has it, read back from the window
+/// itself. For tests and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceProbe {
+    /// Where the window is, in desktop pixels.
+    pub frame: Rect,
+    /// Size of the picture, in pixels.
+    pub pixel_size: Size,
+    /// Position and size of the window in AppKit points: x, y, width, height.
+    pub points: (f64, f64, f64, f64),
+    /// Scale of the display the overlay is laid out for.
+    pub scale_percent: u32,
+    pub visible: bool,
+    pub opacity_percent: u8,
+    pub click_through: bool,
+    pub always_on_top: bool,
+    pub excluded_from_capture: bool,
+    pub has_shadow: bool,
+    /// Whether the picture is declared free of transparent parts.
+    pub opaque: bool,
+    /// Whether the floating controls are on screen.
+    pub controls_shown: bool,
+    /// Whether the user is moving or resizing the overlay right now.
+    pub dragging: bool,
+}
+
 /// One native overlay window with the way frames get into it. Outlives the
 /// overlay it was created for when it goes through the pool.
 struct Panel {
@@ -134,13 +166,17 @@ struct Placement {
     /// In AppKit points.
     points: PointRect,
     pixel_size: Size,
+    /// Scale of the display the window lands on.
+    scale_percent: u32,
 }
 
 impl Placement {
     fn of(desktop: &Desktop, frame: Rect) -> Self {
+        let (points, scale) = desktop.to_appkit(frame);
         Self {
-            points: desktop.to_appkit(frame).0,
+            points,
             pixel_size: frame.size(),
+            scale_percent: (scale * 100.0).round().max(1.0) as u32,
         }
     }
 }
@@ -156,7 +192,12 @@ fn apply_to_panel(
 ) {
     let changed =
         |differs: fn(&SurfaceSpec, &SurfaceSpec) -> bool| old.is_none_or(|old| differs(old, spec));
-    if changed(|a, b| a.frame != b.frame) {
+    let view = panel.view();
+    // A frame that only repeats where the user has just put the window is
+    // not applied: the window is there, or already on its way elsewhere in
+    // the user's hand.
+    let moved = changed(|a, b| a.frame != b.frame) && view.takes_frame(spec.frame);
+    if moved {
         let points = placement.points;
         panel.set_frame(
             points.x,
@@ -178,6 +219,14 @@ fn apply_to_panel(
     if changed(|a, b| a.exclude_from_capture != b.exclude_from_capture) {
         panel.set_excluded_from_capture(spec.exclude_from_capture);
     }
+    if changed(|a, b| a.style != b.style) {
+        panel.set_style(&spec.style);
+    }
+    view.configure(
+        Manner::of(spec),
+        moved.then_some(spec.frame),
+        placement.scale_percent,
+    );
     if changed(|a, b| a.visible != b.visible) {
         if spec.visible {
             panel.show();
@@ -236,14 +285,19 @@ fn window_info(window: &WindowDetails, desktop: &Desktop) -> WindowInfo {
     }
 }
 
-fn monitor_info(display: &Display, name: Option<&String>, index: usize) -> MonitorInfo {
+fn monitor_info(
+    desktop: &Desktop,
+    display: &Display,
+    name: Option<&String>,
+    index: usize,
+) -> MonitorInfo {
     MonitorInfo {
         id: u64::from(display.id),
         name: name
             .cloned()
             .unwrap_or_else(|| format!("Display {}", index + 1)),
         stable_key: display.stable_key(),
-        bounds: display.pixel_bounds(),
+        bounds: desktop.pixel_bounds(display.id).unwrap_or_default(),
         scale_percent: display.scale_percent(),
         primary: display.primary,
     }
@@ -280,6 +334,11 @@ pub struct MacBackend {
     gauge: Arc<ActivityGauge>,
     counters: Arc<Counters>,
     stats: StatsRegistry,
+    /// Where the visible overlays are, for snapping one to another.
+    places: Arc<Places>,
+    /// The windows of the overlays that exist, for [`MacBackend::probe`]
+    /// and [`MacBackend::pointer`].
+    windows: HashMap<u64, (OverlayId, Weak<MainBound<OverlayPanel>>)>,
     content: Option<(Instant, Arc<ShareableContent>)>,
     next_surface_key: u64,
 }
@@ -309,6 +368,8 @@ impl MacBackend {
             gauge: Arc::new(ActivityGauge::default()),
             counters: Arc::new(Counters::default()),
             stats: Arc::default(),
+            places: Arc::default(),
+            windows: HashMap::new(),
             content: None,
             next_surface_key: 0,
         }
@@ -331,6 +392,63 @@ impl MacBackend {
         let mut stats: Vec<_> = lock(&self.stats).values().cloned().collect();
         stats.sort_by_key(|(overlay, _)| *overlay);
         stats
+    }
+
+    fn window_of(&self, overlay: OverlayId) -> Option<Arc<MainBound<OverlayPanel>>> {
+        self.windows
+            .values()
+            .filter(|(owner, _)| *owner == overlay)
+            .find_map(|(_, window)| window.upgrade())
+    }
+
+    /// An overlay's window as the system has it right now. `None` for an
+    /// overlay that does not exist, or when the main thread does not answer.
+    pub fn probe(&self, overlay: OverlayId) -> Option<SurfaceProbe> {
+        let window = self.window_of(overlay)?;
+        on_main(move |mtm| {
+            let panel = window.get(mtm);
+            let status = panel.view().status()?;
+            let pixel_size = panel.pixel_size();
+            let points = panel.frame();
+            Some(SurfaceProbe {
+                frame: status.placed,
+                pixel_size,
+                points,
+                scale_percent: if points.2 > 0.0 {
+                    (f64::from(pixel_size.width) * 100.0 / points.2).round() as u32
+                } else {
+                    0
+                },
+                visible: panel.is_visible(),
+                opacity_percent: (panel.opacity() * 100.0).round().clamp(0.0, 100.0) as u8,
+                click_through: panel.is_click_through(),
+                always_on_top: panel.is_always_on_top(),
+                excluded_from_capture: panel.is_excluded_from_capture(),
+                has_shadow: panel.has_shadow(),
+                opaque: panel.is_opaque(),
+                controls_shown: status.controls_shown,
+                dragging: status.dragging,
+            })
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Does to an overlay what the user's pointer would do at `at`, a
+    /// position in desktop pixels: the path of a real mouse event from the
+    /// point where its position is known. For tests, which have no mouse.
+    /// Returns whether the overlay exists.
+    pub fn pointer(
+        &self,
+        overlay: OverlayId,
+        action: PointerAction,
+        at: Point,
+        keys: DragKeys,
+    ) -> bool {
+        let Some(window) = self.window_of(overlay) else {
+            return false;
+        };
+        on_main(move |mtm| window.get(mtm).view().act(action, at, keys)).is_ok()
     }
 
     /// Bytes of GPU memory the process holds, once an overlay has existed.
@@ -498,6 +616,19 @@ impl CaptureBackend for MacBackend {
         self.permission()
     }
 
+    fn desktop_layout(&mut self) -> Option<DesktopLayout> {
+        autoreleasepool(|_| {
+            let desktop = Desktop::current();
+            // Only AppKit knows what the menu bar and the Dock leave free.
+            // Without the main thread every display counts as free.
+            let desktop = match on_main(crate::pointer::work_areas) {
+                Ok(work_areas) => desktop.with_work_areas(&work_areas),
+                Err(_) => desktop,
+            };
+            Some(desktop.layout().clone())
+        })
+    }
+
     fn list_sources(&mut self) -> Result<SourceList, BackendError> {
         autoreleasepool(|_| {
             self.check_ready()?;
@@ -509,7 +640,9 @@ impl CaptureBackend for MacBackend {
                 .displays()
                 .iter()
                 .enumerate()
-                .map(|(index, display)| monitor_info(display, names.get(&display.id), index))
+                .map(|(index, display)| {
+                    monitor_info(&desktop, display, names.get(&display.id), index)
+                })
                 .collect();
             let windows = self
                 .windows(true)?
@@ -534,6 +667,7 @@ impl CaptureBackend for MacBackend {
                         .ok_or(BackendError::SourceNotFound)?;
                     let names = on_main(display_names).unwrap_or_default();
                     Ok(SourceInfo::Monitor(monitor_info(
+                        &desktop,
                         &desktop.displays()[index],
                         names.get(&id),
                         index,
@@ -641,6 +775,24 @@ impl CaptureBackend for MacBackend {
             let pooled = self.pool.take();
             let counters = self.counters.clone();
             let spec = *spec;
+            self.next_surface_key += 1;
+            let key = self.next_surface_key;
+            let link = HubLink::default();
+            let binding = Binding {
+                overlay,
+                key,
+                events: self.events.clone(),
+                places: self.places.clone(),
+                redraw: {
+                    let link = link.clone();
+                    Arc::new(move || {
+                        let hub = lock(&link).upgrade();
+                        if let Some(hub) = hub {
+                            hub.refresh(key, false, false);
+                        }
+                    })
+                },
+            };
             let panel = on_main(move |mtm| -> Result<Panel, MacError> {
                 let panel = match pooled {
                     Some(panel) => {
@@ -673,26 +825,26 @@ impl CaptureBackend for MacBackend {
                 };
                 // Everything is set, on a new window as on a reused one: a
                 // window from the pool still looks like its last overlay.
-                apply_to_panel(panel.native.get(mtm), None, &spec, &placement);
+                let native = panel.native.get(mtm);
+                native.view().bind(binding);
+                apply_to_panel(native, None, &spec, &placement);
                 Ok(panel)
             })
             .map_err(|_| main_thread_busy())?
             .map_err(backend_error)?;
 
-            self.next_surface_key += 1;
-            let key = self.next_surface_key;
             lock(&self.stats).insert(key, (overlay, panel.outlet.stats().clone()));
+            self.windows
+                .retain(|_, (_, window)| window.strong_count() > 0);
+            self.windows
+                .insert(key, (overlay, Arc::downgrade(&panel.native)));
             Ok(MacSurface {
                 key,
                 panel: Some(panel),
-                view: Arc::new(Mutex::new(View {
-                    visible: spec.visible,
-                    frozen: spec.frozen,
-                    crop: spec.crop,
-                    rate: spec.refresh_rate,
-                })),
+                view: Arc::new(Mutex::new(view_of(&spec, placement.scale_percent))),
                 applied: spec,
-                hub: Weak::new(),
+                scale_percent: placement.scale_percent,
+                hub: link,
                 stats: self.stats.clone(),
             })
         })
@@ -700,9 +852,10 @@ impl CaptureBackend for MacBackend {
 
     fn release_surface(&mut self, mut surface: MacSurface) {
         autoreleasepool(|_| {
-            if let Some(hub) = surface.hub.upgrade() {
+            if let Some(hub) = surface.session() {
                 hub.detach(surface.key);
             }
+            self.windows.remove(&surface.key);
             let Some(panel) = surface.panel.take() else {
                 return;
             };
@@ -716,6 +869,9 @@ impl CaptureBackend for MacBackend {
             let native = panel.native.clone();
             let transparent = on_main(move |mtm| {
                 let native = native.get(mtm);
+                // The window stops acting for its overlay: no drag, no
+                // controls, nothing for others to snap to.
+                native.view().unbind();
                 native.set_opacity(0.0);
                 native.show();
             })
@@ -741,29 +897,28 @@ impl CaptureBackend for MacBackend {
         let Some(panel) = &surface.panel else {
             return Err(BackendError::Failed("the overlay was released".to_owned()));
         };
-        if let Some(previous) = surface.hub.upgrade() {
+        if let Some(previous) = surface.session() {
             previous.detach(surface.key);
             panel.outlet.drain();
         }
-        surface.hub = Weak::new();
+        surface.set_session(Weak::new());
         if session.hub.ended().is_some() {
             return Err(BackendError::Failed("the capture has ended".to_owned()));
         }
         session
             .hub
             .attach(surface.key, panel.outlet.clone(), surface.view.clone());
-        surface.hub = Arc::downgrade(&session.hub);
+        surface.set_session(Arc::downgrade(&session.hub));
         Ok(())
     }
 
     fn disconnect(&mut self, session: &mut MacSession, surface: &mut MacSurface) {
         let connected_here = surface
-            .hub
-            .upgrade()
+            .session()
             .is_some_and(|hub| Arc::ptr_eq(&hub, &session.hub));
         if connected_here {
             session.hub.detach(surface.key);
-            surface.hub = Weak::new();
+            surface.set_session(Weak::new());
             // The last frame stays on screen; the frames it was drawn from
             // are let go once the overlay has finished with them.
             if let Some(panel) = &surface.panel {
@@ -874,9 +1029,34 @@ pub struct MacSurface {
     view: SharedView,
     /// The description applied last.
     applied: SurfaceSpec,
+    /// Scale of the display the window was last placed on.
+    scale_percent: u32,
     /// The session this surface shows, if any.
-    hub: Weak<Hub>,
+    hub: HubLink,
     stats: StatsRegistry,
+}
+
+impl MacSurface {
+    fn session(&self) -> Option<Arc<Hub>> {
+        lock(&self.hub).upgrade()
+    }
+
+    fn set_session(&self, hub: Weak<Hub>) {
+        *lock(&self.hub) = hub;
+    }
+}
+
+/// What an overlay with this description wants drawn.
+fn view_of(spec: &SurfaceSpec, scale_percent: u32) -> View {
+    View {
+        visible: spec.visible,
+        frozen: spec.frozen,
+        crop: spec.crop,
+        rate: spec.refresh_rate,
+        fit: spec.view,
+        style: spec.style,
+        scale_percent,
+    }
 }
 
 impl std::fmt::Debug for MacSurface {
@@ -897,38 +1077,42 @@ impl OverlaySurface for MacSurface {
         let Some(panel) = &self.panel else {
             return Err(BackendError::Failed("the overlay was released".to_owned()));
         };
-        let window_changed = spec.frame != old.frame
-            || spec.opacity_percent != old.opacity_percent
-            || spec.click_through != old.click_through
-            || spec.always_on_top != old.always_on_top
-            || spec.exclude_from_capture != old.exclude_from_capture
-            || spec.visible != old.visible;
-        if window_changed {
+        // What only the drawing cares about does not go to the window.
+        let mut for_window = *spec;
+        for_window.crop = old.crop;
+        for_window.view = old.view;
+        for_window.refresh_rate = old.refresh_rate;
+        let drawing_only = for_window == old;
+        let old_scale = self.scale_percent;
+        if !drawing_only {
             let placement = Placement::of(&Desktop::current(), spec.frame);
             let native = panel.native.clone();
             let new = *spec;
             on_main(move |mtm| apply_to_panel(native.get(mtm), Some(&old), &new, &placement))
                 .map_err(|_| main_thread_busy())?;
+            self.scale_percent = placement.scale_percent;
         }
-        let view = View {
-            visible: spec.visible,
-            frozen: spec.frozen,
-            crop: spec.crop,
-            rate: spec.refresh_rate,
-        };
-        *lock(&self.view) = view;
+        *lock(&self.view) = view_of(spec, self.scale_percent);
         self.applied = *spec;
 
         // A source that stands still sends no frame to show the change
-        // with, so the newest one is drawn again: when the overlay comes
-        // back from hidden or frozen, shows another part, or has a drawable
-        // of another size.
+        // with, and a frozen overlay takes none, so the picture is drawn
+        // again: when the overlay comes back from hidden or frozen, stops
+        // on a frame, shows another part, looks different, or has a
+        // drawable of another size.
         let was_showing = old.visible && !old.frozen;
         let is_showing = spec.visible && !spec.frozen;
-        let redraw = is_showing
-            && (!was_showing || spec.crop != old.crop || spec.frame.size() != old.frame.size());
-        if redraw && let Some(hub) = self.hub.upgrade() {
-            hub.refresh(self.key);
+        let looks_different = spec.crop != old.crop
+            || spec.view != old.view
+            || spec.style != old.style
+            || spec.frame.size() != old.frame.size()
+            || self.scale_percent != old_scale;
+        let redraw = spec.visible && (looks_different || was_showing != is_showing || !old.visible);
+        // The frame an overlay stops on is the newest at the moment it
+        // stops showing new ones.
+        let stops = spec.frozen && was_showing;
+        if redraw && let Some(hub) = self.session() {
+            hub.refresh(self.key, true, stops);
         }
         Ok(())
     }
@@ -936,7 +1120,7 @@ impl OverlaySurface for MacSurface {
 
 impl Drop for MacSurface {
     fn drop(&mut self) {
-        if let Some(hub) = self.hub.upgrade() {
+        if let Some(hub) = self.session() {
             hub.detach(self.key);
         }
         lock(&self.stats).remove(&self.key);

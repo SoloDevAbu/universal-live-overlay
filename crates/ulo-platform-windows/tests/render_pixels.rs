@@ -5,10 +5,12 @@
 mod support;
 
 use support::close_to;
+use ulo_core::engine::{Color, OverlayStyle};
+use ulo_core::view::{ContentFit, ViewSpec};
 use ulo_platform_windows::diagnostics::{Image, read_texture};
 use ulo_platform_windows::{
-    AdapterPreference, FrameSource, GpuDevice, Overlay, OverlayConfig, PixelSize, SourceCrop,
-    SyntheticPattern, SyntheticSource, WindowRect,
+    AdapterPreference, DrawLook, FrameSource, GpuDevice, Overlay, OverlayConfig, PixelSize,
+    SourceCrop, SyntheticPattern, SyntheticSource, WindowRect,
 };
 
 const RED: [u8; 3] = SyntheticPattern::QUADRANT_COLORS[0];
@@ -128,6 +130,30 @@ fn a_crop_shows_only_the_chosen_part() {
     assert_quadrants(&drawn(&gpu, &mut overlay), [RED, GREEN, BLUE, YELLOW]);
 }
 
+/// What a crop leaves out stays out, also where smoothing an enlarged
+/// picture would reach half a pixel past the edge of the crop.
+#[test]
+fn an_enlarged_crop_shows_nothing_from_beside_it() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(512, 512));
+    // The bottom-right quadrant, four times as large.
+    overlay.set_crop(Some(SourceCrop {
+        x: 128,
+        y: 128,
+        width: 128,
+        height: 128,
+    }));
+    let image = drawn(&gpu, &mut overlay);
+    // Along the two edges where the other quadrants begin.
+    for (x, y) in [(0, 0), (1, 1), (0, 300), (300, 0), (0, 511), (511, 0)] {
+        assert_eq!(
+            image.rgba(x, y),
+            Some([255, 255, 0, 255]),
+            "pixel {x},{y} has colour from beside the crop"
+        );
+    }
+}
+
 #[test]
 fn the_surface_follows_the_window_size() {
     let gpu = gpu();
@@ -238,4 +264,149 @@ fn zero_sizes_are_rejected() {
         height: 10,
     };
     assert!(Overlay::new(&gpu, source, OverlayConfig::new(rect)).is_err());
+}
+
+fn look(view: ViewSpec, style: OverlayStyle) -> DrawLook {
+    DrawLook {
+        view,
+        style,
+        scale_percent: 100,
+    }
+}
+
+fn stretch() -> ViewSpec {
+    ViewSpec {
+        fit: ContentFit::Stretch,
+        ..ViewSpec::default()
+    }
+}
+
+#[test]
+fn a_contained_picture_keeps_its_proportions_and_the_rest_is_background() {
+    let gpu = gpu();
+    // A square source in a wide window: bars left and right.
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(400, 200));
+    let style = OverlayStyle {
+        background: Color::rgba(0, 0, 255, 128),
+        ..OverlayStyle::default()
+    };
+    overlay.set_look(look(ViewSpec::default(), style));
+    let image = drawn(&gpu, &mut overlay);
+    // The picture is 200 wide in the middle, from 100 to 300.
+    assert_eq!(image.rgba(150, 50), Some([255, 0, 0, 255]));
+    assert_eq!(image.rgba(250, 150), Some([255, 255, 0, 255]));
+    assert_eq!(image.rgba(100, 50), Some([255, 0, 0, 255]));
+    assert_eq!(image.rgba(299, 50), Some([0, 255, 0, 255]));
+    // The bars show the background, multiplied by its alpha.
+    for x in [0, 50, 99, 300, 399] {
+        assert_eq!(image.rgba(x, 100), Some([0, 0, 128, 128]), "at {x}");
+    }
+}
+
+#[test]
+fn a_covering_picture_fills_the_window_and_loses_its_edges() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(400, 200));
+    let view = ViewSpec {
+        fit: ContentFit::Cover,
+        ..ViewSpec::default()
+    };
+    overlay.set_look(look(view, OverlayStyle::default()));
+    let image = drawn(&gpu, &mut overlay);
+    // The middle half of the source's height fills the window.
+    assert_quadrants(&image, [RED, GREEN, BLUE, YELLOW]);
+    assert_eq!(image.rgba(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(image.rgba(399, 199), Some([255, 255, 0, 255]));
+}
+
+#[test]
+fn zoom_and_pan_pick_the_part_that_is_magnified() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(200, 200));
+    let zoomed = |pan_x, pan_y| {
+        look(
+            ViewSpec {
+                zoom_percent: 200,
+                pan_x,
+                pan_y,
+                ..stretch()
+            },
+            OverlayStyle::default(),
+        )
+    };
+    // Twice the size, panned into a corner: one quadrant fills the window.
+    overlay.set_look(zoomed(-1000, -1000));
+    assert_quadrants(&drawn(&gpu, &mut overlay), [RED; 4]);
+    overlay.set_look(zoomed(1000, -1000));
+    assert_quadrants(&drawn(&gpu, &mut overlay), [GREEN; 4]);
+    overlay.set_look(zoomed(1000, 1000));
+    assert_quadrants(&drawn(&gpu, &mut overlay), [YELLOW; 4]);
+    // Not panned: the middle, so all four again.
+    overlay.set_look(zoomed(0, 0));
+    assert_quadrants(&drawn(&gpu, &mut overlay), [RED, GREEN, BLUE, YELLOW]);
+}
+
+#[test]
+fn round_corners_are_cut_out_and_the_border_runs_along_the_edge() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(200, 200));
+    let style = OverlayStyle {
+        corner_radius: 40,
+        border_width: 6,
+        border_color: Color::rgba(255, 255, 255, 255),
+        ..OverlayStyle::default()
+    };
+    overlay.set_look(look(stretch(), style));
+    let image = drawn(&gpu, &mut overlay);
+    // Outside the round corners there is nothing at all.
+    for (x, y) in [(0, 0), (199, 0), (0, 199), (199, 199), (5, 5)] {
+        assert_eq!(image.rgba(x, y), Some([0, 0, 0, 0]), "corner at {x}, {y}");
+    }
+    // Along the straight edges the border is solid.
+    for (x, y) in [(100, 0), (100, 4), (0, 100), (196, 100), (100, 199)] {
+        assert_eq!(
+            image.rgba(x, y),
+            Some([255, 255, 255, 255]),
+            "border at {x}, {y}"
+        );
+    }
+    // Inside the border the picture is untouched.
+    // In the top-left quarter of the source, which is red.
+    assert_eq!(image.rgba(50, 8), Some([255, 0, 0, 255]));
+    assert_quadrants(&image, [RED, GREEN, BLUE, YELLOW]);
+    // The corner follows the circle: on its diagonal, the edge is at
+    // 40 - 40 / sqrt(2), about 11.7 pixels in. Border from there, 6 wide.
+    assert_eq!(image.rgba(10, 10), Some([0, 0, 0, 0]));
+    assert_eq!(image.rgba(14, 14), Some([255, 255, 255, 255]));
+    assert_eq!(image.rgba(18, 18), Some([255, 0, 0, 255]));
+}
+
+#[test]
+fn lengths_of_the_style_grow_with_the_monitors_scale() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(200, 200));
+    let style = OverlayStyle {
+        border_width: 4,
+        border_color: Color::rgba(255, 255, 255, 255),
+        ..OverlayStyle::default()
+    };
+    overlay.set_look(DrawLook {
+        view: stretch(),
+        style,
+        scale_percent: 200,
+    });
+    let image = drawn(&gpu, &mut overlay);
+    assert_eq!(image.rgba(50, 7), Some([255, 255, 255, 255]));
+    // In the top-left quarter of the source, which is red.
+    assert_eq!(image.rgba(50, 8), Some([255, 0, 0, 255]));
+}
+
+#[test]
+fn a_bare_overlay_is_opaque_to_its_very_corners() {
+    let gpu = gpu();
+    let mut overlay = overlay(&gpu, PixelSize::new(256, 256), PixelSize::new(200, 200));
+    overlay.set_look(look(ViewSpec::default(), OverlayStyle::default()));
+    let image = drawn(&gpu, &mut overlay);
+    assert_eq!(image.rgba(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(image.rgba(199, 199), Some([255, 255, 0, 255]));
 }

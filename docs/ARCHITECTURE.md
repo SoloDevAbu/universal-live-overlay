@@ -325,6 +325,73 @@ Engine                    overlay list, lifecycle, validation, rollback
   `src-tauri/src/ipc_tests.rs` calls the real commands by name with JSON through Tauri's mock
   runtime, which catches a renamed command or argument.
 
+## Overlay window behaviour (Phase 5)
+
+What an overlay does under the user's hand and how it looks is decided once, in `ulo-core`,
+and carried out by each backend.
+
+- **Desktop pixels.** `SurfaceSpec.frame` is in desktop pixels on both systems, and every
+  position in desktop pixels belongs to exactly one monitor. Windows reports monitors that
+  way. macOS reports points; `DesktopLayout::from_logical` lays the displays out in pixels,
+  each next to the one it touches, so displays of different scales do not overlap.
+- **Logical lengths.** Corner radius, border width, the controls, the resize band and the
+  snapping distance are logical units, multiplied by the scale of the monitor the overlay is
+  on. An overlay moved to a monitor of another scale keeps its logical size, and the pointer
+  keeps holding the same spot of it. The monitor an overlay is on is the one under its centre;
+  while it is dragged, the one under the pointer.
+- **A drag is computed from its start.** `interact::Drag` remembers the frame and the pointer
+  when the button went down; every pointer position gives the frame directly, so rounding
+  never adds up. Snapping (`snap`) pulls an edge to the free area of a monitor or to another
+  overlay's edge when it is within 12 logical units. An aspect-locked resize does not snap.
+- **The backend moves the window, the engine hears once.** The built-in window drag of either
+  system is not used (on Windows it freezes the overlay, on macOS it knows nothing of the
+  rules above). While the button is down only the backend knows where the window is. When it
+  comes up the backend sends one `SurfaceMoved`. The engine records the frame within the size
+  limits and applies the overlay's description again, which is how a frame the engine had to
+  correct reaches the window. A frame that arrives from the engine during a drag ends the
+  drag; any other change leaves the window in the user's hand. A drag that ends because the
+  overlay became click-through or hidden is reported like one the user let go of. When the
+  system itself moves a window (a monitor went away), the backend notices with the next
+  pointer event, tests the pointer against the real place and reports it.
+- **Look in the draw call.** `look::draw_constants` turns fit, zoom, pan, crop, corner radius,
+  border and background into twenty-four numbers. The fragment shader of each backend (HLSL
+  and Metal, the same arithmetic) samples the source where the picture is, writes the
+  background beside it, and cuts corners and draws the border with a signed distance. Output
+  is premultiplied alpha, so round corners need a non-opaque surface: always on Windows
+  (DirectComposition), on macOS only while the style has transparent parts. On Windows an
+  overlay without corners and border is drawn by a second, plain shader into a viewport of
+  the picture's size, over a cleared background: the CI machine renders in software, where
+  every operation per pixel shows as CPU time.
+- **A crop is exact.** Texture coordinates never come closer to the edge of the shown part
+  than half a texel, so smoothing an enlarged picture cannot mix in what lies beside a crop.
+- **Shadow.** Windows: a layered, click-through window right below the overlay shows a picture
+  from `shadow::ShadowLayout::paint`. It is repainted when size, radius or scale change, never
+  per frame. macOS: the window server's own shadow.
+- **Floating controls.** `controls::paint` makes one small picture; Windows shows it in a
+  second composition visual, macOS in a layer above the Metal layer. They exist only while
+  the pointer is on the overlay and nothing is being dragged. A press that ends on the same
+  control sends `ControlPressed`; the backend changes nothing itself.
+- **Freeze keeps a frame.** A frozen overlay must be able to draw its picture again when its
+  size or look changes. Windows takes one more frame when the overlay freezes, draws it and
+  copies it, because the capture has only two buffers and a frame held back halves its rate.
+  The copy is dropped when the overlay leaves its source. A source that stands still sends
+  no frame to take (seen on CI: six requests, none answered), so after 300 ms the overlay
+  stops waiting and stays on the picture it shows, without a copy. A later change of its size
+  or look is then not drawn until it runs again: a frame taken later could be newer than the
+  freeze. macOS keeps a reference to the
+  newest frame at the moment the overlay stops, for at most two frozen overlays per source,
+  because each one holds a buffer of the capture. A frame that arrived after the overlay
+  stopped is never shown in it.
+- **Privacy.** `sensitive` marks an overlay. The engine's privacy mode sends such overlays a
+  description with `visible: false` and reports `hidden_by_privacy_mode`; the user's own
+  choice to show or hide is kept. A sensitive overlay also asks to be left out of captures.
+  A window that refuses the switch is asked a second time at once and again with every later
+  change; until it obeys it is not reported as hidden (`Engine::privacy_mode_settled`).
+- **Out of reach.** `CaptureBackend::desktop_layout` gives the monitors with the part the
+  taskbar, menu bar and Dock leave free, without reading the list of windows, so it works
+  without the capture permission. `Engine::bring_on_screen` moves an overlay of which less
+  than 48 pixels lie in a free area into the free area of the nearest monitor.
+
 ## Windows decisions (Phase 1W)
 
 - **Overlay window.** A borderless `WS_POPUP` window with `WS_EX_NOREDIRECTIONBITMAP`,

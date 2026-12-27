@@ -24,13 +24,16 @@ mod macos {
     use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindow, NSWindowStyleMask};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::NSString;
+    use ulo_core::controls::{ControlLayout, OverlayControl};
     use ulo_core::engine::{
-        BackendError, BackendEvent, CaptureTarget, CreateOverlay, Engine, EngineError,
-        EngineSettings, EventSink, OverlayId, OverlayPatch, OverlayState, SessionEndReason,
+        BackendError, BackendEvent, CaptureTarget, Color, CreateOverlay, Engine, EngineError,
+        EngineSettings, EventSink, OverlayId, OverlayPatch, OverlayState, OverlayStyle,
+        SessionEndReason,
     };
-    use ulo_core::{Rect, RefreshRate, Size};
+    use ulo_core::{Point, Rect, RefreshRate, Size};
     use ulo_platform_macos::{
-        BackendDiagnostics, MacBackend, MacBackendOptions, MainThreadMarker, capture, standalone,
+        BackendDiagnostics, DragKeys, MacBackend, MacBackendOptions, MainThreadMarker,
+        PointerAction, SurfaceProbe, capture, standalone,
     };
 
     /// `Err` carries the reason a test could not run on this machine.
@@ -57,6 +60,42 @@ mod macos {
         (
             "an_overlay_can_be_moved_resized_and_cropped",
             an_overlay_can_be_moved_resized_and_cropped,
+        ),
+        (
+            "window_attributes_are_set_and_read_back",
+            window_attributes_are_set_and_read_back,
+        ),
+        (
+            "a_reused_window_has_nothing_of_the_overlay_before_it",
+            a_reused_window_has_nothing_of_the_overlay_before_it,
+        ),
+        (
+            "a_frozen_overlay_is_drawn_again_when_its_look_changes",
+            a_frozen_overlay_is_drawn_again_when_its_look_changes,
+        ),
+        (
+            "privacy_mode_takes_sensitive_overlays_off_the_screen",
+            privacy_mode_takes_sensitive_overlays_off_the_screen,
+        ),
+        (
+            "the_user_moves_an_overlay_and_the_engine_learns_where_it_went",
+            the_user_moves_an_overlay_and_the_engine_learns_where_it_went,
+        ),
+        (
+            "an_edge_resizes_and_a_locked_overlay_keeps_its_proportions",
+            an_edge_resizes_and_a_locked_overlay_keeps_its_proportions,
+        ),
+        (
+            "a_dragged_overlay_snaps_to_other_overlays",
+            a_dragged_overlay_snaps_to_other_overlays,
+        ),
+        (
+            "the_controls_show_under_the_pointer_and_do_what_they_stand_for",
+            the_controls_show_under_the_pointer_and_do_what_they_stand_for,
+        ),
+        (
+            "an_overlay_the_mouse_passes_through_shows_no_controls",
+            an_overlay_the_mouse_passes_through_shows_no_controls,
         ),
         (
             "closed_windows_are_reused_up_to_the_pool_size",
@@ -235,6 +274,43 @@ mod macos {
 
         fn pump(&self, duration: Duration) {
             standalone::pump(self.mtm, duration);
+        }
+
+        /// The overlay's window as the system has it.
+        fn probe(&self, id: OverlayId) -> SurfaceProbe {
+            self.engine
+                .backend()
+                .probe(id)
+                .expect("the overlay has a window")
+        }
+
+        /// What the user's pointer would do at a desktop pixel.
+        fn pointer(&self, id: OverlayId, action: PointerAction, at: (i32, i32)) {
+            self.pointer_with(id, action, at, DragKeys::default());
+        }
+
+        fn pointer_with(
+            &self,
+            id: OverlayId,
+            action: PointerAction,
+            at: (i32, i32),
+            keys: DragKeys,
+        ) {
+            let at = Point { x: at.0, y: at.1 };
+            assert!(
+                self.engine.backend().pointer(id, action, at, keys),
+                "the overlay has a window"
+            );
+        }
+
+        /// Presses and lets go at one place.
+        fn click(&self, id: OverlayId, at: (i32, i32)) {
+            self.pointer(id, PointerAction::Down, at);
+            self.pointer(id, PointerAction::Up, at);
+        }
+
+        fn recorded_frame(&self, id: OverlayId) -> Rect {
+            self.engine.overlay(id).expect("overlay").config.frame
         }
 
         /// Serves AppKit until `done` holds. Returns whether it did in time.
@@ -827,6 +903,632 @@ mod macos {
         assert_eq!(error, EngineError::Backend(BackendError::SourceNotFound));
         rig.close_all();
         assert_eq!(rig.diagnostics().sessions, 0);
+        Ok(())
+    }
+
+    // ---- Phase 5: how an overlay looks and how it answers the pointer ----
+
+    const START: Rect = Rect::new(300, 200, 320, 180);
+
+    fn dressed() -> OverlayStyle {
+        OverlayStyle {
+            corner_radius: 12,
+            border_width: 2,
+            border_color: Color::rgba(255, 0, 0, 255),
+            shadow: true,
+            background: Color::BLACK,
+        }
+    }
+
+    fn window_attributes_are_set_and_read_back(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            opacity_percent: Some(70),
+            always_on_top: Some(false),
+            style: Some(dressed()),
+            ..CreateOverlay::of(monitor)
+        });
+        let probe = rig.probe(id);
+        assert_eq!(probe.frame, START);
+        assert_eq!(
+            probe.pixel_size,
+            START.size(),
+            "one pixel per desktop pixel"
+        );
+        assert!(probe.visible);
+        assert_eq!(probe.opacity_percent, 70);
+        assert!(!probe.always_on_top && !probe.click_through && !probe.excluded_from_capture);
+        assert!(probe.has_shadow, "the system draws the shadow");
+        assert!(!probe.opaque, "round corners let the desktop through");
+        // The window covers the frame: its size in points times the scale
+        // of its display is the frame's size in pixels.
+        let scale = f64::from(probe.scale_percent) / 100.0;
+        assert!((probe.points.2 * scale - 320.0).abs() < 1.0, "{probe:?}");
+        assert!((probe.points.3 * scale - 180.0).abs() < 1.0, "{probe:?}");
+        assert!(
+            rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 3),
+            "a dressed overlay draws"
+        );
+        assert_eq!(rig.stats(id).failed, 0);
+
+        rig.update(
+            id,
+            OverlayPatch {
+                opacity_percent: Some(100),
+                always_on_top: Some(true),
+                click_through: Some(true),
+                exclude_from_capture: Some(true),
+                style: Some(OverlayStyle::default()),
+                frame: Some(Rect::new(340, 260, 400, 240)),
+                ..OverlayPatch::default()
+            },
+        );
+        let probe = rig.probe(id);
+        assert_eq!(probe.frame, Rect::new(340, 260, 400, 240));
+        assert_eq!(probe.pixel_size, Size::new(400, 240));
+        assert_eq!(probe.opacity_percent, 100);
+        assert!(probe.always_on_top && probe.click_through && probe.excluded_from_capture);
+        assert!(!probe.has_shadow && probe.opaque, "the bare picture again");
+
+        // A see-through background alone makes the picture non-opaque.
+        rig.update(
+            id,
+            OverlayPatch {
+                style: Some(OverlayStyle {
+                    background: Color::rgba(0, 0, 0, 0),
+                    ..OverlayStyle::default()
+                }),
+                visible: Some(false),
+                ..OverlayPatch::default()
+            },
+        );
+        let probe = rig.probe(id);
+        assert!(!probe.opaque && !probe.visible);
+        rig.close_all();
+        Ok(())
+    }
+
+    fn a_reused_window_has_nothing_of_the_overlay_before_it(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let first = rig.create(CreateOverlay {
+            frame: Some(START),
+            opacity_percent: Some(50),
+            exclude_from_capture: Some(true),
+            always_on_top: Some(false),
+            style: Some(dressed()),
+            ..CreateOverlay::of(monitor)
+        });
+        assert!(rig.wait_until(Duration::from_secs(5), |rig| rig.presented(first) >= 2));
+        // The pointer rests on it, the controls show, and it is held.
+        rig.pointer(first, PointerAction::Move, (START.x + 60, START.y + 120));
+        assert!(rig.probe(first).controls_shown);
+        rig.pointer(first, PointerAction::Down, (START.x + 60, START.y + 120));
+        assert!(rig.probe(first).dragging);
+        rig.close(first);
+        assert_eq!(rig.diagnostics().panels_pooled, 1);
+
+        let second = rig.create(CreateOverlay {
+            frame: Some(Rect::new(360, 240, 400, 300)),
+            ..CreateOverlay::of(monitor)
+        });
+        assert_eq!(rig.diagnostics().panels_reused, 1, "the window is reused");
+        let probe = rig.probe(second);
+        assert_eq!(probe.frame, Rect::new(360, 240, 400, 300));
+        assert_eq!(probe.pixel_size, Size::new(400, 300));
+        assert_eq!(probe.opacity_percent, 100);
+        assert!(probe.always_on_top && !probe.click_through && !probe.excluded_from_capture);
+        assert!(!probe.has_shadow && probe.opaque);
+        assert!(!probe.controls_shown && !probe.dragging);
+        // The hand that held the first overlay holds nothing now.
+        rig.pointer(second, PointerAction::Move, (900, 700));
+        rig.pointer(second, PointerAction::Up, (900, 700));
+        assert_eq!(rig.probe(second).frame, Rect::new(360, 240, 400, 300));
+        assert!(rig.deliver_events().is_empty());
+        rig.close_all();
+        Ok(())
+    }
+
+    fn a_frozen_overlay_is_drawn_again_when_its_look_changes(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            ..CreateOverlay::of(monitor)
+        });
+        assert!(rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 3));
+        rig.update(
+            id,
+            OverlayPatch {
+                frozen: Some(true),
+                ..OverlayPatch::default()
+            },
+        );
+        // The frame it stops on, and whatever was on its way, lands.
+        rig.pump(Duration::from_millis(300));
+        rig.reset_stats();
+        rig.pump(Duration::from_millis(300));
+        assert_eq!(rig.stats(id).received, 0, "a frozen overlay draws nothing");
+
+        // A new look is drawn at once, from the frame it stopped on.
+        rig.update(
+            id,
+            OverlayPatch {
+                style: Some(dressed()),
+                ..OverlayPatch::default()
+            },
+        );
+        assert!(
+            rig.wait_until(Duration::from_secs(3), |rig| rig.presented(id) >= 1),
+            "the new look is drawn while frozen"
+        );
+        // And so is a new size.
+        rig.update(
+            id,
+            OverlayPatch {
+                frame: Some(Rect::new(300, 200, 480, 270)),
+                ..OverlayPatch::default()
+            },
+        );
+        assert!(
+            rig.wait_until(Duration::from_secs(3), |rig| rig.presented(id) >= 2),
+            "the new size is drawn while frozen"
+        );
+        rig.pump(Duration::from_millis(400));
+        let frozen = rig.stats(id);
+        assert!(
+            frozen.received <= 3,
+            "one picture per change, not a stream: {frozen:?}"
+        );
+        assert_eq!(frozen.failed, 0);
+
+        rig.update(
+            id,
+            OverlayPatch {
+                frozen: Some(false),
+                ..OverlayPatch::default()
+            },
+        );
+        assert!(
+            rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 8),
+            "frames return when it runs again"
+        );
+        rig.close_all();
+        Ok(())
+    }
+
+    fn privacy_mode_takes_sensitive_overlays_off_the_screen(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let private = rig.create(CreateOverlay {
+            frame: Some(frame(0)),
+            sensitive: Some(true),
+            ..CreateOverlay::of(monitor)
+        });
+        let public = rig.create(CreateOverlay {
+            frame: Some(frame(1)),
+            ..CreateOverlay::of(monitor)
+        });
+        assert!(rig.probe(private).visible && rig.probe(public).visible);
+
+        assert!(rig.call(|engine| engine.set_privacy_mode(true)));
+        assert!(!rig.probe(private).visible, "the sensitive one is gone");
+        assert!(rig.probe(public).visible, "the other one stays");
+        let info = rig.engine.overlay(private).expect("overlay");
+        assert!(info.hidden_by_privacy_mode && info.config.visible);
+
+        assert!(rig.call(|engine| engine.set_privacy_mode(false)));
+        assert!(rig.probe(private).visible, "and back when the mode ends");
+        rig.reset_stats();
+        assert!(
+            rig.wait_until(Duration::from_secs(5), |rig| rig.presented(private) >= 2),
+            "it draws again"
+        );
+        rig.close_all();
+        Ok(())
+    }
+
+    fn the_user_moves_an_overlay_and_the_engine_learns_where_it_went(
+        mtm: MainThreadMarker,
+    ) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            snap: Some(false),
+            ..CreateOverlay::of(monitor)
+        });
+        let before = rig.probe(id);
+        let scale = f64::from(before.scale_percent) / 100.0;
+
+        // Held by its body, the overlay goes where the pointer goes.
+        rig.pointer(id, PointerAction::Down, (460, 290));
+        assert!(rig.probe(id).dragging, "the overlay is held");
+        rig.pointer(id, PointerAction::Move, (360, 390));
+        assert_eq!(rig.probe(id).frame, Rect::new(200, 300, 320, 180));
+        rig.pointer(id, PointerAction::Move, (540, 250));
+        let landed = Rect::new(380, 160, 320, 180);
+        let held = rig.probe(id);
+        assert_eq!(held.frame, landed);
+        // The window itself went along: 80 pixels right and 40 up, and
+        // AppKit counts upwards.
+        assert!(
+            (held.points.0 - before.points.0 - 80.0 / scale).abs() < 1.0
+                && (held.points.1 - before.points.1 - 40.0 / scale).abs() < 1.0,
+            "from {before:?} to {held:?}"
+        );
+        assert_eq!(
+            rig.recorded_frame(id),
+            START,
+            "nothing is reported while the overlay is on its way"
+        );
+        assert!(rig.deliver_events().is_empty());
+        // A change that has nothing to do with the frame leaves it in the hand.
+        rig.update(
+            id,
+            OverlayPatch {
+                opacity_percent: Some(60),
+                ..OverlayPatch::default()
+            },
+        );
+        let probe = rig.probe(id);
+        assert!(probe.dragging && probe.frame == landed && probe.opacity_percent == 60);
+
+        rig.pointer(id, PointerAction::Up, (540, 250));
+        assert!(!rig.probe(id).dragging);
+        let events = rig.deliver_events();
+        assert_eq!(
+            events,
+            [BackendEvent::SurfaceMoved {
+                overlay: id,
+                frame: landed
+            }],
+            "one report, when the overlay is let go"
+        );
+        assert_eq!(rig.recorded_frame(id), landed);
+        let probe = rig.probe(id);
+        assert_eq!(probe.frame, landed);
+        assert_eq!(
+            probe.points, held.points,
+            "the engine's answer moves nothing"
+        );
+
+        // Moves of the pointer after that do nothing.
+        rig.pointer(id, PointerAction::Move, (300, 300));
+        assert_eq!(rig.probe(id).frame, landed);
+
+        // The description wins over the hand: a frame given mid-drag ends it.
+        rig.pointer(id, PointerAction::Down, (540, 250));
+        rig.pointer(id, PointerAction::Move, (560, 270));
+        assert_eq!(rig.probe(id).frame, Rect::new(400, 180, 320, 180));
+        rig.update(
+            id,
+            OverlayPatch {
+                frame: Some(START),
+                ..OverlayPatch::default()
+            },
+        );
+        let probe = rig.probe(id);
+        assert!(!probe.dragging && probe.frame == START, "{probe:?}");
+        assert!(
+            (probe.points.0 - before.points.0).abs() < 1.0
+                && (probe.points.1 - before.points.1).abs() < 1.0,
+            "the window is back where it began"
+        );
+        rig.pointer(id, PointerAction::Up, (560, 270));
+        assert!(
+            rig.deliver_events().is_empty(),
+            "a drag that was ended reports nothing"
+        );
+
+        // Let go twice before the engine hears of the first time: its
+        // answer to the first report does not take the overlay back.
+        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, PointerAction::Move, (480, 310));
+        rig.pointer(id, PointerAction::Up, (480, 310));
+        rig.pointer(id, PointerAction::Down, (480, 310));
+        rig.pointer(id, PointerAction::Move, (520, 350));
+        rig.pointer(id, PointerAction::Up, (520, 350));
+        let second = Rect::new(360, 260, 320, 180);
+        let at_second = rig.probe(id);
+        assert_eq!(at_second.frame, second);
+        assert_eq!(rig.deliver_events().len(), 2);
+        assert_eq!(rig.recorded_frame(id), second);
+        let probe = rig.probe(id);
+        assert_eq!(probe.frame, second);
+        assert_eq!(probe.points, at_second.points, "the answers move nothing");
+        rig.update(
+            id,
+            OverlayPatch {
+                frame: Some(START),
+                ..OverlayPatch::default()
+            },
+        );
+        assert_eq!(rig.probe(id).frame, START);
+
+        // A drag that ends because the overlay stops taking the pointer
+        // ends where the window is, and the engine learns it.
+        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, PointerAction::Move, (480, 310));
+        let left_at = Rect::new(320, 220, 320, 180);
+        assert_eq!(rig.probe(id).frame, left_at);
+        rig.update(
+            id,
+            OverlayPatch {
+                click_through: Some(true),
+                ..OverlayPatch::default()
+            },
+        );
+        assert_eq!(
+            rig.deliver_events(),
+            [BackendEvent::SurfaceMoved {
+                overlay: id,
+                frame: left_at
+            }]
+        );
+        assert_eq!(rig.recorded_frame(id), left_at);
+        let probe = rig.probe(id);
+        assert!(!probe.dragging && probe.frame == left_at, "{probe:?}");
+        rig.close_all();
+        Ok(())
+    }
+
+    fn an_edge_resizes_and_a_locked_overlay_keeps_its_proportions(
+        mtm: MainThreadMarker,
+    ) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            snap: Some(false),
+            ..CreateOverlay::of(monitor)
+        });
+        assert!(rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 3));
+
+        // The right edge, in the middle of its height: only the width follows.
+        rig.pointer(id, PointerAction::Down, (START.x + 319, START.y + 90));
+        rig.pointer(id, PointerAction::Move, (START.x + 379, START.y + 120));
+        let wide = Rect::new(300, 200, 380, 180);
+        let probe = rig.probe(id);
+        assert_eq!(probe.frame, wide);
+        assert_eq!(
+            probe.pixel_size,
+            wide.size(),
+            "the picture has the new size while the edge is still held"
+        );
+        rig.pointer(id, PointerAction::Up, (START.x + 379, START.y + 120));
+        assert_eq!(
+            rig.deliver_events(),
+            [BackendEvent::SurfaceMoved {
+                overlay: id,
+                frame: wide
+            }]
+        );
+        assert_eq!(rig.recorded_frame(id), wide);
+        rig.reset_stats();
+        assert!(
+            rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 3),
+            "the overlay keeps drawing at its new size"
+        );
+        assert_eq!(rig.stats(id).failed, 0);
+
+        // The top-left corner with the proportions locked (19 to 9 now):
+        // the opposite corner stays, and the shape too.
+        rig.update(
+            id,
+            OverlayPatch {
+                aspect_locked: Some(true),
+                ..OverlayPatch::default()
+            },
+        );
+        rig.pointer(id, PointerAction::Down, (300, 200));
+        rig.pointer(id, PointerAction::Move, (200, 190));
+        rig.pointer(id, PointerAction::Up, (200, 190));
+        let frame = rig.probe(id).frame;
+        assert_eq!(
+            (frame.x + frame.width as i32, frame.y + frame.height as i32),
+            (680, 380),
+            "the corner that was not held stays where it is"
+        );
+        assert!(frame.width > 380, "{frame:?}");
+        let off = i64::from(frame.width) * 9 - i64::from(frame.height) * 19;
+        assert!(off.abs() <= 19, "{frame:?} is not 19 to 9");
+        // Shift turns the lock off for one drag: only the width follows.
+        rig.deliver_events();
+        let locked = rig.recorded_frame(id);
+        assert_eq!(locked, frame);
+        let right = (frame.x + frame.width as i32 - 1, frame.y + 60);
+        let free = DragKeys {
+            flip_aspect_lock: true,
+            ..DragKeys::default()
+        };
+        rig.pointer(id, PointerAction::Down, right);
+        rig.pointer_with(id, PointerAction::Move, (right.0 - 50, right.1), free);
+        rig.pointer(id, PointerAction::Up, (right.0 - 50, right.1));
+        let narrow = rig.probe(id).frame;
+        assert_eq!(
+            (narrow.width, narrow.height),
+            (frame.width - 50, frame.height)
+        );
+        rig.close_all();
+        Ok(())
+    }
+
+    fn a_dragged_overlay_snaps_to_other_overlays(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let start = Rect::new(300, 200, 240, 180);
+        let id = rig.create(CreateOverlay {
+            frame: Some(start),
+            ..CreateOverlay::of(monitor)
+        });
+        // A second overlay to the right, with a gap.
+        let other = Rect::new(620, 200, 200, 180);
+        rig.create(CreateOverlay {
+            frame: Some(other),
+            ..CreateOverlay::of(monitor)
+        });
+
+        let hold = (start.x + 120, start.y + 90);
+        rig.pointer(id, PointerAction::Down, hold);
+        // Its right edge 5 pixels from the other overlay's left: they touch.
+        rig.pointer(id, PointerAction::Move, (hold.0 + 75, hold.1));
+        let touching = Rect::new(other.x - 240, start.y, 240, 180);
+        assert_eq!(rig.probe(id).frame, touching);
+        // With Option held it is exactly where the pointer has it.
+        let free = DragKeys {
+            no_snap: true,
+            ..DragKeys::default()
+        };
+        rig.pointer_with(id, PointerAction::Move, (hold.0 + 75, hold.1), free);
+        assert_eq!(rig.probe(id).frame, Rect::new(375, 200, 240, 180));
+        // Far from everything it is free without any key.
+        rig.pointer(id, PointerAction::Move, (hold.0 - 60, hold.1 + 150));
+        assert_eq!(rig.probe(id).frame, Rect::new(240, 350, 240, 180));
+        rig.pointer(id, PointerAction::Move, (hold.0 + 75, hold.1));
+        rig.pointer(id, PointerAction::Up, (hold.0 + 75, hold.1));
+        rig.deliver_events();
+        assert_eq!(rig.recorded_frame(id), touching);
+        rig.close_all();
+        Ok(())
+    }
+
+    /// The middle of a floating control, in desktop pixels.
+    fn middle_of(rig: &Rig, id: OverlayId, control: OverlayControl) -> (i32, i32) {
+        let probe = rig.probe(id);
+        let layout = ControlLayout::for_surface(probe.frame.size(), probe.scale_percent)
+            .expect("room for the controls");
+        let place = layout
+            .buttons
+            .iter()
+            .find(|(candidate, _)| *candidate == control)
+            .expect("the control")
+            .1;
+        (
+            probe.frame.x + place.x + (place.width / 2) as i32,
+            probe.frame.y + place.y + (place.height / 2) as i32,
+        )
+    }
+
+    fn the_controls_show_under_the_pointer_and_do_what_they_stand_for(
+        mtm: MainThreadMarker,
+    ) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            ..CreateOverlay::of(monitor)
+        });
+        assert!(rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 2));
+        let body = (START.x + 60, START.y + 140);
+        assert!(!rig.probe(id).controls_shown, "nothing shows by itself");
+        rig.pointer(id, PointerAction::Move, body);
+        assert!(
+            rig.probe(id).controls_shown,
+            "the controls show while the pointer is on the overlay"
+        );
+        rig.pointer(id, PointerAction::Leave, (0, 0));
+        assert!(!rig.probe(id).controls_shown, "and go when it leaves");
+        rig.pointer(id, PointerAction::Move, body);
+
+        // A press that is let go somewhere else does nothing.
+        let freeze = middle_of(&rig, id, OverlayControl::ToggleFrozen);
+        rig.pointer(id, PointerAction::Down, freeze);
+        assert!(
+            !rig.probe(id).dragging,
+            "a control does not move the overlay"
+        );
+        rig.pointer(id, PointerAction::Up, body);
+        assert!(rig.deliver_events().is_empty());
+
+        // Freeze.
+        rig.click(id, freeze);
+        assert_eq!(
+            rig.deliver_events(),
+            [BackendEvent::ControlPressed {
+                overlay: id,
+                control: OverlayControl::ToggleFrozen
+            }]
+        );
+        let info = rig.engine.overlay(id).expect("overlay");
+        assert!(info.frozen, "the first control freezes the overlay");
+        assert_eq!(info.config.frame, START);
+        assert!(rig.probe(id).controls_shown, "the controls stay, repainted");
+
+        // The controls go while the overlay is dragged and come back after.
+        rig.pointer(id, PointerAction::Down, body);
+        let probe = rig.probe(id);
+        assert!(probe.dragging && !probe.controls_shown);
+        rig.pointer(id, PointerAction::Up, body);
+        assert!(rig.probe(id).controls_shown);
+        assert!(rig.deliver_events().is_empty(), "it was not moved");
+
+        // And run again.
+        rig.click(id, freeze);
+        rig.deliver_events();
+        assert!(!rig.engine.overlay(id).expect("overlay").frozen);
+
+        // Close.
+        let close = middle_of(&rig, id, OverlayControl::Close);
+        rig.click(id, close);
+        rig.deliver_events();
+        assert!(
+            rig.engine.overlay(id).is_err(),
+            "the last control closes the overlay"
+        );
+        assert_eq!(rig.diagnostics().sessions, 0);
+        Ok(())
+    }
+
+    fn an_overlay_the_mouse_passes_through_shows_no_controls(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            ..CreateOverlay::of(monitor)
+        });
+        let body = (START.x + 60, START.y + 140);
+        rig.pointer(id, PointerAction::Move, body);
+        assert!(rig.probe(id).controls_shown);
+
+        // The control that lets the mouse through takes the controls with it.
+        let through = middle_of(&rig, id, OverlayControl::EnableClickThrough);
+        rig.click(id, through);
+        rig.deliver_events();
+        let probe = rig.probe(id);
+        assert!(
+            probe.click_through,
+            "the middle control lets the mouse through"
+        );
+        assert!(!probe.controls_shown);
+        assert!(
+            rig.engine
+                .overlay(id)
+                .is_ok_and(|info| info.config.click_through)
+        );
+        // Nothing the pointer does reaches it now.
+        rig.pointer(id, PointerAction::Move, body);
+        rig.pointer(id, PointerAction::Down, body);
+        rig.pointer(id, PointerAction::Move, (body.0 + 50, body.1));
+        rig.pointer(id, PointerAction::Up, (body.0 + 50, body.1));
+        let probe = rig.probe(id);
+        assert!(!probe.controls_shown && !probe.dragging && probe.frame == START);
+        assert!(rig.deliver_events().is_empty());
+
+        // An overlay without controls shows none either.
+        rig.update(
+            id,
+            OverlayPatch {
+                click_through: Some(false),
+                show_controls: Some(false),
+                ..OverlayPatch::default()
+            },
+        );
+        rig.pointer(id, PointerAction::Move, body);
+        assert!(!rig.probe(id).controls_shown);
+        rig.close_all();
         Ok(())
     }
 }

@@ -19,9 +19,10 @@ use dispatch2::{
     DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
 };
 use ulo_core::engine::{
-    AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, SessionEndReason, SessionId,
-    SessionTuning,
+    AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, OverlayStyle, SessionEndReason,
+    SessionId, SessionTuning,
 };
+use ulo_core::view::ViewSpec;
 use ulo_core::{Rect, RefreshRate, Size};
 
 use crate::activity::ActivityGauge;
@@ -49,6 +50,13 @@ const WATCH_LEEWAY: Duration = Duration::from_millis(500);
 /// nothing; the rare frame keeps the picture a returning overlay starts
 /// with reasonably fresh.
 const NO_DEMAND_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many frozen overlays of one session keep the frame they stopped on,
+/// to draw it again when their size or look changes. A kept frame is one of
+/// the few surfaces the capture cycles through, and a capture left with too
+/// few of them stalls. A frozen overlay beyond this number keeps its
+/// picture as it is until it runs again.
+const MAX_STILLS: usize = 2;
 
 /// What a session captures, for the checks a hub makes by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +89,12 @@ pub(crate) struct View {
     /// In source pixels.
     pub crop: Option<Rect>,
     pub rate: RefreshRate,
+    /// Fit, magnification and pan.
+    pub fit: ViewSpec,
+    /// Corners, border and background.
+    pub style: OverlayStyle,
+    /// Scale of the display the overlay is on.
+    pub scale_percent: u32,
 }
 
 impl View {
@@ -253,6 +267,8 @@ struct Connection {
     outlet: Outlet,
     view: SharedView,
     pacer: FramePacer,
+    /// The frame a frozen overlay stopped on, see [`MAX_STILLS`].
+    still: Option<Frame>,
 }
 
 impl Connection {
@@ -264,6 +280,8 @@ impl Connection {
         if !view.wants_frames() {
             return;
         }
+        // An overlay that runs again has no use for the frame it stopped on.
+        self.still = None;
         self.pacer.set_rate(view.rate);
         if forced {
             self.pacer.reset();
@@ -271,12 +289,40 @@ impl Connection {
         if !self.pacer.admit(now) {
             return;
         }
-        let params = DrawParams {
-            crop: view
-                .crop
-                .and_then(|crop| crop_in_frame(crop, source_size, frame.size())),
-        };
-        self.outlet.submit(frame.clone(), params, forced);
+        self.outlet.submit(
+            frame.clone(),
+            draw_params(&view, source_size, frame),
+            forced,
+        );
+    }
+
+    /// Draws the frame a frozen overlay stopped on again, as the overlay
+    /// looks now. `may_keep` says that the overlay stops right now and the
+    /// session does not keep too many frames already: `newest`, the newest
+    /// frame of the session, is then the one it stops on. An overlay
+    /// without such a frame keeps the picture it has; a frame that came
+    /// after it stopped is never shown in it.
+    fn draw_still(
+        &mut self,
+        newest: Option<&Frame>,
+        source_size: Size,
+        may_keep: bool,
+        forced: bool,
+    ) {
+        let view = *lock(&self.view);
+        if !view.visible || !view.frozen {
+            return;
+        }
+        if self.still.is_none() && may_keep {
+            self.still = newest.cloned();
+        }
+        if let Some(still) = &self.still {
+            self.outlet.submit(
+                still.clone(),
+                draw_params(&view, source_size, still),
+                forced,
+            );
+        }
     }
 
     /// Whether the overlay wants frames and does not show `frame`: its
@@ -286,6 +332,18 @@ impl Connection {
     /// source has left.
     fn is_behind(&self, frame: &Frame) -> bool {
         !self.outlet.shows(frame) && lock(&self.view).wants_frames()
+    }
+}
+
+/// How `frame` is drawn for an overlay that wants `view`.
+fn draw_params(view: &View, source_size: Size, frame: &Frame) -> DrawParams {
+    DrawParams {
+        crop: view
+            .crop
+            .and_then(|crop| crop_in_frame(crop, source_size, frame.size())),
+        view: view.fit,
+        style: view.style,
+        scale_percent: view.scale_percent,
     }
 }
 
@@ -706,6 +764,7 @@ impl Hub {
             outlet,
             view,
             pacer: FramePacer::new(rate),
+            still: None,
         };
         if let Some(frame) = state.last_frame.clone() {
             connection.draw(&frame, state.source_size, now(), true);
@@ -722,20 +781,38 @@ impl Hub {
             .retain(|connection| connection.key != key);
     }
 
-    /// Draws the newest frame into one overlay again, after its description
-    /// changed in a way the next frame alone would show too late or, with a
-    /// still source, never.
-    pub(crate) fn refresh(&self, key: u64) {
+    /// Draws one overlay's picture again, after its description changed in
+    /// a way the next frame alone would show too late or, with a still
+    /// source, never: the newest frame for an overlay that runs, the frame
+    /// it stopped on for a frozen one. `forced` gives the picture its turn
+    /// even while an earlier one is being drawn; without it, it is dropped
+    /// then, which suits a stream of changes such as a resize by hand.
+    /// `stops` says that the overlay became frozen with this change, so
+    /// that the newest frame is the one it stops on.
+    pub(crate) fn refresh(&self, key: u64, forced: bool, stops: bool) {
         let mut state = lock(&self.state);
-        if state.closed || self.ended().is_some() {
+        if state.closed {
             return;
         }
-        let Some(frame) = state.last_frame.clone() else {
+        let ended = self.ended().is_some();
+        let newest = state.last_frame.clone();
+        let source_size = state.source_size;
+        let stills = state
+            .connections
+            .iter()
+            .filter(|connection| connection.still.is_some())
+            .count();
+        let Some(connection) = state.connections.iter_mut().find(|c| c.key == key) else {
             return;
         };
-        let source_size = state.source_size;
-        if let Some(connection) = state.connections.iter_mut().find(|c| c.key == key) {
-            connection.draw(&frame, source_size, now(), true);
+        connection.draw_still(
+            newest.as_ref(),
+            source_size,
+            stops && stills < MAX_STILLS,
+            forced,
+        );
+        if !ended && let Some(frame) = &newest {
+            connection.draw(frame, source_size, now(), forced);
         }
     }
 

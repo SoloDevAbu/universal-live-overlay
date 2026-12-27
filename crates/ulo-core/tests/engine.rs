@@ -3,12 +3,15 @@
 
 use std::time::Duration;
 
+use ulo_core::controls::OverlayControl;
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::fake::{FakeBackend, FakeCall, FakeHandle, FakeStats, sample_sources};
 use ulo_core::engine::{
-    BackendError, BackendEvent, CaptureTarget, ConfigError, CreateOverlay, Engine, EngineError,
-    EngineSettings, EngineStats, OverlayId, OverlayInfo, OverlayPatch, OverlayState,
-    PermissionState, SessionEndReason, SessionId,
+    BackendError, BackendEvent, CaptureTarget, Color, ConfigError, CreateOverlay, Engine,
+    EngineError, EngineSettings, EngineStats, OverlayId, OverlayInfo, OverlayPatch, OverlayState,
+    OverlayStyle, PermissionState, SessionEndReason, SessionId,
 };
+use ulo_core::view::{ContentFit, ViewSpec};
 use ulo_core::{Rect, RefreshRate, Size};
 
 const MONITOR: CaptureTarget = CaptureTarget::monitor(1);
@@ -116,7 +119,7 @@ fn a_new_overlay_is_live_and_shows_its_source() {
     assert_eq!(session.tuning.resolution_scale_percent, 100);
 
     let surface = fake.surface(overlay.id).expect("surface");
-    assert_eq!(surface.spec, overlay.config.surface_spec(false));
+    assert_eq!(surface.spec, overlay.config.surface_spec(false, false));
     assert_eq!(surface.session, Some(session.id));
     assert_eq!(engine.overlays(), vec![overlay.clone()]);
     assert_eq!(engine.overlay(overlay.id), Ok(overlay));
@@ -447,7 +450,7 @@ fn a_patch_reaches_the_window() {
     let info = patch(&mut engine, overlay.id, changes);
     assert_eq!(info.config.name, "Chart");
     let spec = fake.surface(overlay.id).expect("surface").spec;
-    assert_eq!(spec, info.config.surface_spec(false));
+    assert_eq!(spec, info.config.surface_spec(false, false));
     assert_eq!(spec.crop, Some(Rect::new(100, 100, 300, 200)));
     assert_eq!(spec.frame, Rect::new(10, 20, 300, 200));
     assert_eq!(spec.opacity_percent, 60);
@@ -538,7 +541,7 @@ fn a_window_that_cannot_take_the_change_is_put_back() {
     assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
     assert_eq!(
         fake.surface(overlay.id).expect("surface").spec,
-        overlay.config.surface_spec(false)
+        overlay.config.surface_spec(false, false)
     );
     assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps30));
 }
@@ -994,6 +997,9 @@ fn a_resized_source_and_a_moved_window_update_the_record() {
         engine.overlay(overlay.id).expect("overlay").config.frame,
         frame
     );
+    // The backend is told the frame as well: a description that was on its
+    // way while the user let go would otherwise leave the window elsewhere.
+    assert_eq!(fake.surface(overlay.id).expect("surface").spec.frame, frame);
 
     assert!(!engine.handle_event(BackendEvent::SurfaceMoved {
         overlay: OverlayId(999),
@@ -1024,7 +1030,7 @@ fn a_closed_overlays_window_is_reused_by_the_next_overlay() {
         reused.frames_presented, 0,
         "nothing of the earlier overlay is carried over"
     );
-    assert_eq!(reused.spec, second.config.surface_spec(false));
+    assert_eq!(reused.spec, second.config.surface_spec(false, false));
     assert_eq!(
         fake.stats(),
         FakeStats {
@@ -1244,7 +1250,7 @@ fn a_move_whose_new_description_is_rejected_returns_to_the_old_source() {
 
     assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
     let surface = fake.surface(overlay.id).expect("surface");
-    assert_eq!(surface.spec, overlay.config.surface_spec(false));
+    assert_eq!(surface.spec, overlay.config.surface_spec(false, false));
     assert_eq!(surface.session, Some(session_of(&fake, MONITOR)));
     assert!(fake.session_for(WINDOW).is_none());
     assert_eq!(
@@ -1404,4 +1410,458 @@ fn reconnecting_refreshes_what_is_known_about_the_source() {
     let info = engine.reconnect_overlay(overlay.id).expect("reconnect");
     assert_eq!(info.state, OverlayState::Live);
     assert_eq!(info.config.source.label.reveal(), "Sample video, part 2");
+}
+
+// ------------------------------------------------- appearance and the view
+
+#[test]
+fn a_new_overlay_is_the_bare_picture_and_can_be_dressed() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    assert_eq!(overlay.config.style, OverlayStyle::default());
+    assert_eq!(overlay.config.view, ViewSpec::default());
+    assert!(overlay.config.snap && overlay.config.show_controls);
+    assert!(!overlay.config.aspect_locked && !overlay.config.sensitive);
+
+    let style = OverlayStyle {
+        corner_radius: 12,
+        border_width: 2,
+        border_color: Color::rgba(255, 128, 0, 255),
+        shadow: true,
+        background: Color::rgba(0, 0, 0, 0),
+    };
+    let view = ViewSpec {
+        fit: ContentFit::Cover,
+        zoom_percent: 250,
+        pan_x: -300,
+        pan_y: 1000,
+    };
+    let dressed = patch(
+        &mut engine,
+        overlay.id,
+        OverlayPatch {
+            style: Some(style),
+            view: Some(view),
+            aspect_locked: Some(true),
+            snap: Some(false),
+            show_controls: Some(false),
+            ..Default::default()
+        },
+    );
+    assert_eq!((dressed.config.style, dressed.config.view), (style, view));
+    let spec = fake.surface(overlay.id).expect("surface").spec;
+    assert_eq!((spec.style, spec.view), (style, view));
+    assert!(spec.aspect_locked && !spec.snap && !spec.show_controls);
+    // Nothing of this needs another capture or changes its demand.
+    assert_eq!(fake.stats().sessions_started, 1);
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps30));
+}
+
+#[test]
+fn a_request_can_carry_the_whole_look_of_an_overlay() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        style: Some(OverlayStyle {
+            corner_radius: 8,
+            ..OverlayStyle::default()
+        }),
+        view: Some(ViewSpec {
+            zoom_percent: 200,
+            ..ViewSpec::default()
+        }),
+        aspect_locked: Some(true),
+        snap: Some(false),
+        show_controls: Some(false),
+        sensitive: Some(true),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let overlay = engine.create_overlay(&request).expect("create");
+    let spec = fake.surface(overlay.id).expect("surface").spec;
+    assert_eq!(spec.style.corner_radius, 8);
+    assert_eq!(spec.view.zoom_percent, 200);
+    assert!(spec.aspect_locked && !spec.snap && !spec.show_controls);
+    assert!(overlay.config.sensitive);
+}
+
+#[test]
+fn a_look_out_of_range_is_rejected_and_changes_nothing() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    let cases = [
+        (
+            OverlayPatch {
+                style: Some(OverlayStyle {
+                    corner_radius: 65,
+                    ..OverlayStyle::default()
+                }),
+                ..Default::default()
+            },
+            ConfigError::CornerRadiusOutOfRange,
+        ),
+        (
+            OverlayPatch {
+                style: Some(OverlayStyle {
+                    border_width: 17,
+                    ..OverlayStyle::default()
+                }),
+                ..Default::default()
+            },
+            ConfigError::BorderWidthOutOfRange,
+        ),
+        (
+            OverlayPatch {
+                view: Some(ViewSpec {
+                    zoom_percent: 99,
+                    ..ViewSpec::default()
+                }),
+                ..Default::default()
+            },
+            ConfigError::ZoomOutOfRange,
+        ),
+        (
+            OverlayPatch {
+                view: Some(ViewSpec {
+                    pan_x: 1001,
+                    ..ViewSpec::default()
+                }),
+                ..Default::default()
+            },
+            ConfigError::PanOutOfRange,
+        ),
+    ];
+    for (bad, expected) in cases {
+        assert_eq!(
+            engine.update_overlay(overlay.id, &bad),
+            Err(EngineError::Invalid(expected))
+        );
+    }
+    assert_eq!(engine.overlay(overlay.id).expect("overlay"), overlay);
+    assert_eq!(
+        fake.surface(overlay.id).expect("surface").spec,
+        overlay.config.surface_spec(false, false)
+    );
+}
+
+// ------------------------------------------------------------ privacy mode
+
+fn sensitive(sensitive: bool) -> OverlayPatch {
+    OverlayPatch {
+        sensitive: Some(sensitive),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_sensitive_overlay_is_kept_out_of_other_applications_captures() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    assert!(
+        !fake
+            .surface(overlay.id)
+            .expect("surface")
+            .spec
+            .exclude_from_capture
+    );
+    let marked = patch(&mut engine, overlay.id, sensitive(true));
+    // The user's own setting is not rewritten; the window is told.
+    assert!(!marked.config.exclude_from_capture);
+    assert!(
+        fake.surface(overlay.id)
+            .expect("surface")
+            .spec
+            .exclude_from_capture
+    );
+    assert_eq!(marked.state, OverlayState::Live);
+    patch(&mut engine, overlay.id, sensitive(false));
+    assert!(
+        !fake
+            .surface(overlay.id)
+            .expect("surface")
+            .spec
+            .exclude_from_capture
+    );
+}
+
+#[test]
+fn privacy_mode_takes_sensitive_overlays_off_the_screen_and_brings_them_back() {
+    let (mut engine, fake) = setup();
+    let private = create(&mut engine, WINDOW);
+    let public = create(&mut engine, WINDOW);
+    patch(&mut engine, private.id, sensitive(true));
+    let session = session_of(&fake, WINDOW);
+
+    assert!(!engine.privacy_mode());
+    assert!(engine.set_privacy_mode(true));
+    assert!(engine.privacy_mode());
+    let hidden = engine.overlay(private.id).expect("overlay");
+    assert_eq!(hidden.state, OverlayState::Hidden);
+    assert!(hidden.hidden_by_privacy_mode);
+    assert!(hidden.config.visible, "the user's own choice is kept");
+    assert!(!fake.surface(private.id).expect("surface").spec.visible);
+    let other = engine.overlay(public.id).expect("overlay");
+    assert_eq!(other.state, OverlayState::Live);
+    assert!(!other.hidden_by_privacy_mode);
+
+    // A hidden overlay draws nothing.
+    fake.deliver_frames(session, Duration::ZERO, SECOND, SOURCE_60);
+    assert_eq!(presented(&fake, private.id), 0);
+    assert!(presented(&fake, public.id) > 0);
+
+    // Switching it on again changes nothing.
+    assert!(!engine.set_privacy_mode(true));
+
+    assert!(engine.set_privacy_mode(false));
+    let back = engine.overlay(private.id).expect("overlay");
+    assert_eq!(back.state, OverlayState::Live);
+    assert!(!back.hidden_by_privacy_mode);
+    assert!(fake.surface(private.id).expect("surface").spec.visible);
+}
+
+#[test]
+fn a_capture_only_sensitive_overlays_watch_rests_during_privacy_mode() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, MONITOR);
+    patch(&mut engine, overlay.id, sensitive(true));
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps30));
+    engine.set_privacy_mode(true);
+    assert_eq!(demand(&fake, MONITOR), None);
+    assert_eq!(fake.stats().live_sessions, 1, "the capture is not ended");
+    engine.set_privacy_mode(false);
+    assert_eq!(demand(&fake, MONITOR), Some(RefreshRate::Fps30));
+    assert_eq!(fake.stats().sessions_started, 1);
+}
+
+#[test]
+fn privacy_mode_also_covers_overlays_made_or_marked_while_it_is_on() {
+    let (mut engine, fake) = setup();
+    engine.set_privacy_mode(true);
+    let request = CreateOverlay {
+        sensitive: Some(true),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let born_hidden = engine.create_overlay(&request).expect("create");
+    assert_eq!(born_hidden.state, OverlayState::Hidden);
+    assert!(born_hidden.hidden_by_privacy_mode);
+    assert!(!fake.surface(born_hidden.id).expect("surface").spec.visible);
+    assert_eq!(demand(&fake, WINDOW), None);
+
+    let later = create(&mut engine, WINDOW);
+    assert_eq!(later.state, OverlayState::Live);
+    let marked = patch(&mut engine, later.id, sensitive(true));
+    assert_eq!(marked.state, OverlayState::Hidden);
+    let unmarked = patch(&mut engine, later.id, sensitive(false));
+    assert_eq!(unmarked.state, OverlayState::Live);
+    assert!(fake.surface(later.id).expect("surface").spec.visible);
+}
+
+#[test]
+fn an_overlay_the_user_hid_stays_hidden_when_privacy_mode_ends() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    patch(&mut engine, overlay.id, hide());
+    // Nothing to do for an overlay that is hidden already.
+    assert!(!engine.set_privacy_mode(true));
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert!(!info.hidden_by_privacy_mode);
+    assert!(!engine.set_privacy_mode(false));
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").state,
+        OverlayState::Hidden
+    );
+    assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
+}
+
+#[test]
+fn privacy_mode_hides_what_it_can_when_a_window_refuses() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, WINDOW);
+    let second = create(&mut engine, MONITOR);
+    patch(&mut engine, first.id, sensitive(true));
+    patch(&mut engine, second.id, sensitive(true));
+    // The window refuses, also when asked a second time.
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    assert!(engine.set_privacy_mode(true));
+    assert!(!fake.surface(second.id).expect("surface").spec.visible);
+    assert!(
+        engine
+            .overlay(second.id)
+            .expect("overlay")
+            .hidden_by_privacy_mode
+    );
+    // What is still on the screen is not reported as hidden.
+    assert!(fake.surface(first.id).expect("surface").spec.visible);
+    assert!(!engine.privacy_mode_settled());
+    let refused = engine.overlay(first.id).expect("overlay");
+    assert!(!refused.hidden_by_privacy_mode);
+    assert!(refused.config.visible);
+    // Asking for the mode again tries the window again.
+    assert!(engine.set_privacy_mode(true));
+    assert!(engine.privacy_mode_settled());
+    assert!(!fake.surface(first.id).expect("surface").spec.visible);
+    assert!(
+        engine
+            .overlay(first.id)
+            .expect("overlay")
+            .hidden_by_privacy_mode
+    );
+}
+
+#[test]
+fn a_window_that_refuses_privacy_mode_once_is_asked_again_at_once() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    assert!(engine.set_privacy_mode(true));
+    assert!(engine.privacy_mode_settled());
+    assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
+}
+
+#[test]
+fn a_window_that_refused_privacy_mode_is_hidden_with_the_next_change() {
+    let (mut engine, fake) = setup();
+    let first = create(&mut engine, WINDOW);
+    let second = create(&mut engine, MONITOR);
+    patch(&mut engine, first.id, sensitive(true));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    engine.set_privacy_mode(true);
+    assert!(fake.surface(first.id).expect("surface").spec.visible);
+    // Any change, also to another overlay, is a chance to try again.
+    patch(&mut engine, second.id, rate(RefreshRate::Fps60));
+    assert!(!fake.surface(first.id).expect("surface").spec.visible);
+    assert!(engine.privacy_mode_settled());
+}
+
+// ------------------------------------------------- the user's own hands
+
+#[test]
+fn a_press_on_a_floating_control_does_what_the_control_stands_for() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let press = |control| BackendEvent::ControlPressed {
+        overlay: overlay.id,
+        control,
+    };
+
+    assert!(engine.handle_event(press(OverlayControl::ToggleFrozen)));
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").state,
+        OverlayState::Frozen
+    );
+    assert!(fake.surface(overlay.id).expect("surface").spec.frozen);
+    assert!(engine.handle_event(press(OverlayControl::ToggleFrozen)));
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").state,
+        OverlayState::Live
+    );
+
+    assert!(engine.handle_event(press(OverlayControl::EnableClickThrough)));
+    assert!(
+        engine
+            .overlay(overlay.id)
+            .expect("overlay")
+            .config
+            .click_through
+    );
+    assert!(
+        fake.surface(overlay.id)
+            .expect("surface")
+            .spec
+            .click_through
+    );
+
+    assert!(engine.handle_event(press(OverlayControl::Close)));
+    nothing_left(&engine, &fake);
+    // A press that was still on its way when the overlay closed.
+    assert!(!engine.handle_event(press(OverlayControl::ToggleFrozen)));
+    assert!(!engine.handle_event(press(OverlayControl::Close)));
+}
+
+#[test]
+fn overlays_left_on_a_monitor_that_is_gone_come_back_on_screen() {
+    let (mut engine, fake) = setup();
+    let request = |frame| CreateOverlay {
+        frame: Some(frame),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let stays = engine
+        .create_overlay(&request(Rect::new(100, 100, 400, 300)))
+        .expect("create");
+    let stranded = engine
+        .create_overlay(&request(Rect::new(2500, 300, 400, 300)))
+        .expect("create");
+    assert!(
+        !engine.bring_on_screen().expect("monitors"),
+        "all reachable"
+    );
+
+    // The second monitor is unplugged.
+    let mut sources = sample_sources();
+    sources.monitors.truncate(1);
+    fake.set_sources(sources);
+    assert!(engine.bring_on_screen().expect("monitors"));
+    let moved = engine.overlay(stranded.id).expect("overlay").config.frame;
+    assert_eq!(moved, Rect::new(1520, 300, 400, 300));
+    assert_eq!(
+        fake.surface(stranded.id).expect("surface").spec.frame,
+        moved
+    );
+    assert_eq!(
+        engine.overlay(stays.id).expect("overlay").config.frame,
+        Rect::new(100, 100, 400, 300)
+    );
+    assert!(!engine.bring_on_screen().expect("monitors"));
+}
+
+#[test]
+fn an_overlay_behind_the_taskbar_comes_back_into_the_free_part_of_its_monitor() {
+    let (mut engine, fake) = setup();
+    // One monitor whose lowest 40 pixels belong to the taskbar.
+    fake.set_desktop_layout(Some(DesktopLayout::from_pixels([(
+        1,
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1040),
+        100,
+        true,
+    )])));
+    let request = |frame| CreateOverlay {
+        frame: Some(frame),
+        ..CreateOverlay::of(WINDOW)
+    };
+    // Only its top edge shows above the taskbar.
+    let buried = engine
+        .create_overlay(&request(Rect::new(200, 1030, 400, 300)))
+        .expect("create");
+    assert!(engine.bring_on_screen().expect("layout"));
+    assert_eq!(
+        engine.overlay(buried.id).expect("overlay").config.frame,
+        Rect::new(200, 740, 400, 300)
+    );
+}
+
+#[test]
+fn overlays_come_back_on_screen_without_the_permission_to_capture() {
+    let (mut engine, fake) = setup();
+    let request = CreateOverlay {
+        frame: Some(Rect::new(9000, 300, 400, 300)),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let stranded = engine.create_overlay(&request).expect("create");
+    fake.set_desktop_layout(Some(DesktopLayout::from_pixels([(
+        1,
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1080),
+        100,
+        true,
+    )])));
+    // The list of sources cannot be read, the desktop can.
+    fake.set_permission(PermissionState::Denied);
+    assert!(engine.bring_on_screen().expect("layout"));
+    assert_eq!(
+        engine.overlay(stranded.id).expect("overlay").config.frame,
+        Rect::new(1520, 300, 400, 300)
+    );
 }

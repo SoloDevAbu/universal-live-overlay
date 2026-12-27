@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::controls::OverlayControl;
+use crate::desktop::DesktopLayout;
+
 use crate::engine::backend::{
     BackendCapabilities, BackendError, BackendEvent, CaptureBackend, CaptureSession,
     OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionKey, SessionTuning,
@@ -45,6 +48,9 @@ struct Entry<S> {
     /// The session the surface is connected to. `None` while the source is lost.
     session: Option<SessionId>,
     lost: Option<SessionEndReason>,
+    /// The window refused the last switch of privacy mode: it is not in the
+    /// state the mode asks for. Tried again with the next call.
+    privacy_unapplied: bool,
 }
 
 /// Owns the overlays of the running app.
@@ -62,6 +68,9 @@ pub struct Engine<B: CaptureBackend> {
     /// Set while captures are being restarted after a lost device, so that a
     /// restart which dies at once is not answered with yet another restart.
     recovering: bool,
+    /// While on, overlays marked sensitive are off the screen. Not saved:
+    /// the app starts with it off.
+    privacy_mode: bool,
 }
 
 impl<B: CaptureBackend> std::fmt::Debug for Engine<B> {
@@ -81,6 +90,7 @@ impl<B: CaptureBackend> Engine<B> {
             sessions: SessionManager::new(),
             created: 0,
             recovering: false,
+            privacy_mode: false,
         }
     }
 
@@ -154,7 +164,7 @@ impl<B: CaptureBackend> Engine<B> {
         let config =
             OverlayConfig::for_new(request, &source, &self.settings, self.created, &monitors)?;
         let mut lifecycle = Lifecycle::new();
-        let _ = lifecycle.set_visible(config.visible);
+        let _ = lifecycle.set_visible(config.shown(self.privacy_mode));
 
         // An id is spent even when creation fails, so the backend never sees
         // two surfaces with the same id.
@@ -164,7 +174,7 @@ impl<B: CaptureBackend> Engine<B> {
         // the app's own windows out of a capture once they exist.
         let surface = self
             .backend
-            .create_surface(id, &config.surface_spec(false))?;
+            .create_surface(id, &config.surface_spec(false, self.privacy_mode))?;
         self.overlays.insert(
             id,
             Entry {
@@ -173,6 +183,7 @@ impl<B: CaptureBackend> Engine<B> {
                 surface,
                 session: None,
                 lost: None,
+                privacy_unapplied: false,
             },
         );
         if let Err(error) = self.attach(id) {
@@ -201,6 +212,7 @@ impl<B: CaptureBackend> Engine<B> {
         id: OverlayId,
         patch: &OverlayPatch,
     ) -> Result<OverlayInfo, EngineError> {
+        self.settle_privacy_mode();
         let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
         let old_session = entry.session;
         let old_config = entry.config.clone();
@@ -233,10 +245,10 @@ impl<B: CaptureBackend> Engine<B> {
             None => new_target.is_some(),
         };
 
-        let spec = config.surface_spec(frozen);
-        let old_spec = old_config.surface_spec(old_frozen);
+        let spec = config.surface_spec(frozen, self.privacy_mode);
+        let old_spec = old_config.surface_spec(old_frozen, self.privacy_mode);
         let changed = if switch_session {
-            let demand = (config.visible && !frozen).then_some(config.refresh_rate);
+            let demand = (spec.visible && !frozen).then_some(config.refresh_rate);
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
         } else {
             self.apply_spec(id, &spec).inspect_err(|_| {
@@ -255,7 +267,7 @@ impl<B: CaptureBackend> Engine<B> {
             .get_mut(&id)
             .ok_or(EngineError::NotFound(id))?;
         entry.config = config;
-        let _ = entry.lifecycle.set_visible(entry.config.visible);
+        let _ = entry.lifecycle.set_visible(spec.visible);
         let _ = entry.lifecycle.set_frozen(frozen);
         let session = entry.session;
         if switch_session {
@@ -332,16 +344,187 @@ impl<B: CaptureBackend> Engine<B> {
                     frame.width.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
                     frame.height.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
                 );
-                match self.overlays.get_mut(&overlay) {
-                    // The window is already there. Only the record follows.
-                    Some(entry) if entry.config.frame != frame => {
-                        entry.config.frame = frame;
-                        true
+                let privacy_mode = self.privacy_mode;
+                let Some(entry) = self.overlays.get_mut(&overlay) else {
+                    return false;
+                };
+                let changed = entry.config.frame != frame;
+                entry.config.frame = frame;
+                // The window is already there, so this changes nothing on
+                // screen. It is sent all the same: a description that was
+                // on its way while the user let go still had the old frame
+                // and took the window back there, and a frame outside the
+                // limits must not stay either.
+                let spec = entry
+                    .config
+                    .surface_spec(entry.lifecycle.is_frozen(), privacy_mode);
+                if let Err(error) = entry.surface.apply(&spec) {
+                    tracing::warn!(%error, overlay = overlay.0, "could not confirm an overlay's place");
+                }
+                changed
+            }
+            BackendEvent::ControlPressed { overlay, control } => {
+                let done = match control {
+                    OverlayControl::Close => self.close_overlay(overlay).is_ok(),
+                    OverlayControl::ToggleFrozen => self
+                        .overlays
+                        .get(&overlay)
+                        .map(|entry| OverlayPatch {
+                            frozen: Some(!entry.lifecycle.is_frozen()),
+                            ..Default::default()
+                        })
+                        .is_some_and(|patch| self.update_overlay(overlay, &patch).is_ok()),
+                    OverlayControl::EnableClickThrough => {
+                        let patch = OverlayPatch {
+                            click_through: Some(true),
+                            ..Default::default()
+                        };
+                        self.update_overlay(overlay, &patch).is_ok()
                     }
-                    _ => false,
+                };
+                if !done {
+                    // The overlay was closed while the press was on its way,
+                    // or the backend refused. Nothing changed either way.
+                    tracing::debug!("a press on an overlay control had no effect");
+                }
+                done
+            }
+        }
+    }
+
+    /// Whether privacy mode is on.
+    pub fn privacy_mode(&self) -> bool {
+        self.privacy_mode
+    }
+
+    /// Switches privacy mode. While it is on, every overlay marked
+    /// sensitive is off the screen and draws nothing; the user's own
+    /// choice to show or hide an overlay is kept and applies again when
+    /// the mode ends. Returns whether any overlay changed.
+    ///
+    /// Hiding is tried for every sensitive overlay even when one fails:
+    /// the mode exists to get things off the screen.
+    pub fn set_privacy_mode(&mut self, on: bool) -> bool {
+        if self.privacy_mode == on {
+            // Asked again for what should already hold: a window that
+            // refused the last time gets another try.
+            return self.settle_privacy_mode();
+        }
+        self.privacy_mode = on;
+        let mut changed = false;
+        let mut sessions = Vec::new();
+        for (id, entry) in &mut self.overlays {
+            if !entry.config.sensitive || !entry.config.visible {
+                continue;
+            }
+            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            // A window that does not answer is asked a second time at once.
+            let applied = entry
+                .surface
+                .apply(&spec)
+                .or_else(|_| entry.surface.apply(&spec));
+            match applied {
+                Ok(()) => {
+                    entry.privacy_unapplied = false;
+                    let _ = entry.lifecycle.set_visible(spec.visible);
+                }
+                Err(error) => {
+                    // The window is as it was, and the record says so: an
+                    // overlay that is still on the screen is not reported
+                    // as hidden. The next call to the engine tries again.
+                    tracing::warn!(%error, overlay = id.0, "could not apply privacy mode to an overlay");
+                    entry.privacy_unapplied = true;
+                }
+            }
+            sessions.extend(entry.session);
+            changed = true;
+        }
+        sessions.sort_unstable();
+        sessions.dedup();
+        for session in sessions {
+            self.retune(session);
+        }
+        changed
+    }
+
+    /// Whether privacy mode is in effect for every overlay it concerns.
+    /// `false` after a window refused the last switch; the engine tries
+    /// again with every later call that changes or reports overlays.
+    pub fn privacy_mode_settled(&self) -> bool {
+        self.overlays.values().all(|entry| !entry.privacy_unapplied)
+    }
+
+    /// Tries again to bring the overlays whose window refused the last
+    /// switch of privacy mode in line with it. Returns whether any changed.
+    fn settle_privacy_mode(&mut self) -> bool {
+        if self.privacy_mode_settled() {
+            return false;
+        }
+        let on = self.privacy_mode;
+        let mut sessions = Vec::new();
+        for entry in self.overlays.values_mut() {
+            if !entry.privacy_unapplied {
+                continue;
+            }
+            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            if entry.surface.apply(&spec).is_ok() {
+                entry.privacy_unapplied = false;
+                let _ = entry.lifecycle.set_visible(spec.visible);
+                sessions.extend(entry.session);
+            }
+        }
+        sessions.sort_unstable();
+        sessions.dedup();
+        let changed = !sessions.is_empty();
+        for session in sessions {
+            self.retune(session);
+        }
+        changed
+    }
+
+    /// Moves every overlay that can no longer be reached onto a monitor:
+    /// after a monitor was disconnected or the arrangement changed. An
+    /// overlay enough of which is on a monitor stays where it is. Returns
+    /// whether any overlay moved.
+    pub fn bring_on_screen(&mut self) -> Result<bool, EngineError> {
+        self.settle_privacy_mode();
+        let layout = match self.backend.desktop_layout() {
+            Some(layout) => layout,
+            None => {
+                let monitors = self.backend.list_sources()?.monitors;
+                DesktopLayout::from_pixels(monitors.iter().map(|monitor| {
+                    (
+                        monitor.id,
+                        monitor.bounds,
+                        monitor.bounds,
+                        monitor.scale_percent,
+                        monitor.primary,
+                    )
+                }))
+            }
+        };
+        let moves: Vec<(OverlayId, Rect)> = self
+            .overlays
+            .iter()
+            .filter_map(|(id, entry)| {
+                let frame = layout.keep_reachable(entry.config.frame);
+                (frame != entry.config.frame).then_some((*id, frame))
+            })
+            .collect();
+        let mut moved = false;
+        for (id, frame) in moves {
+            let patch = OverlayPatch {
+                frame: Some(frame),
+                ..Default::default()
+            };
+            match self.update_overlay(id, &patch) {
+                Ok(_) => moved = true,
+                Err(error) => {
+                    tracing::warn!(%error, overlay = id.0, "could not move an overlay back on screen");
                 }
             }
         }
+        Ok(moved)
     }
 
     fn session_ended(&mut self, session: SessionId, reason: SessionEndReason) -> bool {
@@ -531,7 +714,10 @@ impl<B: CaptureBackend> Engine<B> {
 
     /// The refresh rate an overlay needs from its session right now, if any.
     fn demand_of(entry: &Entry<B::Surface>) -> Option<RefreshRate> {
-        (entry.config.visible && !entry.lifecycle.is_frozen()).then_some(entry.config.refresh_rate)
+        // The lifecycle's visibility is what is on screen: the user's choice
+        // and privacy mode together.
+        (entry.lifecycle.is_visible() && !entry.lifecycle.is_frozen())
+            .then_some(entry.config.refresh_rate)
     }
 
     /// Tells a session how hard it has to work, when that changed.
@@ -611,7 +797,9 @@ impl<B: CaptureBackend> Engine<B> {
             return;
         };
         entry.config.crop = fitted;
-        let spec = entry.config.surface_spec(entry.lifecycle.is_frozen());
+        let spec = entry
+            .config
+            .surface_spec(entry.lifecycle.is_frozen(), self.privacy_mode);
         // A backend limits the crop to each frame anyway, so the picture is
         // right even when this fails. Only the record would be behind.
         if let Err(error) = entry.surface.apply(&spec) {
@@ -631,6 +819,9 @@ impl<B: CaptureBackend> Engine<B> {
             frozen: entry.lifecycle.is_frozen(),
             source_size: self.source_size(entry.session),
             lost_reason: entry.lost,
+            hidden_by_privacy_mode: entry.config.visible
+                && !entry.config.shown(self.privacy_mode)
+                && !entry.privacy_unapplied,
         }
     }
 }

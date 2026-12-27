@@ -51,5 +51,6 @@ is generated for the installers in Phase 12.
 
 ## Development-only tools
 
-Vite, Vitest, TypeScript, Tailwind CSS, Biome, Testing Library, jsdom, Tauri CLI, cargo-deny.
+Vite, Vitest, TypeScript, Tailwind CSS, Biome, Testing Library, jsdom, Tauri CLI, cargo-deny,
+proptest (property tests of the snapping, drag and zoom arithmetic in `ulo-core`; MIT or Apache-2.0).
 `ulo-bench` (the benchmark harness) is a development tool and is not shipped.

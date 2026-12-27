@@ -137,6 +137,28 @@ export function closeOverlay(id: OverlayId): Promise<void> {
   return invoke<void>("overlay_close", { id });
 }
 
+/**
+ * Moves every overlay that is on no monitor any more back onto one, for
+ * after a monitor was disconnected. Resolves to whether any had to be moved.
+ */
+export function bringOverlaysOnScreen(): Promise<boolean> {
+  return invoke<boolean>("overlays_bring_on_screen");
+}
+
+/**
+ * Whether privacy mode is on. While it is, overlays marked `sensitive` are
+ * hidden (`hiddenByPrivacyMode` in their info) and come back when it is
+ * switched off. It is not saved: the app starts with it off.
+ */
+export function getPrivacyMode(): Promise<boolean> {
+  return invoke<boolean>("privacy_mode_get");
+}
+
+/** Switches privacy mode. Resolves to what it is then. */
+export function setPrivacyMode(on: boolean): Promise<boolean> {
+  return invoke<boolean>("privacy_mode_set", { on });
+}
+
 // Keyboard shortcuts and emergency recovery (Phase 7).
 
 export type { ShortcutInfo, ShortcutStatus };

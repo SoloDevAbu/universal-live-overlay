@@ -2,6 +2,88 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 5: Overlay window behaviour (done)
+
+- The user can take hold of an overlay: drag its body to move it, an edge or a corner to
+  resize it, with an optional aspect lock. A moved or resized overlay snaps to the free area
+  of each monitor and to the edges of other overlays. Holding Alt (Option on macOS) turns
+  snapping off for the drag, Shift flips the aspect lock. The arithmetic is shared and pure
+  (`ulo_core::snap`, `interact`, `desktop`); each backend only feeds it and moves its window.
+  The design is in [ARCHITECTURE.md](ARCHITECTURE.md#overlay-window-behaviour-phase-5).
+- Look, per overlay: corner radius, border, background, shadow (`OverlayStyle`), fit
+  (contain, cover, stretch), magnification up to 16 times and pan (`ViewSpec`). Corners,
+  border, background, fit and zoom are drawn in the one draw call of the frame on the GPU, so
+  they cost no copy and no second pass. The default is the bare picture, fitted whole
+  (contain).
+- Floating controls (freeze, let the mouse through, close) show while the pointer rests on an
+  overlay. A press is reported to the engine as `ControlPressed`, and the engine does what the
+  control stands for.
+- Mixed DPI: an overlay keeps its logical size when it moves to a monitor of another scale,
+  and border, corners, controls and the snapping distance are logical lengths. macOS displays
+  of different scales are laid out anew in desktop pixels so that no two overlap
+  (`DesktopLayout::from_logical`).
+- Privacy mode (`privacy_mode_get`, `privacy_mode_set`): overlays marked `sensitive` leave
+  the screen while it is on and come back after. A sensitive overlay is also kept out of other
+  applications' captures where the system can do that. A window that refuses to hide is asked
+  again and is not reported as hidden until it is. `overlays_bring_on_screen` moves overlays
+  that are out of reach (a monitor was unplugged, or the overlay is behind the taskbar) into
+  the free area of a monitor; it needs no capture permission.
+- A frozen overlay is drawn again from the frame it stopped on when its size or look changes.
+- A crop is exact: an enlarged picture no longer shows a trace of the pixels next to the crop
+  (this was so since Phase 1 on both systems).
+- New window attributes are reset when a pooled window is reused, on both systems.
+- Tests: property tests for snapping, aspect lock, fit and zoom, and monitor layouts with mixed
+  scales (`ulo-core`, on every system). On the CI machines, on real windows: every window
+  attribute set and read back, pixels of corners, border, background, fit and zoom, a reused
+  window, drag, resize, snapping, the controls, a frozen overlay with a new look, and privacy
+  mode. Windows tests post real mouse messages to the overlay window; macOS tests enter where
+  a mouse event's position is known (`MacBackend::pointer`), because the CI Mac has no way to
+  send mouse events.
+- Performance: the benchmarks of Phase 4 run unchanged and within their baselines. The look
+  is part of the existing draw call. On Windows a bare overlay is drawn by a plain shader, as
+  before this phase; corners and border use a second one. Nothing new runs while the pointer
+  is away from the overlays.
+
+**Known limits:**
+- Until its first frame an overlay is transparent on Windows and black on macOS.
+- The transparent area outside a round corner still takes clicks.
+- Windows: the shadow is a second, click-through window below the overlay. It is hidden while
+  the overlay is resized by hand and returns when the button is let go.
+- macOS: the shadow is the system's own. Whether it follows round corners exactly has to be
+  looked at on a real Mac (Phase 13). There are no diagonal resize cursors before macOS 15, and
+  the cursor may not change while another application is in front.
+- macOS: at most two frozen overlays of one source keep their frame for a later change of
+  size or look. A third keeps its picture as it was until it runs again. Each kept frame is
+  one of the six buffers the capture cycles through.
+- Windows: an overlay frozen while its source stands still keeps no copy of its picture,
+  because such a source sends no frame to copy. It stays on what it shows, and a later change
+  of its size or look is not drawn until it runs again.
+- From macOS 15 on, a sensitive overlay cannot be kept out of recordings
+  (`can_exclude_from_capture` is false). Privacy mode, which hides it, works everywhere.
+- Mixed-DPI behaviour, the shadows and the cursors are tested with simulated monitor layouts
+  and on single-monitor CI machines only.
+
+**For later phases:**
+- Phase 6: `OverlayConfig`, `OverlayPatch` and `CreateOverlay` have `style`, `view`,
+  `aspectLocked`, `snap`, `showControls` and `sensitive`; `OverlayInfo` has
+  `hiddenByPrivacyMode`. Limits are `CORNER_RADIUS_MAX`, `BORDER_WIDTH_MAX`, `ZOOM_PERCENT` and
+  `PAN` in `ulo-core`. The user can now move, resize, freeze, close an overlay and turn on
+  click-through on the overlay itself, so lists must follow the engine's events. A
+  click-through overlay shows no controls: the way back is the app or a shortcut.
+- Phase 7: bind shortcuts and tray items to `privacy_mode_set` and
+  `overlays_bring_on_screen` (emergency recovery), and to click-through off. Avoid global
+  shortcuts that are only Alt or Shift with a mouse button.
+- Phase 8: `style`, `view`, `aspect_locked`, `snap`, `show_controls` and `sensitive` are part
+  of `OverlayConfig` and belong in a saved layout. Privacy mode is engine state, not saved.
+- Phase 9: a region picker can use `DesktopLayout` for monitor geometry on both systems.
+- Phase 12: measure the cost of the style on a real GPU (the CI machine renders in software,
+  where a first version with one shader for everything doubled the CPU figures); on Windows
+  the frame an overlay freezes on is copied once (one source-sized texture per frozen
+  overlay), and a held capture frame halves the capture rate, so never keep one.
+- New backends or fakes: `CaptureBackend::desktop_layout` has a default (`None`).
+- Phase 13: on real hardware check two monitors of different scales (an overlay dragged
+  across, snapping at the seam), the shadows, and the cursors.
+
 ## Phase 6: Product screens wired to the engine (done)
 
 - The screens run on the generated types and the commands. The draft `Overlay` and `Settings`
@@ -74,11 +156,9 @@ One short entry per phase, newest first. Details are in the pull requests.
   only run through stand-ins in tests; CI has no desktop session to click in. On Linux the
   real hotkey path was run by hand (a key press shows the hidden window).
 - "Under the pointer" on a Mac with displays of different scaling: the pointer is compared
-  with overlay frames in points, because the pixel rectangles of two such displays can
-  overlap. Unit-tested, never run on such a setup. The backend itself (Phase 4M,
-  `Desktop::to_appkit`) puts a frame whose pixels lie in such an overlap on the primary
-  display; the pointer follows where the window really is. Phase 13 needs a Mac with two
-  differently scaled displays to see whether overlays on the second display land right.
+  with overlay frames in points, where the window really is. Since Phase 5 the displays are
+  laid out in desktop pixels without overlap, so a frame belongs to one display. Unit-tested,
+  never run on such a setup; Phase 13 needs a Mac with two differently scaled displays.
 - Keyboards with AltGr on Windows (Polish, US-International and others): Windows reports
   AltGr as Ctrl+Alt, so AltGr+Shift+N or T triggers the default shortcut and the letter is
   not typed. Known and not solved: every Ctrl+Alt combination has this on some layout, and

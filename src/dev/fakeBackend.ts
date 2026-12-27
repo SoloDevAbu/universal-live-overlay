@@ -115,7 +115,7 @@ function fail(code: CommandError["code"], message: string): never {
 
 function stateOf(overlay: OverlayInfo): OverlayInfo["state"] {
   if (overlay.lostReason !== null) return "sourceLost";
-  if (!overlay.config.visible) return "hidden";
+  if (!overlay.config.visible || overlay.hiddenByPrivacyMode) return "hidden";
   return overlay.frozen ? "frozen" : "live";
 }
 
@@ -135,6 +135,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let storage: StorageStatus = options.storage ?? { health: "ok", persistent: true };
   let overlays = options.overlays ?? [];
   let nextId = overlays.reduce((max, overlay) => Math.max(max, overlay.id), 0) + 1;
+  let privacyMode = false;
   const failures = new Map<string, CommandError[]>();
   let shortcuts: Record<string, string | null> = { ...SHORTCUT_DEFAULTS };
   const holds = new Map<string, Promise<void>>();
@@ -179,6 +180,15 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     return overlay;
   }
 
+  /** Brings an overlay's state in line with privacy mode, like the engine does. */
+  function settled(overlay: OverlayInfo): OverlayInfo {
+    const next = {
+      ...overlay,
+      hiddenByPrivacyMode: privacyMode && overlay.config.sensitive && overlay.config.visible,
+    };
+    return { ...next, state: stateOf(next) };
+  }
+
   function create(request: CreateOverlay): OverlayInfo {
     if (permission === "denied") {
       fail("permissionDenied", "The app is not allowed to capture the screen.");
@@ -203,15 +213,28 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         showCursor: request.showCursor ?? true,
         excludeFromCapture: request.excludeFromCapture ?? settings.excludeOverlaysFromCapture,
         visible: request.visible ?? true,
+        style: request.style ?? {
+          cornerRadius: 0,
+          borderWidth: 0,
+          borderColor: { r: 255, g: 255, b: 255, a: 255 },
+          shadow: false,
+          background: { r: 0, g: 0, b: 0, a: 255 },
+        },
+        view: request.view ?? { fit: "contain", zoomPercent: 100, panX: 0, panY: 0 },
+        aspectLocked: request.aspectLocked ?? false,
+        snap: request.snap ?? true,
+        showControls: request.showControls ?? true,
+        sensitive: request.sensitive ?? false,
       },
       state: "live",
       frozen: false,
       sourceSize: source.size,
       lostReason: null,
+      hiddenByPrivacyMode: false,
     };
-    overlay.state = stateOf(overlay);
-    overlays = [...overlays, overlay];
-    return overlay;
+    const created = settled(overlay);
+    overlays = [...overlays, created];
+    return created;
   }
 
   function update(id: unknown, patch: OverlayPatch): OverlayInfo {
@@ -231,9 +254,9 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       if (patch.crop === undefined) next.config.crop = null;
     }
     if (frozen !== undefined) next.frozen = frozen;
-    next.state = stateOf(next);
-    overlays = overlays.map((overlay) => (overlay.id === id ? next : overlay));
-    return next;
+    const updated = settled(next);
+    overlays = overlays.map((overlay) => (overlay.id === id ? updated : overlay));
+    return updated;
   }
 
   function shortcutList(): ShortcutInfo[] {
@@ -304,6 +327,18 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         overlays = overlays.filter((overlay) => overlay.id !== args.id);
         await changed();
         return undefined;
+      case "overlays_bring_on_screen":
+        // Every overlay of the stand-in is on its one screen.
+        return false;
+      case "privacy_mode_get":
+        return privacyMode;
+      case "privacy_mode_set":
+        if (privacyMode !== args.on) {
+          privacyMode = args.on === true;
+          overlays = overlays.map(settled);
+          await changed();
+        }
+        return privacyMode;
       case "shortcuts_list":
         return shortcutList();
       case "shortcut_set": {
@@ -329,11 +364,10 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         return undefined;
       case "overlays_emergency_recover":
         overlays = overlays.map((overlay) => {
-          const next = {
+          return settled({
             ...overlay,
             config: { ...overlay.config, clickThrough: false, visible: false },
-          };
-          return { ...next, state: stateOf(next) };
+          });
         });
         await changed();
         return undefined;

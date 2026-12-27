@@ -168,6 +168,61 @@ fn commands_reject_what_they_cannot_use_with_a_stable_code() {
     assert!(app.invoke("overlay_close", json!({})).is_err());
 }
 
+/// Privacy mode hides the overlays marked sensitive, tells the frontend,
+/// and brings them back.
+#[test]
+fn privacy_mode_hides_sensitive_overlays_and_says_so() {
+    let app = TestApp::start("privacy");
+    assert_eq!(app.ok("privacy_mode_get", json!({})), json!(false));
+    let request = json!({ "request": {
+        "target": { "kind": "window", "id": 101 },
+        "sensitive": true,
+        "style": { "cornerRadius": 12, "shadow": true },
+        "view": { "fit": "cover", "zoomPercent": 200 },
+    } });
+    let created = app.ok("overlay_create", request);
+    let id = created["id"].clone();
+    assert_eq!(created["config"]["sensitive"], true);
+    assert_eq!(created["config"]["style"]["cornerRadius"], 12);
+    assert_eq!(created["config"]["view"]["zoomPercent"], 200);
+    assert_eq!(created["hiddenByPrivacyMode"], false);
+    app.next_announcement();
+
+    assert_eq!(
+        app.ok("privacy_mode_set", json!({ "on": true })),
+        json!(true)
+    );
+    let announced = app.next_announcement();
+    assert_eq!(announced[0]["id"], id);
+    assert_eq!(announced[0]["hiddenByPrivacyMode"], true);
+    assert_eq!(announced[0]["config"]["visible"], true);
+    // Switching it on again changes nothing and announces nothing.
+    assert_eq!(
+        app.ok("privacy_mode_set", json!({ "on": true })),
+        json!(true)
+    );
+    assert!(app.announced.try_recv().is_err());
+
+    assert_eq!(
+        app.ok("privacy_mode_set", json!({ "on": false })),
+        json!(false)
+    );
+    assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], false);
+    assert_eq!(app.ok("privacy_mode_get", json!({})), json!(false));
+
+    // Nothing is off screen, so nothing moves.
+    assert_eq!(app.ok("overlays_bring_on_screen", json!({})), json!(false));
+
+    // Values outside their range never reach an overlay.
+    let error = app
+        .invoke(
+            "overlay_update",
+            json!({ "id": id, "patch": { "view": { "zoomPercent": 5000 } } }),
+        )
+        .expect_err("zoom out of range");
+    assert_eq!(error["code"], "invalidInput");
+}
+
 /// A system without capture, which until Phases 4W and 4M is also what
 /// Windows and macOS builds run on: everything is refused cleanly.
 #[test]

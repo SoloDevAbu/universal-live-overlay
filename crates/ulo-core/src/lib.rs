@@ -4,12 +4,19 @@
 //! the database. Platform crates and the app crate depend on it, never the
 //! other way round.
 
+pub mod controls;
+pub mod desktop;
 pub mod engine;
 pub mod geometry;
+pub mod interact;
 pub mod ipc;
+pub mod look;
 pub mod refresh;
 pub mod settings;
+pub mod shadow;
 pub mod shortcuts;
+pub mod snap;
+pub mod view;
 
 pub use geometry::{Point, Rect, Size};
 pub use refresh::RefreshRate;

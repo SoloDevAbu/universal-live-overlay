@@ -21,37 +21,61 @@ use crate::frame::Surface;
 /// shown is exactly what was captured.
 pub(crate) const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
-/// One full-screen triangle that samples the source texture. `source_rect`
-/// selects the crop in texture coordinates, so cropping costs nothing extra.
+/// One full-screen triangle. The fragment shader decides for every pixel of
+/// the overlay what it shows: the source (cropped, fitted and magnified by
+/// choosing texture coordinates, which costs nothing extra), the background
+/// beside it, the border, or nothing outside a round corner. The uniforms
+/// are the numbers of `ulo_core::look::draw_constants`, in its order.
 const SHADER_SOURCE: &str = r"
 #include <metal_stdlib>
 using namespace metal;
 
 struct Uniforms {
-    float4 source_rect; // x, y, width, height in 0..1 texture coordinates
+    float4 uv_rect;      // part of the texture: offset xy, extent zw
+    float4 dest_rect;    // where it goes on the target, pixels: origin xy, size zw
+    float4 shape;        // target width, height, corner radius, border width
+    float4 border_color; // premultiplied
+    float4 background;   // premultiplied
+    float4 uv_bounds;    // limits of the texture coordinates: min xy, max zw
 };
 
 struct VertexOut {
     float4 position [[position]];
-    float2 uv;
 };
 
-vertex VertexOut ulo_vertex(uint vertex_id [[vertex_id]],
-                            constant Uniforms &uniforms [[buffer(0)]]) {
+vertex VertexOut ulo_vertex(uint vertex_id [[vertex_id]]) {
     float2 corner = float2((vertex_id << 1) & 2, vertex_id & 2);
     VertexOut out;
     out.position = float4(corner * 2.0 - 1.0, 0.0, 1.0);
-    float2 uv = float2(corner.x, 1.0 - corner.y);
-    out.uv = uniforms.source_rect.xy + uv * uniforms.source_rect.zw;
     return out;
 }
 
 fragment float4 ulo_fragment(VertexOut in [[stage_in]],
+                             constant Uniforms &u [[buffer(0)]],
                              texture2d<float> source [[texture(0)]],
                              sampler source_sampler [[sampler(0)]]) {
-    // Captured content is opaque. Overlay transparency is applied by the
-    // window server through the window's alpha, not per pixel here.
-    return float4(source.sample(source_sampler, in.uv).rgb, 1.0);
+    // Pixels from the top-left corner of the target, at pixel centres.
+    float2 p = in.position.xy;
+    float2 rel = (p - u.dest_rect.xy) / u.dest_rect.zw;
+    float4 color = u.background;
+    if (rel.x >= 0.0 && rel.y >= 0.0 && rel.x <= 1.0 && rel.y <= 1.0) {
+        // Never closer to the edge of the part shown than half a texel:
+        // smoothing must not mix in what lies beside it.
+        float2 uv = clamp(u.uv_rect.xy + rel * u.uv_rect.zw, u.uv_bounds.xy, u.uv_bounds.zw);
+        // Captured content is opaque.
+        color = float4(source.sample(source_sampler, uv, level(0.0)).rgb, 1.0);
+    }
+    if (u.shape.z > 0.0 || u.shape.w > 0.0) {
+        // Distance to the edge of the rounded rectangle, negative inside.
+        float2 half_size = u.shape.xy * 0.5;
+        float2 q = abs(p - half_size) - (half_size - u.shape.z);
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u.shape.z;
+        if (u.shape.w > 0.0) {
+            color = mix(u.border_color, color, saturate(0.5 - (d + u.shape.w)));
+        }
+        color *= saturate(0.5 - d);
+    }
+    return color;
 }
 ";
 

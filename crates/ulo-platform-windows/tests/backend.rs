@@ -137,6 +137,67 @@ fn a_reused_window_shows_nothing_of_the_overlay_before_it() {
 }
 
 #[test]
+fn an_overlay_frozen_on_a_source_that_stands_still_stays_on_its_picture() {
+    if !capture_available() {
+        return;
+    }
+    let window = SourceWindow::show();
+    let mut rig = Rig::new();
+    let id = rig.overlay_of(&window, FRAME).id;
+    assert!(rig.wait_until(
+        PATIENCE,
+        || window.repaint(),
+        |rig| rig.shows(id, SOURCE_COLOR)
+    ));
+    // Long enough for no frame to be on its way any more.
+    rig.run_for(Duration::from_millis(600), || {});
+    rig.update(
+        id,
+        OverlayPatch {
+            frozen: Some(true),
+            ..Default::default()
+        },
+    );
+    // The source sends nothing to stop on. The overlay does not wait for
+    // a frame for long: one that comes later would be newer than the freeze.
+    let settled = rig.wait_until(PATIENCE, || {}, |rig| !rig.probe(id).owed_picture);
+    assert!(
+        settled,
+        "the overlay stops waiting for a frame: {:?}, {:?}",
+        rig.probe(id),
+        rig.stats()
+    );
+    assert!(rig.shows(id, SOURCE_COLOR));
+    // What the source does from now on is not shown.
+    let (presented, fetched) = (rig.presented(id), rig.stats().frames_fetched);
+    rig.run_for(Duration::from_millis(500), || window.repaint());
+    assert_eq!(rig.presented(id), presented, "nothing is drawn meanwhile");
+    assert_eq!(rig.stats().frames_fetched, fetched);
+
+    // Hiding and showing it, or giving it another size, takes no frame
+    // either: one taken now would be newer than the freeze.
+    for patch in [
+        OverlayPatch {
+            visible: Some(false),
+            ..Default::default()
+        },
+        OverlayPatch {
+            visible: Some(true),
+            ..Default::default()
+        },
+        OverlayPatch {
+            frame: Some(Rect::new(FRAME.x, FRAME.y, FRAME.width + 40, FRAME.height)),
+            ..Default::default()
+        },
+    ] {
+        rig.update(id, patch);
+        rig.run_for(Duration::from_millis(400), || window.repaint());
+        assert!(!rig.probe(id).owed_picture);
+        assert_eq!(rig.stats().frames_fetched, fetched);
+    }
+}
+
+#[test]
 fn hidden_and_frozen_overlays_draw_nothing_and_an_unwatched_source_is_not_read() {
     if !capture_available() {
         return;

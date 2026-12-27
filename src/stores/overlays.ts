@@ -106,6 +106,12 @@ export const useOverlaysStore = create<OverlaysStore>()((set, get) => {
           showCursor: config.showCursor,
           excludeFromCapture: config.excludeFromCapture,
           visible: config.visible,
+          style: config.style,
+          view: config.view,
+          aspectLocked: config.aspectLocked,
+          snap: config.snap,
+          showControls: config.showControls,
+          sensitive: config.sensitive,
         });
         return copy.id;
       } catch (error) {

@@ -2,16 +2,19 @@
 //! plain data that passes through them. The rules every implementation must
 //! keep are listed in the [module documentation](crate::engine).
 
+use crate::desktop::DesktopLayout;
 use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::engine::overlay::OverlayId;
+use crate::controls::OverlayControl;
+use crate::engine::overlay::{OverlayId, OverlayStyle};
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
 use crate::refresh::RefreshRate;
+use crate::view::ViewSpec;
 
 /// Names one capture session in events. Given out by the engine and never
 /// used twice, so an event for a session that is already gone is recognized.
@@ -51,8 +54,8 @@ pub struct SessionTuning {
 /// from the window as it is now. Otherwise a window the user has just
 /// dragged would jump back whenever an unrelated field changes, because the
 /// engine hears of the drag ([`BackendEvent::SurfaceMoved`]) a moment later.
-/// Later phases add fields (borders, corner radius, zoom), which is why it
-/// cannot be built outside this crate.
+/// Later phases add fields, which is why it cannot be built outside this
+/// crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SurfaceSpec {
@@ -78,6 +81,18 @@ pub struct SurfaceSpec {
     /// Upper limit for how often the overlay presents, see
     /// [`crate::engine::FramePacer`].
     pub refresh_rate: RefreshRate,
+    /// Corners, border, shadow and background. Lengths are logical units: a
+    /// backend multiplies them by the scale of the monitor the overlay is on.
+    pub style: OverlayStyle,
+    /// Fit, magnification and pan. A backend passes it to
+    /// [`crate::view::layout`] with every frame it draws.
+    pub view: ViewSpec,
+    /// A resize by the user keeps the overlay's proportions.
+    pub aspect_locked: bool,
+    /// A move or resize by the user snaps to monitor edges and other overlays.
+    pub snap: bool,
+    /// Show the floating controls while the pointer is on the overlay.
+    pub show_controls: bool,
 }
 
 /// What the running system can do. The interface uses it to hide or explain
@@ -146,7 +161,17 @@ pub enum BackendEvent {
     /// The user moved or resized an overlay directly, or the system did. A
     /// backend keeps such a resize within the size limits of an overlay
     /// ([`crate::engine::FRAME_MIN_SIDE`] to [`crate::engine::FRAME_MAX_SIDE`]).
+    /// Sent once, when the user lets go, with the frame the window has then:
+    /// the window is already there, and nothing in between is of interest
+    /// to anyone but the backend.
     SurfaceMoved { overlay: OverlayId, frame: Rect },
+    /// The user pressed one of the floating controls on an overlay. The
+    /// backend changes nothing itself; the engine does what the control
+    /// stands for and sends the overlay's new description.
+    ControlPressed {
+        overlay: OverlayId,
+        control: OverlayControl,
+    },
 }
 
 /// Where a backend sends its [`BackendEvent`]s. Cheap to clone and usable
@@ -216,6 +241,16 @@ pub trait CaptureBackend: Send {
     /// Asks the user for the permission, once, and returns the state
     /// afterwards. On macOS a new grant only counts after a restart.
     fn request_permission(&mut self) -> PermissionState;
+
+    /// Where the monitors are in desktop pixels and which part of each the
+    /// system leaves free (no taskbar, menu bar or Dock), for putting
+    /// overlays where the user can reach them. Needs no permission and does
+    /// not read the list of windows. `None` when the backend cannot say;
+    /// the engine then works with the monitors of
+    /// [`CaptureBackend::list_sources`] and takes each as free all over.
+    fn desktop_layout(&mut self) -> Option<DesktopLayout> {
+        None
+    }
 
     /// Lists what can be captured. Windows that are known not to be
     /// capturable are left out: the app's own windows and overlays, tool

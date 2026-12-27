@@ -69,12 +69,22 @@
 //! window title, application name or path. Those travel only inside
 //! [`SensitiveText`].
 //!
+//! **The user's hands.** A backend moves and resizes an overlay itself while
+//! the user drags it, with the arithmetic of [`crate::interact`] (snapping,
+//! aspect lock, size limits, monitors of different scales), and reports the
+//! result once with [`BackendEvent::SurfaceMoved`]. It draws the floating
+//! controls of [`crate::controls`] and reports a press with
+//! [`BackendEvent::ControlPressed`]; what a control does is the engine's
+//! business. Lengths in [`OverlayStyle`] are logical units.
+//!
 //! # Coordinates
 //!
 //! Overlay frames and source bounds are in *desktop pixels*: physical
 //! pixels, origin at the top-left corner of the primary monitor, y pointing
-//! down, as [`MonitorInfo::bounds`] reports them. A backend converts to its
-//! system's own space. A crop is in *source pixels* from the source's
+//! down, as [`MonitorInfo::bounds`] reports them. No two monitors share a
+//! desktop pixel, also where the system places its displays in logical
+//! units of different scales ([`crate::desktop::DesktopLayout`]). A backend
+//! converts to its system's own space. A crop is in *source pixels* from the source's
 //! top-left corner.
 
 mod backend;
@@ -95,9 +105,9 @@ pub use backend::{
 };
 pub use lifecycle::{Lifecycle, LifecycleError, OverlayState};
 pub use overlay::{
-    ConfigError, CreateOverlay, DEFAULT_FRAME_BOX, EngineSettings, FRAME_MAX_SIDE, FRAME_MIN_SIDE,
-    NAME_MAX_CHARS, OPACITY_PERCENT, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
-    OverlaySource,
+    BORDER_WIDTH_MAX, CORNER_RADIUS_MAX, Color, ConfigError, CreateOverlay, DEFAULT_FRAME_BOX,
+    EngineSettings, FRAME_MAX_SIDE, FRAME_MIN_SIDE, NAME_MAX_CHARS, OPACITY_PERCENT, OverlayConfig,
+    OverlayId, OverlayInfo, OverlayPatch, OverlaySource, OverlayStyle,
 };
 pub use pacing::{AdaptiveRate, FramePacer, IDLE_STEPS};
 pub use pool::SurfacePool;
