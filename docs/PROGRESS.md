@@ -24,9 +24,13 @@ One short entry per phase, newest first. Details are in the pull requests.
   (`DesktopLayout::from_logical`).
 - Privacy mode (`privacy_mode_get`, `privacy_mode_set`): overlays marked `sensitive` leave
   the screen while it is on and come back after. A sensitive overlay is also kept out of other
-  applications' captures where the system can do that. `overlays_bring_on_screen` moves
-  overlays that are out of reach (a monitor was unplugged) back onto a monitor.
+  applications' captures where the system can do that. A window that refuses to hide is asked
+  again and is not reported as hidden until it is. `overlays_bring_on_screen` moves overlays
+  that are out of reach (a monitor was unplugged, or the overlay is behind the taskbar) into
+  the free area of a monitor; it needs no capture permission.
 - A frozen overlay is drawn again from the frame it stopped on when its size or look changes.
+- A crop is exact: an enlarged picture no longer shows a trace of the pixels next to the crop
+  (this was so since Phase 1 on both systems).
 - New window attributes are reset when a pooled window is reused, on both systems.
 - Tests: property tests for snapping, aspect lock, fit and zoom, and monitor layouts with mixed
   scales (`ulo-core`, on every system). On the CI machines, on real windows: every window
@@ -36,8 +40,9 @@ One short entry per phase, newest first. Details are in the pull requests.
   a mouse event's position is known (`MacBackend::pointer`), because the CI Mac has no way to
   send mouse events.
 - Performance: the benchmarks of Phase 4 run unchanged and within their baselines. The look
-  is part of the existing draw call; the corner and border arithmetic is skipped for a bare
-  overlay. Nothing new runs while the pointer is away from the overlays.
+  is part of the existing draw call. On Windows a bare overlay is drawn by a plain shader, as
+  before this phase; corners and border use a second one. Nothing new runs while the pointer
+  is away from the overlays.
 
 **Known limits:**
 - Until its first frame an overlay is transparent on Windows and black on macOS.
@@ -68,8 +73,11 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Phase 8: `style`, `view`, `aspect_locked`, `snap`, `show_controls` and `sensitive` are part
   of `OverlayConfig` and belong in a saved layout. Privacy mode is engine state, not saved.
 - Phase 9: a region picker can use `DesktopLayout` for monitor geometry on both systems.
-- Phase 12: measure the cost of the style on a real GPU; on Windows the frame an overlay
-  freezes on is copied once (one overlay-sized texture per frozen overlay).
+- Phase 12: measure the cost of the style on a real GPU (the CI machine renders in software,
+  where a first version with one shader for everything doubled the CPU figures); on Windows
+  the frame an overlay freezes on is copied once (one source-sized texture per frozen
+  overlay), and a held capture frame halves the capture rate, so never keep one.
+- New backends or fakes: `CaptureBackend::desktop_layout` has a default (`None`).
 - Phase 13: on real hardware check two monitors of different scales (an overlay dragged
   across, snapping at the seam), the shadows, and the cursors.
 
