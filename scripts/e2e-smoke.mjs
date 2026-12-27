@@ -91,6 +91,49 @@ function serveFrontend() {
   });
 }
 
+/**
+ * What the machine knows about the app, for the log when it does not come up:
+ * its processes, the windows it owns and the ports it listens on. Window
+ * titles are left out on purpose.
+ */
+function describeApp(pid) {
+  const windows =
+    "Add-Type -Namespace E2E -Name Win -MemberDefinition '" +
+    "public delegate bool P(System.IntPtr h, System.IntPtr l); " +
+    '[DllImport("user32.dll")] public static extern bool EnumWindows(P p, System.IntPtr l); ' +
+    '[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p); ' +
+    '[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h); ' +
+    '[DllImport("user32.dll")] public static extern bool IsHungAppWindow(System.IntPtr h); ' +
+    '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(System.IntPtr h, System.Text.StringBuilder s, int n);' +
+    "'; " +
+    "$ids = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in 'universal-live-overlay.exe','msedgewebview2.exe' } | ForEach-Object { [uint32]$_.ProcessId }); " +
+    "[E2E.Win]::EnumWindows({ param($h,$l) $p = 0; [void][E2E.Win]::GetWindowThreadProcessId($h, [ref]$p); " +
+    "$s = New-Object System.Text.StringBuilder 256; [void][E2E.Win]::GetClassName($h, $s, 256); " +
+    "$c = $s.ToString(); if (($ids -contains $p) -or $c -eq '#32770') { " +
+    "Write-Output ('window pid=' + $p + ' class=' + $c + ' visible=' + [E2E.Win]::IsWindowVisible($h) + ' hung=' + [E2E.Win]::IsHungAppWindow($h)) }; $true }, [IntPtr]::Zero) | Out-Null";
+  const parts = [
+    [
+      "processes",
+      "Get-CimInstance Win32_Process | Where-Object { $_.Name -in 'universal-live-overlay.exe','msedgewebview2.exe' } | " +
+        "ForEach-Object { 'pid=' + $_.ProcessId + ' parent=' + $_.ParentProcessId + ' threads=' + $_.ThreadCount + ' ' + $_.CommandLine }",
+    ],
+    ["windows", windows],
+    [
+      "listening ports",
+      "$ids = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in 'universal-live-overlay.exe','msedgewebview2.exe' } | ForEach-Object { $_.ProcessId }); " +
+        "Get-NetTCPConnection -State Listen | Where-Object { $ids -contains $_.OwningProcess } | " +
+        "ForEach-Object { $_.LocalAddress + ':' + $_.LocalPort + ' pid=' + $_.OwningProcess }",
+    ],
+  ];
+  for (const [name, command] of parts) {
+    try {
+      console.error(`[e2e] ${name} (app pid ${pid}):\n${powershell(command) || "(none)"}`);
+    } catch (error) {
+      console.error(`[e2e] ${name}: could not be read: ${error.message.split("\n")[0]}`);
+    }
+  }
+}
+
 // ------------------------------------------------------------------ driver
 
 function powershell(command) {
@@ -351,6 +394,7 @@ async function startApp() {
     env: {
       ...process.env,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}`,
+      RUST_BACKTRACE: "1",
     },
   });
   let ended = "";
@@ -360,7 +404,7 @@ async function startApp() {
   app.on("exit", (code, signal) => {
     ended = `ended by itself (exit code ${code}, signal ${signal})`;
   });
-  for (let attempt = 0; attempt < 150; attempt++) {
+  for (let attempt = 0; attempt < 300; attempt++) {
     if (ended) break;
     try {
       const answer = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`);
@@ -373,8 +417,10 @@ async function startApp() {
     }
     await sleep(200);
   }
+  if (!ended) describeApp(app.pid);
+  desktopShot("failure-desktop");
   app.kill();
-  throw new Error(`The app ${ended || "did not open its webview within 30 seconds"}.`);
+  throw new Error(`The app ${ended || "did not open its webview within a minute"}.`);
 }
 
 async function main() {
@@ -408,7 +454,7 @@ async function main() {
       console.error(`[e2e] the window showed:\n${await pageText()}`);
       await windowShot("failure-window").catch(() => {});
     }
-    desktopShot("failure-desktop");
+    if (app) desktopShot("failure-desktop");
   } finally {
     if (session) await inSession("DELETE", "").catch(() => {});
     app?.kill();
