@@ -22,6 +22,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $env:CI) { throw 'Only for CI: this installs and removes the app and its data.' }
 
+Add-Type -Namespace Ulo -Name Mouse -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, System.UIntPtr extra);
+'@
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
 
 $config = Get-Content (Join-Path $PSScriptRoot '../src-tauri/tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -110,6 +114,18 @@ function Press([string] $pattern) {
   $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function NumberIn([string] $label) {
+  $window = MainWindow
+  foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+      [System.Windows.Automation.Condition]::TrueCondition)) {
+    $range = $null
+    if ($element.Current.Name -ceq $label -and
+      $element.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref] $range)) {
+      return $range.Current.Value
+    }
+  }
+}
+
 # The installer and the uninstaller end before the copy of themselves that
 # does the work, so callers wait for the result and not for the process.
 function RunInstaller([string[]] $arguments) {
@@ -180,6 +196,36 @@ try {
     Screenshot '2-pro'
   }
 
+  Step 'draw a region on the live preview with the mouse, and make it an overlay'
+  Press '^New capture$'
+  $region = WaitForElement '^Screen region$'
+  $region.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  $display = WaitForElement '^Display 1\b'
+  $display.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  WaitForElement '^Drag on the preview over the part you want' | Out-Null
+  Start-Sleep -Seconds 2
+  # The native preview lies over the page here and has to let the mouse through.
+  $heading = (WaitForElement '^Preview$').Current.BoundingRectangle
+  $x = [int] $heading.Left + 120
+  $y = [int] $heading.Bottom + 70
+  [Ulo.Mouse]::SetCursorPos($x, $y) | Out-Null
+  Start-Sleep -Milliseconds 300
+  [Ulo.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+  foreach ($part in 1..10) {
+    [Ulo.Mouse]::SetCursorPos($x + 16 * $part, $y + 9 * $part) | Out-Null
+    Start-Sleep -Milliseconds 40
+  }
+  Screenshot '3-drawing'
+  [Ulo.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+  WaitFor 'the drawn region is taken' { (NumberIn 'Left') -gt 0 -and (NumberIn 'Top') -gt 0 } | Out-Null
+  WaitForElement '^Draw on the preview$' | Out-Null
+  Start-Sleep -Seconds 1
+  Screenshot '4-drawn'
+  Press '^Create overlay$'
+  WaitForElement '^Opacity$' | Out-Null
+  Start-Sleep -Seconds 2
+  Screenshot '5-overlay'
+
   Step 'closing the window leaves the app in the tray, a second start brings it back'
   $first = @(AppProcesses)[0].Id
   $window = MainWindow
@@ -204,7 +250,7 @@ try {
   Assert (-not (Find '^Welcome to ')) 'the introduction does not come back'
   if ($LicenseKeyFile) { WaitForElement '^(License )?Pro$' | Out-Null }
   Assert (HasValue $runKey $name) 'the app still starts at sign-in'
-  Screenshot '3-after-update'
+  Screenshot '6-after-update'
 
   Step 'uninstall while the app runs, keeping the data'
   # As Windows writes it when the user switches the entry in the Task Manager.

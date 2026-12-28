@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SAMPLE_SOURCES } from "@/dev/fakeBackend";
 import { emergencyRecover } from "@/ipc/commands";
@@ -326,6 +326,7 @@ describe("Capture selector: live preview", () => {
     await screen.findByText(/Live preview of/);
 
     await user.click(screen.getByRole("checkbox", { name: "Capture only part of it" }));
+    await user.click(screen.getByRole("button", { name: "Stop drawing" }));
     await waitFor(() =>
       expect(backend.overlays()[0]?.config.crop).toEqual({ x: 0, y: 0, width: 1280, height: 720 }),
     );
@@ -440,6 +441,85 @@ describe("Capture selector: live preview", () => {
     await emit("tauri://move", { x: backend.window.x, y: backend.window.y });
 
     await waitFor(() => expect(backend.overlays()[0]?.config.frame.x).toBe(before + 300));
+  });
+});
+
+describe("Capture selector: drawing the rectangle", () => {
+  // Display 1 is 2560 x 1440. In a box of 496 x 286 with 8 to spare on each
+  // side its picture is 480 x 270 from (408, 108).
+  const BOX = { left: 400, top: 100, width: 496, height: 286 };
+  const NUMBERS = ["Left", "Top", "Width", "Height"];
+  const numbers = () =>
+    NUMBERS.map((name) => Number(screen.getByRole<HTMLInputElement>("spinbutton", { name }).value));
+
+  function drag(from: [number, number], to: [number, number]) {
+    // jsdom knows no pointer that made-up events could capture.
+    vi.spyOn(HTMLElement.prototype, "setPointerCapture").mockImplementation(() => {});
+    const layer = screen.getByTestId("draw-crop");
+    fireEvent.pointerDown(layer, { button: 0, clientX: from[0], clientY: from[1] });
+    fireEvent.pointerMove(layer, { clientX: to[0], clientY: to[1] });
+    fireEvent.pointerUp(layer, { clientX: to[0], clientY: to[1] });
+  }
+
+  it("shows the whole monitor to draw on, and then what was drawn", async () => {
+    layOutPreviewBox(BOX);
+    const backend = mockBackend();
+    const { user } = renderApp("/capture?source=region");
+    await user.click(await screen.findByRole("radio", { name: /Display 1/ }));
+
+    await screen.findByTestId("draw-crop");
+    const preview = () => backend.overlays().find((overlay) => overlay.preview)?.config;
+    expect(preview()).toMatchObject({ opacityPercent: 55 });
+    expect(preview()?.crop ?? null).toBeNull();
+
+    drag([888, 378], [648, 243]);
+
+    expect(numbers()).toEqual([1280, 720, 1280, 720]);
+    expect(screen.queryByTestId("draw-crop")).toBeNull();
+    await waitFor(() =>
+      expect(preview()).toMatchObject({
+        opacityPercent: 100,
+        crop: { x: 1280, y: 720, width: 1280, height: 720 },
+      }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Create overlay" }));
+    await waitFor(() =>
+      expect(backend.callsOf("overlay_create").at(-1)).toMatchObject({
+        request: { crop: { x: 1280, y: 720, width: 1280, height: 720 } },
+      }),
+    );
+  });
+
+  it("can be drawn again, and called off without a change", async () => {
+    layOutPreviewBox(BOX);
+    mockBackend();
+    const { user } = renderApp("/capture?source=region");
+    await user.click(await screen.findByRole("radio", { name: /Display 1/ }));
+    await screen.findByTestId("draw-crop");
+
+    drag([500, 200], [502, 201]);
+    expect(screen.getByTestId("draw-crop")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("draw-crop")).toBeNull();
+    expect(numbers()).toEqual([0, 0, 1280, 720]);
+
+    await user.click(screen.getByRole("button", { name: "Draw on the preview" }));
+    drag([408, 108], [528, 243]);
+    expect(numbers()).toEqual([0, 0, 640, 720]);
+  });
+
+  it("starts when a part of a window is asked for, and ends when numbers are typed", async () => {
+    layOutPreviewBox(BOX);
+    mockBackend();
+    const { user } = renderApp("/capture");
+    await user.click(await screen.findByRole("radio", { name: /Terminal/ }));
+    expect(screen.queryByTestId("draw-crop")).toBeNull();
+
+    await user.click(screen.getByRole("checkbox", { name: "Capture only part of it" }));
+    expect(await screen.findByTestId("draw-crop")).toBeInTheDocument();
+    await user.type(screen.getByRole("spinbutton", { name: "Left" }), "1");
+    expect(screen.queryByTestId("draw-crop")).toBeNull();
   });
 });
 

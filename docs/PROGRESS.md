@@ -252,8 +252,7 @@ emergency shortcut can always be changed. The one free overlay counts while hidd
   runner (`scripts/e2e-smoke.mjs`, see [CI.md](CI.md#end-to-end-test)). No Rust code changed.
 
 **Known limits:**
-- The crop is set with numbers only. Drawing it on the preview needs input on the native
-  preview window, which is click-through today.
+- The crop is set with numbers only. (Since Phase 13 it can be drawn on the preview.)
 - The preview is placed with the main window's position and scale. On a desktop with mixed
   display scales on macOS it can sit slightly off (see Phase 4M's note on mixed scales);
   Phase 13 checks it on real hardware.

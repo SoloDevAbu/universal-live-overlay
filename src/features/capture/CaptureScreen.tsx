@@ -1,5 +1,5 @@
 import { RefreshCw, ScanEye, ShieldAlert, TriangleAlert, Unplug } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { Button, EmptyState, PageHeader, SegmentedControl } from "@/components/ui";
 import { ProNotice } from "@/features/license/ProLink";
@@ -20,6 +20,7 @@ import { useCaptureStore } from "@/stores/capture";
 import { useIncludes, useMaxOverlays } from "@/stores/license";
 import { fitOverlayName, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
+import { DrawCropLayer } from "./DrawCropLayer";
 import { useNativePreview } from "./useNativePreview";
 
 const SOURCE_OPTIONS: ReadonlyArray<{ value: SourceKind; label: string }> = [
@@ -123,6 +124,8 @@ export function CaptureScreen() {
   const [selectedId, setSelectedId] = useState<number>();
   const [crop, setCrop] = useState<Rect>(DEFAULT_CROP);
   const [cropEnabled, setCropEnabled] = useState(false);
+  // Whether the preview shows the whole source, to draw the rectangle on it.
+  const [drawing, setDrawing] = useState(false);
   const [creating, setCreating] = useState(false);
   const navigate = useNavigate();
   const previewBoxRef = useRef<HTMLDivElement>(null);
@@ -173,12 +176,19 @@ export function CaptureScreen() {
   const wholeMonitor = (kind === "monitor" && !cropEnabled) || coversMonitor;
   const locked = limitReached || (wholeMonitor && !monitorIncluded);
 
+  const draws = drawing && effectiveCrop !== null;
   const preview = useNativePreview(
     previewBoxRef,
     selected && sourceSize && !sourceLost
-      ? { target: selected.target, crop: effectiveCrop, sourceSize }
+      ? {
+          target: selected.target,
+          crop: draws ? null : effectiveCrop,
+          sourceSize,
+          seeThrough: draws,
+        }
       : undefined,
   );
+  const stopDrawing = useCallback(() => setDrawing(false), []);
 
   // The chosen window was closed, or its display unplugged, while it was being previewed.
   useEffect(() => {
@@ -261,6 +271,7 @@ export function CaptureScreen() {
         options={SOURCE_OPTIONS}
         onValueChange={(next) => {
           setSelectedId(undefined);
+          setDrawing(false);
           setSearchParams({ source: next }, { replace: true });
         }}
         className="mb-5"
@@ -301,7 +312,10 @@ export function CaptureScreen() {
               rows={rows}
               loading={sourcesState.status !== "ready"}
               selectedId={selected?.target.id}
-              onSelect={setSelectedId}
+              onSelect={(id) => {
+                setSelectedId(id);
+                if (kind === "region") setDrawing(true);
+              }}
               onRefresh={() => void refreshSources()}
             />
             {kind !== "window" && platform === "windows" ? (
@@ -316,7 +330,7 @@ export function CaptureScreen() {
             <h2 className="mb-2.5 font-semibold text-sm">Preview</h2>
             <div
               ref={previewBoxRef}
-              className="flex aspect-video items-center justify-center rounded-xl border border-border bg-surface-sunken text-center text-muted text-sm"
+              className="relative flex aspect-video items-center justify-center rounded-xl border border-border bg-surface-sunken text-center text-muted text-sm"
               data-testid="capture-preview"
             >
               <PreviewText
@@ -324,6 +338,18 @@ export function CaptureScreen() {
                 status={preview.status}
                 message={preview.status === "error" ? preview.message : undefined}
               />
+              {draws && sourceSize && preview.status === "live" ? (
+                <DrawCropLayer
+                  boxRef={previewBoxRef}
+                  sourceSize={sourceSize}
+                  crop={effectiveCrop}
+                  onDraw={(drawn) => {
+                    setCrop(fitCrop(drawn, sourceSize));
+                    setDrawing(false);
+                  }}
+                  onCancel={stopDrawing}
+                />
+              ) : null}
             </div>
             {selected?.minimized ? (
               <p className="mt-2 text-muted text-xs">
@@ -334,10 +360,19 @@ export function CaptureScreen() {
               mode={kind}
               enabled={usesCrop}
               disabled={!selected}
-              onEnabledChange={setCropEnabled}
+              onEnabledChange={(enabled) => {
+                setCropEnabled(enabled);
+                setDrawing(enabled);
+              }}
+              canDraw={preview.status === "live"}
+              drawing={draws}
+              onDrawingChange={setDrawing}
               crop={effectiveCrop ?? (sourceSize ? fitCrop(crop, sourceSize) : crop)}
               sourceSize={sourceSize}
-              onCropChange={setCrop}
+              onCropChange={(typed) => {
+                setCrop(typed);
+                setDrawing(false);
+              }}
             />
           </div>
         </div>
@@ -501,6 +536,10 @@ interface CropFieldsProps {
   enabled: boolean;
   disabled: boolean;
   onEnabledChange: (enabled: boolean) => void;
+  /** Whether there is a preview to draw on. */
+  canDraw: boolean;
+  drawing: boolean;
+  onDrawingChange: (drawing: boolean) => void;
   crop: Rect;
   sourceSize: Size | undefined;
   onCropChange: (crop: Rect) => void;
@@ -519,6 +558,9 @@ function CropFields({
   enabled,
   disabled,
   onEnabledChange,
+  canDraw,
+  drawing,
+  onDrawingChange,
   crop,
   sourceSize,
   onCropChange,
@@ -545,6 +587,18 @@ function CropFields({
           Capture only part of it
         </label>
       )}
+      {enabled && canDraw ? (
+        <div className="mb-2.5 flex items-center gap-3">
+          <Button size="sm" onClick={() => onDrawingChange(!drawing)}>
+            {drawing ? "Stop drawing" : "Draw on the preview"}
+          </Button>
+          <p role="status" className="text-muted text-xs">
+            {drawing
+              ? "Drag on the preview over the part you want."
+              : "Or type exact numbers below."}
+          </p>
+        </div>
+      ) : null}
       <div className="grid grid-cols-4 gap-2.5">
         {CROP_FIELDS.map(({ key, label, min }) => (
           <CropInput
