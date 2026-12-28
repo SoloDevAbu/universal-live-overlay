@@ -188,10 +188,10 @@ struct Hands {
     dragging: Option<Dragging>,
     /// The control the button went down on.
     pressed: Option<OverlayControl>,
-    /// A press that went through to the source was ended for the user, who
-    /// still holds the button. AppKit goes on telling of that pointer
-    /// wherever it is, and it is nobody's until the button comes up.
-    cut_short: bool,
+    /// Buttons the user still holds although their press, which went through
+    /// to the source, was ended. AppKit goes on telling of that pointer
+    /// wherever it is, and it is nobody's until they come up.
+    cut_short: Vec<PointerButton>,
     hover: bool,
     /// What the source knows of the pointer.
     interaction: Interaction,
@@ -289,6 +289,11 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
+            // Sent only while no button is down, so any release that was not
+            // told of, for example while the overlay was hidden, has happened.
+            if let Ok(mut hands) = self.ivars().hands.try_borrow_mut() {
+                hands.cut_short.clear();
+            }
             self.event(PointerAction::Move, event);
         }
 
@@ -434,8 +439,6 @@ impl OverlayView {
             }
         }
         if unreachable {
-            // Not even the release will be told of.
-            hands.cut_short = false;
             hands.hover = false;
             hands.hot = None;
         }
@@ -611,9 +614,10 @@ impl OverlayView {
         }
         match action {
             PointerAction::Down { button, clicks } => {
-                hands.cut_short = false;
-                if !forward_press(hands, at, keys, button, clicks) && button == PointerButton::Left
-                {
+                let forwarded = forward_press(hands, at, keys, button, clicks);
+                // This is a press of its own, whatever became of the last.
+                hands.cut_short.retain(|cut| *cut != button);
+                if !forwarded && button == PointerButton::Left {
                     self.down(hands, at);
                 }
             }
@@ -624,9 +628,11 @@ impl OverlayView {
             }
             PointerAction::Up { button } => {
                 let forwarded = forward_release(hands, at, keys, button);
-                let cut_short = std::mem::take(&mut hands.cut_short);
+                let cut_short = hands.cut_short.contains(&button);
+                hands.cut_short.retain(|cut| *cut != button);
                 if forwarded || cut_short {
-                    if !hands.interaction.is_holding() {
+                    let holds_overlay = hands.dragging.is_some() || hands.pressed.is_some();
+                    if !hands.interaction.is_holding() && !holds_overlay {
                         // Nothing says that the pointer left while it was held.
                         hands.hover = hands.placed.contains(at);
                         if !hands.hover {
@@ -641,7 +647,6 @@ impl OverlayView {
             }
             PointerAction::Scroll { x, y } => forward_scroll(hands, at, keys, x, y),
             PointerAction::Leave => {
-                hands.cut_short = false;
                 pointer_left(hands);
                 hands.hover = false;
                 hands.hot = None;
@@ -689,8 +694,11 @@ impl OverlayView {
     }
 
     fn moved(&self, hands: &mut Hands, at: Point, keys: DragKeys) {
-        if hands.cut_short {
+        let holds_overlay = hands.dragging.is_some() || hands.pressed.is_some();
+        if !hands.cut_short.is_empty() && !holds_overlay {
             // Wherever this is, it belongs to a press that is over.
+            hands.hover = false;
+            hands.hot = None;
             self.show_controls(hands);
             return;
         }
@@ -1050,7 +1058,7 @@ fn withdraw(hands: &Hands) {
 fn let_go(hands: &mut Hands) {
     hands.on_source = false;
     if hands.interaction.is_holding() {
-        hands.cut_short = true;
+        hands.cut_short.extend_from_slice(hands.interaction.held());
         hands.hover = false;
         hands.hot = None;
     }
