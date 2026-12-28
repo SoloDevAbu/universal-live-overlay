@@ -29,7 +29,7 @@ One short entry per phase, newest first. Details are in the pull requests.
   and the screens. The end-to-end test unlocks Pro with a key it makes for the run.
 
 **How the pricing table was read,** where it left room: a whole monitor is an "advanced capture
-mode" and part of Pro, a region of a monitor is free. All three refresh rates are free;
+mode" and part of Pro (a region that covers all of it, too), a smaller region is free. All three refresh rates are free;
 capture resolution and the automatic slow-down are the "advanced performance controls". A free
 user can switch default shortcuts off and reset them, choosing other keys is Pro, and the
 emergency shortcut can always be changed. The one free overlay counts while hidden, too.

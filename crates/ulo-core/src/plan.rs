@@ -147,6 +147,14 @@ fn chosen<T: PartialEq>(before: T, after: T, default: T) -> bool {
     after != before && after != default
 }
 
+/// The size of the source an overlay shows before and after a change. `None`
+/// while the source is lost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceSizes {
+    pub before: Option<Size>,
+    pub after: Option<Size>,
+}
+
 impl Capabilities {
     pub fn includes(&self, feature: Feature) -> bool {
         self.features.contains(&feature)
@@ -170,9 +178,8 @@ impl Capabilities {
     }
 
     /// Whether an overlay may become `after`. `before` is what it is now,
-    /// or `None` when it is being created. `source_size` is the size of the
-    /// source `after` shows, as far as it is known: a region as large as its
-    /// monitor is the whole monitor.
+    /// or `None` when it is being created. A region as large as its
+    /// monitor is the whole monitor, which is what `sizes` is for.
     ///
     /// `snap` is not looked at: it is on by default and says what the user
     /// wants, and the engine only acts on it when the tier has snapping.
@@ -180,16 +187,29 @@ impl Capabilities {
         &self,
         before: Option<&OverlayConfig>,
         after: &OverlayConfig,
-        source_size: Option<Size>,
+        sizes: SourceSizes,
     ) -> Result<(), NeedsPro> {
-        let shows_all = |crop: Rect| {
-            source_size.is_some_and(|size| crop.width >= size.width && crop.height >= size.height)
-        };
-        let whole_monitor = |config: &OverlayConfig| {
-            matches!(config.source.target, CaptureTarget::Monitor { .. })
-                && config.crop.is_none_or(shows_all)
-        };
-        if whole_monitor(after) && !before.is_some_and(whole_monitor) {
+        let is_monitor =
+            |config: &OverlayConfig| matches!(config.source.target, CaptureTarget::Monitor { .. });
+        let covers =
+            |crop: Rect, size: Size| crop.width >= size.width && crop.height >= size.height;
+        // Only the same monitor is something the overlay already had.
+        let same_source = before.filter(|config| config.source.target == after.source.target);
+
+        let was_whole = same_source.is_some_and(|config| {
+            config
+                .crop
+                .is_none_or(|crop| sizes.before.is_some_and(|size| covers(crop, size)))
+        });
+        let is_whole = after.crop.is_none_or(|crop| match sizes.after {
+            Some(size) => covers(crop, size),
+            // The monitor is away, so nobody knows whether the region covers
+            // it. One no larger than before is certainly nothing new.
+            None => !same_source
+                .and_then(|config| config.crop)
+                .is_some_and(|was| crop.width <= was.width && crop.height <= was.height),
+        });
+        if is_monitor(after) && is_whole && !was_whole {
             self.require(Feature::MonitorCapture)?;
         }
 
@@ -313,7 +333,10 @@ mod tests {
     const FREE: Capabilities = Tier::Free.capabilities();
     const PRO: Capabilities = Tier::Pro.capabilities();
     /// Of every source in these tests.
-    const SIZE: Option<Size> = Some(Size::new(1920, 1080));
+    const SIZE: SourceSizes = SourceSizes {
+        before: Some(Size::new(1920, 1080)),
+        after: Some(Size::new(1920, 1080)),
+    };
 
     fn overlay(target: CaptureTarget) -> OverlayConfig {
         OverlayConfig {
@@ -532,6 +555,37 @@ mod tests {
         let mut mirrored = window();
         mirrored.crop = region.crop;
         assert_eq!(FREE.check_overlay(None, &mirrored, SIZE), Ok(()));
+    }
+
+    #[test]
+    fn a_region_cannot_become_a_whole_monitor_by_a_detour() {
+        let refused = Err(NeedsPro::Feature(Feature::MonitorCapture));
+        let region = |target, side: (u32, u32)| {
+            let mut config = overlay(CaptureTarget::monitor(target));
+            config.crop = Some(Rect::new(0, 0, side.0, side.1));
+            config
+        };
+        // From a part of a large monitor to all of a smaller one.
+        let part = region(1, (1920, 1080));
+        let sizes = SourceSizes {
+            before: Some(Size::new(3840, 2160)),
+            ..SIZE
+        };
+        let all = region(2, (1920, 1080));
+        assert_eq!(FREE.check_overlay(Some(&part), &all, sizes), refused);
+        // Nor does a whole monitor that was kept allow another one.
+        let kept = overlay(CaptureTarget::monitor(1));
+        let other = overlay(CaptureTarget::monitor(2));
+        assert_eq!(FREE.check_overlay(Some(&kept), &kept, SIZE), Ok(()));
+        assert_eq!(FREE.check_overlay(Some(&kept), &other, SIZE), refused);
+
+        // While the monitor is away, a region can shrink but not grow.
+        let away = SourceSizes::default();
+        let larger = region(1, (16_000, 16_000));
+        let smaller = region(1, (640, 360));
+        assert_eq!(FREE.check_overlay(Some(&part), &larger, away), refused);
+        assert_eq!(FREE.check_overlay(Some(&part), &smaller, away), Ok(()));
+        assert_eq!(FREE.check_overlay(Some(&part), &part, away), Ok(()));
     }
 
     #[test]

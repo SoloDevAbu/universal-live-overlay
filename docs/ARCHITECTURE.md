@@ -117,7 +117,8 @@ src/
   `Licensing::require(Feature::...)`. A refusal is the error code `needsPro` with a sentence
   for the user.
 - **The capture preview does not count.** It is created with `preview: true`; there is one at a
-  time, it may show any source, and every list of the user's overlays leaves it out.
+  time, it may show any source, and every list of the user's overlays leaves it out. Shortcuts
+  do not touch it, except that an emergency closes it.
 - **Snapping** is on by default and simply has no effect without Pro: the engine passes the
   snap distance to a drag only when the setting is on and the tier has it.
 - **Keys** are signed with Ed25519 and checked by `ulo-license` with public keys built into the

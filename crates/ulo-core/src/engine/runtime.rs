@@ -19,7 +19,7 @@ use crate::engine::overlay::{
 use crate::engine::sessions::SessionManager;
 use crate::engine::source::{SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
-use crate::plan::{Capabilities, Feature, NeedsPro, Tier};
+use crate::plan::{Capabilities, Feature, NeedsPro, SourceSizes, Tier};
 use crate::refresh::RefreshRate;
 
 /// Why the engine could not do what it was asked.
@@ -225,8 +225,11 @@ impl<B: CaptureBackend> Engine<B> {
                 self.close_overlay(id)?;
             }
         } else {
-            self.plan
-                .check_overlay(None, &config, Some(source.size()))?;
+            let sizes = SourceSizes {
+                before: None,
+                after: Some(source.size()),
+            };
+            self.plan.check_overlay(None, &config, sizes)?;
         }
         let mut lifecycle = Lifecycle::new();
         let _ = lifecycle.set_visible(config.shown(self.privacy_mode));
@@ -312,14 +315,18 @@ impl<B: CaptureBackend> Engine<B> {
                 target: patch.target,
                 ..Default::default()
             };
-            let before = match &new_source {
-                Some(source) if source.target() == old_config.source.target => {
-                    old_config.patched(&same_source_again, Some(source), source_size)?
-                }
-                _ => old_config.clone(),
+            let (before, size_before) = match &new_source {
+                Some(source) if source.target() == old_config.source.target => (
+                    old_config.patched(&same_source_again, Some(source), source_size)?,
+                    source_size,
+                ),
+                _ => (old_config.clone(), self.source_size(old_session)),
             };
-            self.plan
-                .check_overlay(Some(&before), &config, source_size)?;
+            let sizes = SourceSizes {
+                before: size_before,
+                after: source_size,
+            };
+            self.plan.check_overlay(Some(&before), &config, sizes)?;
         }
         let frozen = patch.frozen.unwrap_or(old_frozen);
         let key = self.session_key(&config);
