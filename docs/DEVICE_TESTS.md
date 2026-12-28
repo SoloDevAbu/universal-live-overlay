@@ -50,8 +50,9 @@ image, the first start, quitting and replacing the app (macOS).
 
 ### Windows
 
-- Windows 10 22H2 and Windows 11. On Windows 10 an overlay of a whole monitor never rests: note
-  its processor use while the screen stands still.
+- Windows 10 22H2 and Windows 11. On Windows 10 an overlay of a whole monitor should rest
+  while the screen stands still: note its processor use with the task manager open. On Windows 11
+  no yellow frame may show around a captured window or screen.
 - Shadows and mouse pointers at the edges of an overlay.
 - A keyboard layout with AltGr (Polish, German, US-International): typing AltGr+Shift+N and T must
   not trigger the shortcuts. If it does, the defaults need another choice for such layouts.
