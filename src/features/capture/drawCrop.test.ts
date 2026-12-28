@@ -32,20 +32,6 @@ describe("cropFromDrag", () => {
 describe("pictureArea", () => {
   it("fits the picture into the box, whole and centred", () => {
     const box = { x: 10, y: 20, width: 496, height: 416 };
-    expect(pictureArea(box, SOURCE, 1)).toEqual({ x: 18, y: 93, width: 480, height: 270 });
-  });
-
-  it("is as tall as the smallest preview for a long thin window", () => {
-    const box = { x: 0, y: 0, width: 496, height: 416 };
-    const ticker = { width: 1920, height: 60 };
-    expect(pictureArea(box, ticker, 1)).toEqual({ x: 8, y: 192, width: 480, height: 32 });
-    expect(pictureArea(box, ticker, 2)).toEqual({ x: 8, y: 200, width: 480, height: 16 });
-    const area = pictureArea(box, ticker, 1);
-    expect(cropFromDrag({ x: 8, y: 192 }, { x: 488, y: 208 }, area, ticker)).toEqual({
-      x: 0,
-      y: 0,
-      width: 1920,
-      height: 30,
-    });
+    expect(pictureArea(box, SOURCE)).toEqual({ x: 18, y: 93, width: 480, height: 270 });
   });
 });

@@ -7,36 +7,46 @@
 !define ULO_OLDEST_BUILD 19045
 
 ; Someone who opens the installer of another version is offered to uninstall the
-; old one first, and Tauri runs its uninstaller as for good: the app would no
-; longer open at sign-in, and lose its place in the Start menu. The installer
-; leaves the uninstaller a note, which it takes for what "/UPDATE" says. The
-; note is an environment variable, so nothing of it stays behind.
-!define ULO_UPGRADE_NOTE "ULO_UPGRADE"
-!define MUI_CUSTOMFUNCTION_GUIINIT NoteUpgrade
+; old one first, and Tauri runs its uninstaller as for good. The app would no
+; longer open at sign-in, and at its next start take that for the user's wish.
+; So the installer looks before that whether it does, and puts the entry back.
+!define ULO_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define ULO_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+!define MUI_CUSTOMFUNCTION_GUIINIT RememberSignIn
+Var OpensAtSignIn
 
-; Placed by Tauri among the pages, where its names are known already.
+; Tauri places this among the pages, where its names are known already.
 !macro NSIS_HOOK_PREFINISHPAGE
-  Function NoteUpgrade
+  Function RememberSignIn
     Push $0
-    ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
-    ; With the same version the choice is between repairing and uninstalling.
+    Push $1
+    ReadRegStr $0 HKCU "${ULO_RUN_KEY}" "${PRODUCTNAME}"
     ${If} $0 != ""
-    ${AndIf} $0 != "${VERSION}"
-      System::Call 'kernel32::SetEnvironmentVariable(t "${ULO_UPGRADE_NOTE}", t "1")'
+      StrCpy $OpensAtSignIn 1
+      ; An odd first byte says that the user has switched the entry off in the
+      ; list of Windows. Then it stays away.
+      System::Alloc 64
+      Pop $0
+      System::Call 'advapi32::RegGetValueW(p 0x80000001, w "${ULO_APPROVED_KEY}", w "${PRODUCTNAME}", i 8, p 0, p r0, *i 64) i .r1'
+      ${If} $1 = 0
+        System::Call '*$0(&i1 .r1)'
+        IntOp $1 $1 & 1
+        ${If} $1 = 1
+          StrCpy $OpensAtSignIn 0
+        ${EndIf}
+      ${EndIf}
+      System::Free $0
     ${EndIf}
+    Pop $1
     Pop $0
   FunctionEnd
 !macroend
 
-!macro NSIS_HOOK_PREUNINSTALL
-  Push $0
-  ReadEnvStr $0 "${ULO_UPGRADE_NOTE}"
-  ; Whoever ticks "Delete the application data" wants a fresh start.
-  ${If} $0 == "1"
-  ${AndIf} $DeleteAppDataCheckboxState <> 1
-    StrCpy $UpdateMode 1
+!macro NSIS_HOOK_POSTINSTALL
+  ${If} $OpensAtSignIn = 1
+    ; As src-tauri/src/startup.rs has it; the app writes it again when it starts.
+    WriteRegStr HKCU "${ULO_RUN_KEY}" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
   ${EndIf}
-  Pop $0
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -50,6 +60,6 @@
   ; Tauri's part removes the entry that starts the app at sign-in. Windows keeps
   ; a note beside it on whether the user has switched that entry off.
   ${If} $UpdateMode <> 1
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
+    DeleteRegValue HKCU "${ULO_APPROVED_KEY}" "${PRODUCTNAME}"
   ${EndIf}
 !macroend

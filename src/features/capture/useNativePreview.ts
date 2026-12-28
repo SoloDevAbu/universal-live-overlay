@@ -6,8 +6,11 @@ import { closeOverlay, type OverlayInfo } from "@/ipc/commands";
 import { getWindowGeometry, isWindowFocused, watchWindow } from "@/ipc/window";
 import { describeError } from "@/lib/errors";
 import { useOverlaysStore } from "@/stores/overlays";
-import { MIN_SIDE, PREVIEW_PADDING, pictureArea } from "./drawCrop";
+import { PREVIEW_PADDING, pictureArea } from "./drawCrop";
 import { PreviewController, type PreviewSpec } from "./previewController";
+
+/** The engine's smallest overlay side, in desktop pixels. */
+const MIN_SIDE = 32;
 
 /**
  * A reload of the webview does not run cleanup, which would leave the preview
@@ -58,9 +61,11 @@ export function previewFrame(
   if (!(room.width * window.scale >= MIN_SIDE && room.height * window.scale >= MIN_SIDE)) {
     return undefined;
   }
-  const area = pictureArea(box, picture, window.scale);
-  const width = Math.round(area.width * window.scale);
-  const height = Math.round(area.height * window.scale);
+  // A long thin picture (a status bar, a ticker) would be thinner than the
+  // engine's smallest overlay: its short side is kept at that minimum.
+  const area = pictureArea(box, picture);
+  const width = Math.max(Math.round(area.width * window.scale), MIN_SIDE);
+  const height = Math.max(Math.round(area.height * window.scale), MIN_SIDE);
   const centreX = box.left + box.width / 2;
   const centreY = box.top + box.height / 2;
   return {
