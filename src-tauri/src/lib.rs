@@ -92,7 +92,7 @@ pub fn run() {
                 license_verifier: licensing::verifier(),
                 updates: Arc::new(updater::PluginUpdates::new(handle.clone())),
                 first_update_check: updates::FIRST_CHECK_DELAY,
-                layout_settle_time: layouts::SETTLE_TIME,
+                layout_settle_time: layouts::settle_time(),
                 opener: SystemOpener(Box::new(desktop::open_with_system)),
                 restarter: Restarter(Arc::new(move || desktop::restart(&handle_for_restart))),
             };
@@ -152,7 +152,7 @@ struct Services {
     updates: Arc<dyn UpdateSource>,
     /// How long after the start the app first looks for updates by itself.
     first_update_check: Duration,
-    /// See [`layouts::SETTLE_TIME`].
+    /// See [`layouts::settle_time`].
     layout_settle_time: Duration,
     opener: SystemOpener,
     restarter: Restarter,
@@ -337,8 +337,9 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
             }
         }),
         close: Arc::new(move || {
-            closing_layouts.last_layout_is_fine();
             desktop::close_overlays(&closing);
+            // The installer ends the process without a word to the app.
+            closing_layouts.last_layout_is_fine();
         }),
         restart: Box::new(move || (restarter.0)()),
     };

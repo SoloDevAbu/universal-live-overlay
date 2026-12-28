@@ -471,7 +471,6 @@ fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 /// "Quit" must always quit, so the process also ends when that takes too
 /// long, for example because the capture engine hangs.
 pub fn quit<R: Runtime>(app: &AppHandle<R>) {
-    ends_as_it_should(app);
     send(app, Job::Quit);
     end_after_grace(|| std::process::exit(0));
 }
@@ -479,7 +478,6 @@ pub fn quit<R: Runtime>(app: &AppHandle<R>) {
 /// Like [`quit`], and starts the app again. An app that hangs is started
 /// again, too.
 pub fn restart<R: Runtime>(app: &AppHandle<R>) {
-    ends_as_it_should(app);
     send(app, Job::Restart);
     let app = app.clone();
     end_after_grace(move || {
@@ -487,12 +485,6 @@ pub fn restart<R: Runtime>(app: &AppHandle<R>) {
         tauri_plugin_single_instance::destroy(&app);
         tauri::process::restart(&app.env())
     });
-}
-
-fn ends_as_it_should<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(layouts) = app.try_state::<Arc<LayoutService>>() {
-        layouts.last_layout_is_fine();
-    }
 }
 
 /// Ends the process with `end` if it still runs after [`QUIT_GRACE`].
@@ -528,6 +520,9 @@ pub fn close_overlays(host: &Arc<dyn OverlayService>) {
 /// Opens folders and pages of the system settings with the program the
 /// system has for them.
 pub fn open_with_system(what: &std::ffi::OsStr) -> bool {
+    // Tauri names its folders in the long form (`\\?\C:\…`), which the
+    // Windows shell does not open.
+    let what = dunce::simplified(std::path::Path::new(what));
     // The error text names the path.
     open::that_detached(what).is_ok()
 }
@@ -589,6 +584,14 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         // A click on the Dock icon while the window is hidden in the tray.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main_window(app, None),
+        // Every end the app knows of comes by here: "Quit", a restart, the
+        // system's own way to quit, and the end of the user's session. An
+        // app that hangs is ended without it (see `end_after_grace`).
+        RunEvent::Exit => {
+            if let Some(layouts) = app.try_state::<Arc<LayoutService>>() {
+                layouts.last_layout_is_fine();
+            }
+        }
         _ => {}
     }
 }

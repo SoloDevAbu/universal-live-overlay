@@ -784,8 +784,10 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   is opened in the background at startup.
 - **A layout that brings the app down is not opened again.** `Fact::OpeningLastLayout` is
   stored before the layout is opened at startup and taken back ten seconds after it is open, or
-  when the app is quit, restarted or updated before that. A start that still finds it leaves the
-  layout closed, once, and the interface says so (`layouts_left_closed`).
+  when the app ends in an orderly way before that (`RunEvent::Exit`, or an update that closes
+  it). An app that hangs and has to be ended does not take it back. A start that still finds it
+  leaves the layout closed, once, and the interface says so until the user has read it
+  (`layouts_left_closed`, `LeftClosedNotice`).
 - **Locks.** The database is never locked while the engine or the shortcuts are asked:
   `LayoutService` reads, lets go, works, and writes.
 

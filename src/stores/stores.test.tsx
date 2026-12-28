@@ -194,17 +194,6 @@ describe("layouts store", () => {
     stop();
   });
 
-  it("tells the user once that the last layout was left closed", async () => {
-    mockBackend({ layoutsLeftClosed: true });
-    useLayoutsStore.getState().follow()();
-    await waitFor(() =>
-      expect(useToastsStore.getState().toasts[0]?.title).toBe("Your last layout was left closed"),
-    );
-    useLayoutsStore.getState().follow()();
-    await Promise.resolve();
-    expect(useToastsStore.getState().toasts).toHaveLength(1);
-  });
-
   it("words what came of a restored layout", () => {
     const fine = { connected: 2, waiting: 0, failed: 0, shortcutsLost: 0 };
     expect(restoreNotes(fine)).toBe("");

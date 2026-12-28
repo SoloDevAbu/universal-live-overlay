@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compose, licenseFiles, standardText } from "./third-party-notices.mjs";
+import { compose, licenseFiles, standardTexts } from "./third-party-notices.mjs";
 
 const entry = (name, license, texts) => ({
   name,
@@ -19,7 +19,18 @@ describe("third-party notices", () => {
       "LICENSE-MIT",
       "NOTICE",
     ]);
-    expect(licenseFiles(names, "MIT OR Apache-2.0")).toEqual(["LICENSE-MIT", "NOTICE"]);
+    expect(licenseFiles(names, "MIT OR Apache-2.0")).toEqual([
+      "COPYRIGHT",
+      "LICENSE-MIT",
+      "NOTICE",
+    ]);
+    // The choice does not touch what applies besides it.
+    expect(
+      licenseFiles(
+        ["LICENSE-APACHE", "LICENSE-MIT", "LICENSE-UNICODE"],
+        "(MIT OR Apache-2.0) AND Unicode-3.0",
+      ),
+    ).toEqual(["LICENSE-MIT", "LICENSE-UNICODE"]);
     // Both apply: neither may be left out.
     expect(licenseFiles(names, "MIT AND Apache-2.0")).toContain("LICENSE-APACHE");
     expect(licenseFiles(["license.txt"], "MIT OR Apache-2.0")).toEqual(["license.txt"]);
@@ -42,6 +53,7 @@ describe("third-party notices", () => {
     const mozilla = "Mozilla Public License Version 2.0\n==================================";
     const text = compose([entry("bare", "MPL-2.0", []), entry("full", "MPL-2.0", [mozilla])]);
     expect(text).toContain("Used by: bare 1.0.0, full 1.0.0");
-    expect(() => standardText("Strange-1.0", "nobody", {})).toThrow("Strange-1.0");
+    expect(() => standardTexts("Strange-1.0", "nobody", {})).toThrow("Strange-1.0");
+    expect(() => standardTexts("MIT AND Strange-1.0", "nobody", {})).toThrow("Strange-1.0");
   });
 });

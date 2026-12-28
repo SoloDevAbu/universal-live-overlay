@@ -32,8 +32,8 @@ pub struct LayoutService {
     order: Mutex<()>,
     /// Held while a list is read and sent to the frontend.
     announcing: Mutex<()>,
-    /// The last layout is open and [`Fact::OpeningLastLayout`] is still set.
-    settling: AtomicBool,
+    /// [`Fact::OpeningLastLayout`] is set for this run.
+    opening_last: AtomicBool,
     /// The last layout was left closed at this start, and nobody was told.
     left_closed: AtomicBool,
 }
@@ -114,7 +114,7 @@ impl LayoutService {
             notify,
             order: Mutex::new(()),
             announcing: Mutex::new(()),
-            settling: AtomicBool::new(false),
+            opening_last: AtomicBool::new(false),
             left_closed: AtomicBool::new(false),
         }
     }
@@ -361,14 +361,16 @@ impl LayoutService {
             }
             Ok(interrupted)
         });
-        !interrupted.unwrap_or(false)
+        let may = !interrupted.unwrap_or(false);
+        self.opening_last.store(may, Ordering::Release);
+        may
     }
 
-    /// The app is still well, or ends the way it should, after it opened the
-    /// last layout. Does nothing while the layout is still being opened: an
-    /// app that hangs there is closed by the user, too.
+    /// The app is still well some time after it opened the last layout, or
+    /// it ends the way it should. Not to be called when it has to be ended
+    /// by force.
     pub fn last_layout_is_fine(&self) {
-        if self.settling.swap(false, Ordering::AcqRel)
+        if self.opening_last.swap(false, Ordering::AcqRel)
             && let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout))
         {
             tracing::warn!(code = ?error.code, "could not note that the last layout is fine");
@@ -382,8 +384,18 @@ impl LayoutService {
 }
 
 /// How long the app has to run with the last layout open before the layout
-/// counts as harmless.
-pub const SETTLE_TIME: Duration = Duration::from_secs(10);
+/// counts as harmless. A debug build takes another number of seconds from
+/// its environment, for the end-to-end test.
+pub fn settle_time() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("ULO_LAYOUT_SETTLE_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    Duration::from_secs(10)
+}
 
 /// Opens the last layout once the app runs, on a thread of its own: the
 /// engine may need the main thread, which is still busy starting the app.
@@ -412,7 +424,6 @@ pub fn restore_last_in_background(
                     tracing::warn!(code = ?error.code, "could not open the last layout");
                 }
             }
-            layouts.settling.store(true, Ordering::Release);
             std::thread::sleep(settle_time);
             layouts.last_layout_is_fine();
         })

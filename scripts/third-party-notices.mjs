@@ -113,9 +113,12 @@ const tidy = (text) =>
 export function licenseFiles(names, license) {
   const files = names.filter((name) => /^(un)?licen[cs]e|^copying|^copyright/i.test(name));
   const notices = names.filter((name) => /^notice/i.test(name));
-  // With a choice of licenses the app takes the MIT one, where there is one.
-  const mit = files.filter((name) => /mit/i.test(name));
-  const chosen = /\bOR\b|\//.test(license ?? "") && mit.length > 0 ? mit : files;
+  // With a choice between MIT and Apache-2.0 the app takes MIT. What applies
+  // besides that choice ("AND") stays, and so does everything in doubt.
+  const choice = /^\(?(MIT\s*(OR|\/)\s*Apache-2\.0|Apache-2\.0\s*(OR|\/)\s*MIT)\b/;
+  const mit = files.some((name) => /mit/i.test(name));
+  const chosen =
+    mit && choice.test(license ?? "") ? files.filter((name) => !/apache/i.test(name)) : files;
   return [...chosen, ...notices].sort();
 }
 
@@ -126,13 +129,16 @@ function textsOf(folder, license) {
     .filter((text) => text.length > 0);
 }
 
-/** For a package that names its license but ships no text of it. */
-export function standardText(license, holder, known) {
-  const ids = license.split(/\s+OR\s+|\s+AND\s+|\//).map((id) => id.replace(/[()\s]/g, ""));
-  if (ids.includes("MIT")) return MIT(holder);
-  if (ids.includes("BSD-3-Clause")) return BSD_3(holder);
-  for (const id of ids) if (known[id]) return known[id];
-  throw new Error(`no text for the license ${license}`);
+/** The texts for a package that names its license but ships no text of it. */
+export function standardTexts(license, holder, known) {
+  return license.split(/\s+AND\s+/).map((part) => {
+    const ids = part.split(/\s+OR\s+|\//).map((id) => id.replace(/[()\s]/g, ""));
+    if (ids.includes("MIT")) return MIT(holder);
+    if (ids.includes("BSD-3-Clause")) return BSD_3(holder);
+    const id = ids.find((each) => known[each]);
+    if (!id) throw new Error(`no text for the license ${license}`);
+    return known[id];
+  });
 }
 
 /** Every crate the app links on `target`, not what only builds or tests it. */
@@ -211,7 +217,7 @@ export function compose(entries) {
   const users = new Map();
   for (const entry of sorted) {
     const texts =
-      entry.texts.length > 0 ? entry.texts : [standardText(entry.license, entry.holder, known)];
+      entry.texts.length > 0 ? entry.texts : standardTexts(entry.license, entry.holder, known);
     for (const text of texts) {
       users.set(text, [...(users.get(text) ?? []), `${entry.name} ${entry.version}`.trim()]);
     }

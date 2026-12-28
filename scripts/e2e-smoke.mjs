@@ -554,6 +554,17 @@ async function run() {
   await find(`${updates}//*[@role='alert'][contains(., 'could not be reached')]`);
   await windowShot("5-settings");
   await nothingWasBlocked();
+
+  log("the licenses open in the system's text viewer");
+  await click(button("Show licenses"));
+  const viewer = "$_.CommandLine -like '*THIRD_PARTY_NOTICES*' -and $_.ProcessId -ne $PID";
+  const viewers = () =>
+    powershell(
+      `Get-CimInstance Win32_Process | Where-Object { ${viewer} } | ForEach-Object { $_.ProcessId }`,
+    );
+  await waitFor("the text viewer", viewers);
+  desktopShot("5-licenses-desktop");
+  powershell(`Stop-Process -Force -Id ${viewers().split(/\s+/).join(",")} -ErrorAction Ignore`);
 }
 
 /** The interface needs nothing that its content security policy refuses. */
@@ -645,6 +656,8 @@ async function startApp() {
       ...process.env,
       RUST_BACKTRACE: "1",
       ULO_LICENSE_PUBLIC_KEY: publicKeyText(seller.publicKey),
+      // Long enough for a slow machine to be killed in time.
+      ULO_LAYOUT_SETTLE_SECONDS: "300",
     },
   });
   let ended = "";

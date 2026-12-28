@@ -28,7 +28,8 @@ needs a line here saying why it is safe to sell with.
 | auto-launch | Launch at sign-in (registry entry on Windows, launch agent on macOS) | MIT |
 | tauri-plugin-single-instance | A second start shows the running app instead | MIT OR Apache-2.0 |
 | tauri-plugin-updater | Asks the update server, checks signatures, runs the installer | MIT OR Apache-2.0 |
-| open | Opens the log folder and the system's privacy settings | MIT |
+| open | Opens the log folder, the license texts and the system's privacy settings | MIT |
+| dunce | Short form of Windows paths, which the system's shell needs | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | serde, serde_json | Serialization | MIT OR Apache-2.0 |
 | thiserror | Error types | MIT OR Apache-2.0 |
 | tracing, tracing-subscriber | Logging, and the log file | MIT |

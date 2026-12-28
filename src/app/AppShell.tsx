@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { Button } from "@/components/ui";
+import { LeftClosedNotice } from "@/features/layouts/LeftClosedNotice";
 import { LicenseBadge } from "@/features/license/LicenseBadge";
 import { UpdateBanner } from "@/features/updates/UpdateBanner";
 import { onIpcEvent } from "@/ipc/events";
@@ -113,6 +114,7 @@ export function AppShell() {
       <main ref={mainRef} className="min-w-0 flex-1 overflow-y-auto">
         <StorageNotice />
         <UpdateBanner />
+        <LeftClosedNotice />
         <div className="mx-auto max-w-4xl px-8 py-7">
           <ErrorBoundary key={location.pathname}>
             <Outlet />

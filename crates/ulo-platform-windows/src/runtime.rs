@@ -283,6 +283,9 @@ pub struct BackendStats {
     /// Frames of a monitor not handed on, because all that changed in them
     /// was an overlay showing its own last frame.
     pub frames_ignored: u64,
+    /// Those of them that were found by comparing pictures, because the
+    /// system did not say what had changed.
+    pub echoes_found: u64,
     /// The first changed part of the last frame of a monitor that was
     /// handed on, where the system reports it. For tests.
     pub last_monitor_change: Option<[i32; 4]>,
@@ -770,6 +773,7 @@ impl Runtime {
             // present again, and a still screen would be redrawn for ever.
             let changed = capture.take_changed();
             if let Some((_, origin)) = session.origin
+                && session.echo.is_none()
                 && now >= session.accept_all_until
                 && only_own_presents(
                     changed.as_deref(),
@@ -788,6 +792,7 @@ impl Runtime {
                 match is_echo(echo, gpu, &mut self.comparer, &frame, accept, now) {
                     Ok(true) => {
                         self.stats.frames_ignored += 1;
+                        self.stats.echoes_found += 1;
                         continue;
                     }
                     Ok(false) => {}

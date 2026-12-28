@@ -162,6 +162,10 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
             }));
             if handled.is_err() {
                 tracing::error!("an event of the capture engine could not be handled");
+                // What is left to look for, but not at once again: that may
+                // be what went wrong.
+                let wanted = host.engine().recovery_wanted();
+                schedule.update(wanted, started.elapsed());
                 schedule.looked(started.elapsed());
             }
         }
@@ -616,12 +620,13 @@ mod tests {
             host.create(&CreateOverlay::of(target)).expect("create");
             announced.recv_timeout(WAIT).expect("creation announced");
         }
-        for target in [WINDOW, CaptureTarget::monitor(1)] {
-            let session = fake.session_for(target).expect("session").id;
-            fake.end_session(session, SessionEndReason::SourceClosed);
-            announced.recv_timeout(WAIT).expect("loss announced");
-        }
-        assert_eq!(host.overlays().len(), 2);
+        let session = fake.session_for(WINDOW).expect("session").id;
+        fake.end_session(session, SessionEndReason::Failed);
+        announced.recv_timeout(WAIT).expect("loss announced");
+        // The overlay still gets its source back by itself.
+        announced.recv_timeout(WAIT).expect("return announced");
+        let live = |overlay: &OverlayInfo| overlay.state == OverlayState::Live;
+        assert!(host.overlays().iter().all(live));
     }
 
     #[test]

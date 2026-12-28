@@ -1,6 +1,7 @@
 # Pull request validation. Design rules, explained in docs/CI.md:
 #   - Runs on pull requests only. Nothing here runs again after a merge.
-#   - Each job runs only when files it covers have changed.
+#   - Each job runs only when files it covers have changed. Started by hand,
+#     every job runs.
 #   - A new push to a pull request cancels the run for the previous push.
 name: CI
 
@@ -34,10 +35,10 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      frontend: ${{ steps.filter.outputs.frontend }}
-      rust: ${{ steps.filter.outputs.rust }}
-      desktop: ${{ steps.filter.outputs.desktop }}
-      e2e: ${{ steps.filter.outputs.e2e }}
+      frontend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.frontend }}
+      rust: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust }}
+      desktop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.desktop }}
+      e2e: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.e2e }}
       desktop-matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,7 +90,7 @@ jobs:
         id: matrix
         shell: bash
         env:
-          DESKTOP: ${{ steps.filter.outputs.desktop }}
+          DESKTOP: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.desktop }}
         run: |
           windows='{"name":"Windows x64","os":"windows-latest"}'
           macos='{"name":"macOS ARM64","os":"macos-latest"}'
