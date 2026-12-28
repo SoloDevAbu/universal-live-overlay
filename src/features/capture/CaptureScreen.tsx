@@ -2,6 +2,7 @@ import { RefreshCw, ScanEye, ShieldAlert, TriangleAlert, Unplug } from "lucide-r
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { Button, EmptyState, PageHeader, SegmentedControl } from "@/components/ui";
+import { ProNotice } from "@/features/license/ProLink";
 import {
   SOURCE_KIND_ICONS,
   SOURCE_KIND_LABELS,
@@ -15,7 +16,8 @@ import { cn } from "@/lib/cn";
 import { describeError, errorCode } from "@/lib/errors";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
-import { fitOverlayName, useOverlaysStore } from "@/stores/overlays";
+import { useIncludes, useMaxOverlays } from "@/stores/license";
+import { fitOverlayName, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 import { useNativePreview } from "./useNativePreview";
 
@@ -132,6 +134,10 @@ export function CaptureScreen() {
     store.overlays.find((overlay) => overlay.id === store.previewId),
   );
 
+  const maxOverlays = useMaxOverlays();
+  const monitorIncluded = useIncludes("monitorCapture");
+  const overlayCount = useOverlayList().length;
+
   const unsupported = appInfo.status === "ready" && !appInfo.info.captureSupported;
   const platform = appInfo.status === "ready" ? appInfo.info.platform : undefined;
 
@@ -139,6 +145,11 @@ export function CaptureScreen() {
   useEffect(() => {
     if (!unsupported) void refreshSources();
   }, [refreshSources, unsupported]);
+
+  // What the user's version does not include is said here, before they choose anything.
+  const limitReached = maxOverlays !== null && overlayCount >= maxOverlays;
+  const wholeMonitor = kind === "monitor" && !cropEnabled;
+  const locked = limitReached || (wholeMonitor && !monitorIncluded);
 
   const rows = useMemo(() => rowsOf(sources, kind), [sources, kind]);
   const selected = rows.find((row) => row.target.id === selectedId);
@@ -223,7 +234,7 @@ export function CaptureScreen() {
         actions={
           <Button
             variant="primary"
-            disabled={!selected || creating}
+            disabled={!selected || creating || locked}
             onClick={() => selected && void createFromSelection(selected)}
           >
             Create overlay
@@ -241,6 +252,21 @@ export function CaptureScreen() {
         }}
         className="mb-5"
       />
+
+      {limitReached ? (
+        <ProNotice>
+          {maxOverlays === 0
+            ? "Enter your license key to create overlays."
+            : maxOverlays === 1
+              ? "The free version has one overlay at a time. Remove the one you have to make another, or unlock Pro for as many as you like."
+              : `The free version has up to ${maxOverlays} overlays at a time. Remove one to make another, or unlock Pro for as many as you like.`}
+        </ProNotice>
+      ) : locked ? (
+        <ProNotice>
+          Showing a whole monitor is part of Pro. In the free version, choose Screen region to show
+          a part of it.
+        </ProNotice>
+      ) : null}
 
       {listError?.code === "permissionDenied" ? (
         <PermissionNeeded />

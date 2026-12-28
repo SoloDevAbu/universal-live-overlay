@@ -10,6 +10,7 @@ import {
 } from "@/features/overlays/presentation";
 import { formatDate, overlayCountText } from "@/lib/format";
 import { useLayoutsStore } from "@/stores/layouts";
+import { useIncludes } from "@/stores/license";
 import { useOverlayList } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 
@@ -25,6 +26,7 @@ const VISIBLE_OVERLAYS = 5;
 export function HomeScreen() {
   const overlays = useOverlayList();
   const layouts = useLayoutsStore((store) => store.layouts);
+  const hasLayouts = useIncludes("savedLayouts");
 
   return (
     <>
@@ -101,46 +103,48 @@ export function HomeScreen() {
         )}
       </Section>
 
-      <Section
-        title="Recent layouts"
-        actions={
-          layouts.length > 0 ? (
-            <Button asChild variant="ghost" size="sm">
-              <Link to="/layouts">All layouts</Link>
-            </Button>
-          ) : null
-        }
-      >
-        {layouts.length === 0 ? (
-          <EmptyState
-            icon={<LayoutGrid />}
-            title="No saved layouts"
-            description="Save a set of overlays as a layout to bring it back in one click."
-          />
-        ) : (
-          <List label="Recent layouts">
-            {layouts.slice(0, RECENT_LAYOUTS).map((layout) => (
-              <ListItem
-                key={layout.id}
-                leading={<LayoutGrid className="size-4" aria-hidden="true" />}
-                title={layout.name}
-                description={`${overlayCountText(layout.overlayCount)} · Saved ${formatDate(layout.updatedAt)}`}
-                actions={
-                  <Button
-                    size="sm"
-                    aria-label={`Restore ${layout.name}`}
-                    onClick={() =>
-                      showToast({ tone: "success", title: `Restored "${layout.name}"` })
-                    }
-                  >
-                    Restore
-                  </Button>
-                }
-              />
-            ))}
-          </List>
-        )}
-      </Section>
+      {hasLayouts ? (
+        <Section
+          title="Recent layouts"
+          actions={
+            layouts.length > 0 ? (
+              <Button asChild variant="ghost" size="sm">
+                <Link to="/layouts">All layouts</Link>
+              </Button>
+            ) : null
+          }
+        >
+          {layouts.length === 0 ? (
+            <EmptyState
+              icon={<LayoutGrid />}
+              title="No saved layouts"
+              description="Save a set of overlays as a layout to bring it back in one click."
+            />
+          ) : (
+            <List label="Recent layouts">
+              {layouts.slice(0, RECENT_LAYOUTS).map((layout) => (
+                <ListItem
+                  key={layout.id}
+                  leading={<LayoutGrid className="size-4" aria-hidden="true" />}
+                  title={layout.name}
+                  description={`${overlayCountText(layout.overlayCount)} · Saved ${formatDate(layout.updatedAt)}`}
+                  actions={
+                    <Button
+                      size="sm"
+                      aria-label={`Restore ${layout.name}`}
+                      onClick={() =>
+                        showToast({ tone: "success", title: `Restored "${layout.name}"` })
+                      }
+                    >
+                      Restore
+                    </Button>
+                  }
+                />
+              ))}
+            </List>
+          )}
+        </Section>
+      ) : null}
     </>
   );
 }

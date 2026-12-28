@@ -293,6 +293,7 @@ describe("Capture selector: live preview", () => {
         // 1280 × 800 fitted into the 480 × 270 inside the box's padding, centred, at the window's place.
         frame: { x: 200 + 400 + 32, y: 100 + 100 + 8, width: 432, height: 270 },
         name: PREVIEW_NAME,
+        preview: true,
         opacityPercent: 100,
         clickThrough: true,
         alwaysOnTop: true,

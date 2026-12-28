@@ -141,6 +141,11 @@ fn feature_text(feature: Feature) -> &'static str {
     }
 }
 
+/// Changed, and not back to the default.
+fn chosen<T: PartialEq>(before: T, after: T, default: T) -> bool {
+    after != before && after != default
+}
+
 impl Capabilities {
     pub fn includes(&self, feature: Feature) -> bool {
         self.features.contains(&feature)
@@ -180,11 +185,17 @@ impl Capabilities {
             self.require(Feature::MonitorCapture)?;
         }
 
-        let style = |config: &OverlayConfig| config.style;
-        let fit = |config: &OverlayConfig| config.view.fit;
-        let restyled = (after.style != OverlayStyle::default()
-            && before.map(style) != Some(after.style))
-            || (after.view.fit != ContentFit::default() && before.map(fit) != Some(after.view.fit))
+        // Each value on its own, so a look can be taken back piece by piece.
+        let default = OverlayStyle::default();
+        let style = after.style;
+        let was = before.map_or(default, |config| config.style);
+        let fit_was = before.map_or(ContentFit::default(), |config| config.view.fit);
+        let restyled = chosen(was.corner_radius, style.corner_radius, default.corner_radius)
+            || chosen(was.border_width, style.border_width, default.border_width)
+            || chosen(was.border_color, style.border_color, default.border_color)
+            || chosen(was.shadow, style.shadow, default.shadow)
+            || chosen(was.background, style.background, default.background)
+            || chosen(fit_was, after.view.fit, ContentFit::default())
             || (after.aspect_locked && !before.is_some_and(|config| config.aspect_locked));
         if restyled {
             self.require(Feature::Customization)?;
@@ -204,10 +215,6 @@ impl Capabilities {
     /// Whether the settings may change from `before` to `after`.
     pub fn check_settings(&self, before: &Settings, after: &Settings) -> Result<(), NeedsPro> {
         let default = Settings::default();
-        /// Changed, and not back to the default.
-        fn chosen<T: PartialEq>(before: T, after: T, default: T) -> bool {
-            after != before && after != default
-        }
         if chosen(
             before.adaptive_refresh,
             after.adaptive_refresh,
@@ -288,7 +295,7 @@ pub struct LicenseStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{OverlaySource, SensitiveText};
+    use crate::engine::{Color, OverlaySource, SensitiveText};
     use crate::geometry::Rect;
     use crate::refresh::RefreshRate;
     use crate::view::ViewSpec;
@@ -450,6 +457,33 @@ mod tests {
             assert_eq!(FREE.check_overlay(Some(&config), &safe), Ok(()));
             assert_eq!(FREE.check_overlay(Some(&config), &window()), Ok(()));
         }
+    }
+
+    #[test]
+    fn a_look_can_be_taken_back_piece_by_piece() {
+        let mut dressed = window();
+        dressed.style = OverlayStyle {
+            corner_radius: 8,
+            border_width: 3,
+            border_color: Color::BLACK,
+            shadow: true,
+            background: Color::WHITE,
+        };
+        dressed.view.fit = ContentFit::Cover;
+        let mut square = dressed.clone();
+        square.style.corner_radius = 0;
+        assert_eq!(FREE.check_overlay(Some(&dressed), &square), Ok(()));
+        let mut fitted = square.clone();
+        fitted.view.fit = ContentFit::Contain;
+        fitted.style.shadow = false;
+        assert_eq!(FREE.check_overlay(Some(&square), &fitted), Ok(()));
+        // Only back to the default, not to another look.
+        let mut rounder = dressed.clone();
+        rounder.style.corner_radius = 4;
+        assert_eq!(
+            FREE.check_overlay(Some(&dressed), &rounder),
+            Err(NeedsPro::Feature(Feature::Customization))
+        );
     }
 
     #[test]

@@ -11,7 +11,9 @@ import {
   Section,
   ShortcutKeys,
 } from "@/components/ui";
+import { ProLink } from "@/features/license/ProLink";
 import { isCommandError } from "@/ipc/commands";
+import { useIncludes } from "@/stores/license";
 import { useOverlayList } from "@/stores/overlays";
 import {
   EMERGENCY_ACTION_ID,
@@ -35,6 +37,7 @@ export function ShortcutsScreen() {
   const assign = useShortcutsStore((store) => store.assign);
   const resetAll = useShortcutsStore((store) => store.resetAll);
   const overlays = useOverlayList();
+  const ownShortcuts = useIncludes("customShortcuts");
   const [editing, setEditing] = useState<ShortcutAction>();
   const [confirmingReset, setConfirmingReset] = useState(false);
 
@@ -76,14 +79,20 @@ export function ShortcutsScreen() {
             ) : (
               <span className="text-muted text-xs">Not set</span>
             )}
-            <Button
-              size="sm"
-              className="ml-2"
-              aria-label={`Change shortcut for ${action.label}`}
-              onClick={() => setEditing(action)}
-            >
-              Change
-            </Button>
+            <span className="ml-2">
+              {/* The way out of click-through is never part of Pro. */}
+              {ownShortcuts || isEmergency ? (
+                <Button
+                  size="sm"
+                  aria-label={`Change shortcut for ${action.label}`}
+                  onClick={() => setEditing(action)}
+                >
+                  Change
+                </Button>
+              ) : (
+                <ProLink label={`Your own shortcut for ${action.label}`} />
+              )}
+            </span>
             {/* The emergency shortcut can be changed but never removed. */}
             {isEmergency ? (
               <span className="w-8" />
