@@ -2,6 +2,7 @@
 //! frames, plus real display capture where the machine permits it.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use ulo_bench::metrics::{
@@ -10,9 +11,11 @@ use ulo_bench::metrics::{
 };
 use ulo_bench::process::ProcessSample;
 use ulo_bench::report::{Report, ScenarioResult, SourceKind};
+use ulo_bench::soak::{self, Gauge, Held, Outcome, Plan, Stage};
 use ulo_bench::stats::{Samples, bytes_to_mb};
 use ulo_core::engine::{
-    CaptureTarget as EngineTarget, CreateOverlay, Engine, EngineSettings, EventSink, OverlayId,
+    BackendEvent, CaptureTarget as EngineTarget, CreateOverlay, Engine, EngineSettings, EventSink,
+    OverlayId,
 };
 use ulo_core::{Rect, RefreshRate, Size};
 use ulo_platform_macos::capture::{
@@ -93,6 +96,104 @@ fn run_scenarios() -> Result<Report, String> {
         );
     }
     Ok(report)
+}
+
+/// Every monitor of the machine, fed with generated frames: a hosted Mac's
+/// screen stands still.
+struct MacStage {
+    bench: Bench,
+    events: Receiver<BackendEvent>,
+}
+
+const SOAK_SOURCE: Size = Size::new(1280, 720);
+
+pub fn soak(time: Duration) -> Result<Outcome, String> {
+    standalone::with_autorelease_pool(|| {
+        let mtm = standalone::init().ok_or("the soak test must start on the main thread")?;
+        let gpu = GpuContext::new().map_err(|e| e.to_string())?;
+        let (sender, events) = mpsc::channel();
+        let backend = MacBackend::with_options(
+            EventSink::new(move |event| {
+                let _ = sender.send(event);
+            }),
+            MacBackendOptions {
+                synthetic_frames: Some(SOAK_SOURCE),
+                ..MacBackendOptions::default()
+            },
+        );
+        let mut engine = Engine::new(backend, EngineSettings::default());
+        let mut stage = MacStage {
+            bench: Bench { mtm, gpu },
+            events,
+        };
+        // No more at once than the pool of closed overlay windows takes:
+        // each one beyond that is destroyed, which costs the memory that is
+        // known from docs/PROGRESS.md (Phase 1M).
+        let plan = Plan {
+            overlays: 8,
+            settle: Duration::from_millis(700),
+            ..Plan::lasting(time)
+        };
+        soak::run(&mut stage, &mut engine, &plan)
+    })
+}
+
+impl Stage for MacStage {
+    type Backend = MacBackend;
+
+    fn open_sources(
+        &mut self,
+        engine: &mut Engine<MacBackend>,
+    ) -> Result<Vec<(EngineTarget, Size)>, String> {
+        let monitor = self.bench.primary_monitor(engine)?;
+        Ok(vec![(monitor, SOAK_SOURCE)])
+    }
+
+    fn close_sources(&mut self) {}
+
+    fn call<R: Send>(
+        &mut self,
+        engine: &mut Engine<MacBackend>,
+        work: impl FnOnce(&mut Engine<MacBackend>) -> R + Send,
+    ) -> Result<R, String> {
+        self.bench.call(engine, work)
+    }
+
+    fn rest(&mut self, time: Duration) {
+        standalone::pump(self.bench.mtm, time);
+    }
+
+    fn events(&mut self) -> Vec<BackendEvent> {
+        self.events.try_iter().collect()
+    }
+
+    fn drawn(&mut self, engine: &Engine<MacBackend>) -> usize {
+        let stats = engine.backend().surface_stats();
+        let drew = |stats: &PresenterStats| stats.snapshot().presented > 0;
+        stats.iter().filter(|(_, stats)| drew(stats)).count()
+    }
+
+    fn held(&mut self, engine: &Engine<MacBackend>) -> Held {
+        Held {
+            sessions: engine.backend().diagnostics().sessions,
+            surfaces: engine.backend().surface_stats().len(),
+        }
+    }
+
+    fn gauges(&mut self, _engine: &Engine<MacBackend>) -> Result<Vec<Gauge>, String> {
+        Ok(vec![
+            Gauge {
+                name: "memory (MB)",
+                value: bytes_to_mb(self.bench.sample()?.memory_bytes),
+                may_grow: 32.0,
+            },
+            Gauge {
+                name: "graphics memory (MB)",
+                value: bytes_to_mb(self.bench.gpu.allocated_bytes()),
+                may_grow: 16.0,
+            },
+        ])
+    }
 }
 
 impl Bench {

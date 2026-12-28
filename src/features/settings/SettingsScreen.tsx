@@ -17,7 +17,7 @@ import { ScreenRecordingGuide } from "@/features/permission/ScreenRecordingGuide
 import { UpdateRow } from "@/features/updates/UpdateRow";
 import type { Appearance } from "@/ipc/bindings/Appearance";
 import type { Feature } from "@/ipc/bindings/Feature";
-import { openLogs, type Settings } from "@/ipc/commands";
+import { openLicenses, openLogs, type Settings } from "@/ipc/commands";
 import { describeError } from "@/lib/errors";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
@@ -366,7 +366,7 @@ function PermissionStatus() {
   );
 }
 
-/** Getting help: the introduction once more, and the log for whoever helps. */
+/** Getting help: the introduction once more, the log for whoever helps, and the licenses. */
 function Help() {
   const showAgain = useOnboardingStore((store) => store.showAgain);
   return (
@@ -400,6 +400,28 @@ function Help() {
             }}
           >
             Open folder
+          </Button>
+        )}
+      </SettingRow>
+      <SettingRow
+        label="Open source licenses"
+        description="The software of others that this app contains, and its licenses."
+      >
+        {({ descriptionId }) => (
+          <Button
+            size="sm"
+            aria-describedby={descriptionId}
+            onClick={() => {
+              openLicenses().catch((error: unknown) =>
+                showToast({
+                  tone: "error",
+                  title: "The licenses could not be shown",
+                  description: describeError(error),
+                }),
+              );
+            }}
+          >
+            Show licenses
           </Button>
         )}
       </SettingRow>

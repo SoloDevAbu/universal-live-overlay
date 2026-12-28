@@ -18,6 +18,7 @@ use ulo_core::ipc::NAVIGATE_EVENT;
 use ulo_core::shortcuts::{Accelerator, Key, NamedKey, SHORTCUT_RECORDED_EVENT, ShortcutAction};
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::layouts::LayoutService;
 use crate::overlays::OverlayService;
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
 use crate::startup::{AUTOSTART_ARGUMENT, AutoLaunch, AutoLaunchFailed};
@@ -470,6 +471,7 @@ fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 /// "Quit" must always quit, so the process also ends when that takes too
 /// long, for example because the capture engine hangs.
 pub fn quit<R: Runtime>(app: &AppHandle<R>) {
+    ends_as_it_should(app);
     send(app, Job::Quit);
     end_after_grace(|| std::process::exit(0));
 }
@@ -477,6 +479,7 @@ pub fn quit<R: Runtime>(app: &AppHandle<R>) {
 /// Like [`quit`], and starts the app again. An app that hangs is started
 /// again, too.
 pub fn restart<R: Runtime>(app: &AppHandle<R>) {
+    ends_as_it_should(app);
     send(app, Job::Restart);
     let app = app.clone();
     end_after_grace(move || {
@@ -484,6 +487,12 @@ pub fn restart<R: Runtime>(app: &AppHandle<R>) {
         tauri_plugin_single_instance::destroy(&app);
         tauri::process::restart(&app.env())
     });
+}
+
+fn ends_as_it_should<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(layouts) = app.try_state::<Arc<LayoutService>>() {
+        layouts.last_layout_is_fine();
+    }
 }
 
 /// Ends the process with `end` if it still runs after [`QUIT_GRACE`].

@@ -344,6 +344,15 @@ export function restoreLayout(id: number, keepOpen: boolean): Promise<LayoutRest
   return invoke<LayoutRestoreResult>("layout_restore", { id, keepOpen });
 }
 
+/**
+ * Whether the last layout was left closed at this start, although the user
+ * wants it opened, because the app ended while it opened it the last time.
+ * True once: whoever asks tells the user.
+ */
+export function wereLayoutsLeftClosed(): Promise<boolean> {
+  return invoke<boolean>("layouts_left_closed");
+}
+
 // First start, permissions, help and updates (Phase 11).
 
 /** Whether to show the introduction: the user has neither finished nor skipped it. */
@@ -375,6 +384,11 @@ export function restartApp(): Promise<void> {
 /** Shows the folder with the log file. The app never sends it anywhere. */
 export function openLogs(): Promise<void> {
   return invoke<void>("logs_open");
+}
+
+/** Shows the licenses of the software the app contains, in the system's text viewer. */
+export function openLicenses(): Promise<void> {
+  return invoke<void>("licenses_open");
 }
 
 /** How far an update is. Later changes arrive as "updates:changed". */

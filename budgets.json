@@ -1,0 +1,5 @@
+{
+  "interfaceKB": 900,
+  "installerMB": { "windows": 10, "macos": 15 },
+  "startSeconds": 10
+}

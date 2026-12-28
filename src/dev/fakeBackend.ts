@@ -93,6 +93,8 @@ export interface FakeBackendOptions {
   storage?: StorageStatus;
   overlays?: OverlayInfo[];
   layouts?: FakeLayout[];
+  /** The app ended while it opened the last layout, so this start left it closed. */
+  layoutsLeftClosed?: boolean;
   /** Pro unless told otherwise. */
   tier?: Tier;
   /** Other parts of the license answer, such as a free version with other limits. */
@@ -196,6 +198,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let sources = options.sources ?? SAMPLE_SOURCES;
   let permission = options.permission ?? "granted";
   let inputPermission = options.inputPermission ?? "granted";
+  let layoutsLeftClosed = options.layoutsLeftClosed ?? false;
   let storage: StorageStatus = options.storage ?? { health: "ok", persistent: true };
   let overlays = options.overlays ?? [];
   let nextId = overlays.reduce((max, overlay) => Math.max(max, overlay.id), 0) + 1;
@@ -569,6 +572,11 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       }
       case "layouts_list":
         return layouts.map(({ info }) => info);
+      case "layouts_left_closed": {
+        const left = layoutsLeftClosed;
+        layoutsLeftClosed = false;
+        return left;
+      }
       case "layout_save": {
         requireFeature("savedLayouts", "Saved layouts are part of Pro.");
         const name = layoutName(args.name);
@@ -726,6 +734,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         return undefined;
       case "app_restart":
       case "logs_open":
+      case "licenses_open":
         return undefined;
       case "update_status":
         return updates;
