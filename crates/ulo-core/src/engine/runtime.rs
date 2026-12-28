@@ -51,14 +51,11 @@ pub struct EngineStats {
     pub sessions: usize,
 }
 
-/// For privacy mode, which has to reach every window: one that panics counts
-/// as one that refuses, and does not keep the others on the screen.
-fn apply_caught<S: OverlaySurface>(
-    surface: &mut S,
-    spec: &SurfaceSpec,
-) -> Result<(), BackendError> {
-    catch_unwind(AssertUnwindSafe(|| surface.apply(spec)))
-        .unwrap_or_else(|_| Err(BackendError::Failed("the window panicked".into())))
+/// Runs a call to the backend after which something has to be put in order
+/// even when it goes wrong: a panic counts as a refusal.
+fn caught<T>(work: impl FnOnce() -> Result<T, BackendError>) -> Result<T, BackendError> {
+    catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(BackendError::Failed("the backend panicked".into())))
 }
 
 struct Entry<S> {
@@ -700,8 +697,8 @@ impl<B: CaptureBackend> Engine<B> {
             }
             let spec = entry.spec(on, snapping);
             // A window that does not answer is asked a second time at once.
-            let applied = apply_caught(&mut entry.surface, &spec)
-                .or_else(|_| apply_caught(&mut entry.surface, &spec));
+            let mut apply = || caught(|| entry.surface.apply(&spec));
+            let applied = apply().or_else(|_| apply());
             match applied {
                 Ok(()) => {
                     entry.privacy_unapplied = false;
@@ -747,7 +744,7 @@ impl<B: CaptureBackend> Engine<B> {
                 continue;
             }
             let spec = entry.spec(on, snapping);
-            if apply_caught(&mut entry.surface, &spec).is_ok() {
+            if caught(|| entry.surface.apply(&spec)).is_ok() {
                 entry.privacy_unapplied = false;
                 let _ = entry.lifecycle.set_visible(spec.visible);
                 sessions.extend(entry.session);
@@ -897,17 +894,25 @@ impl<B: CaptureBackend> Engine<B> {
         // Between the two sources the overlay holds its last frame. The new
         // description, with another crop or none, must never be drawn over
         // the old source: that could show what a crop was there to hide.
-        if let Some(old) = old {
-            self.disconnect(id, old);
-        }
-        let moved = self
-            .apply_spec(id, spec)
-            .and_then(|()| self.connect(id, new));
+        let moved = caught(|| {
+            if let Some(old) = old {
+                self.disconnect(id, old);
+            }
+            self.apply_spec(id, spec)?;
+            self.connect(id, new)
+        });
         if let Err(error) = moved {
+            // After a panic it may still be on either of them.
+            for session in [Some(new), old].into_iter().flatten() {
+                let _ = caught(|| {
+                    self.disconnect(id, session);
+                    Ok(())
+                });
+            }
             self.release(id, new);
             self.restore_spec(id, old_spec);
             if let Some(old) = old
-                && self.connect(id, old).is_err()
+                && caught(|| self.connect(id, old)).is_err()
             {
                 self.release(id, old);
                 self.mark_lost(id, SessionEndReason::Failed);
@@ -933,7 +938,7 @@ impl<B: CaptureBackend> Engine<B> {
         };
         let key = self.session_key(&entry.config);
         let session = self.acquire(id, key, Self::demand_of(entry))?;
-        if let Err(error) = self.connect(id, session) {
+        if let Err(error) = caught(|| self.connect(id, session)) {
             self.release(id, session);
             return Err(error);
         }
@@ -950,8 +955,12 @@ impl<B: CaptureBackend> Engine<B> {
         let session = self.overlays.get_mut(&id)?.session.take()?;
         // The session has to be released in any case, or the capture would
         // go on for an overlay that is gone.
-        if catch_unwind(AssertUnwindSafe(|| self.disconnect(id, session))).is_err() {
-            tracing::error!(overlay = id.0, "leaving a capture session went wrong");
+        let left = caught(|| {
+            self.disconnect(id, session);
+            Ok(())
+        });
+        if let Err(error) = left {
+            tracing::error!(%error, overlay = id.0, "could not leave a capture session");
         }
         self.release(id, session).then_some(session)
     }
@@ -1062,8 +1071,8 @@ impl<B: CaptureBackend> Engine<B> {
         if shared.tuning == tuning {
             return;
         }
-        // A panic must not end what the overlays still need done. Unlike a
-        // refusal it says nothing about the session, so it is asked again.
+        // Unlike a refusal, a panic says nothing about the session, so it is
+        // asked again.
         let mut tune = || catch_unwind(AssertUnwindSafe(|| shared.session.tune(&tuning)));
         let tuned = tune()
             .or_else(|_| tune())

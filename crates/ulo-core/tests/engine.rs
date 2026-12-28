@@ -1735,6 +1735,33 @@ fn a_window_that_panics_does_not_keep_the_others_on_the_screen() {
 }
 
 #[test]
+fn a_change_of_source_that_panics_leaves_the_overlay_on_the_old_one() {
+    for call in [FakeCall::Disconnect, FakeCall::Apply, FakeCall::Connect] {
+        let (mut engine, fake) = setup();
+        let overlay = create(&mut engine, WINDOW);
+        fake.panic_next(call);
+        let moved = OverlayPatch {
+            target: Some(MONITOR),
+            ..Default::default()
+        };
+        assert!(engine.update_overlay(overlay.id, &moved).is_err());
+        let info = engine.overlay(overlay.id).expect("overlay");
+        assert_eq!(
+            (info.config.source.target, info.state),
+            (WINDOW, OverlayState::Live)
+        );
+        let old = fake.session_for(WINDOW).expect("session").id;
+        assert_eq!(
+            fake.surface(overlay.id).expect("surface").session,
+            Some(old)
+        );
+        assert_eq!(fake.stats().live_sessions, 1, "{call:?}");
+        engine.close_overlay(overlay.id).expect("close");
+        assert_eq!(fake.stats().live_sessions, 0, "{call:?}");
+    }
+}
+
+#[test]
 fn an_overlay_that_was_hidden_since_does_not_count_as_refusing() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);
