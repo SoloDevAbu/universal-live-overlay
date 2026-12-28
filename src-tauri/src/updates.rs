@@ -29,6 +29,14 @@ use crate::shortcuts::WithStorage;
 /// overlays to open, nor right after the introduction.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 
+/// The longest wait before asking the clock again whether a look is due. A
+/// wait stands still while the computer sleeps, the clock does not.
+const LONGEST_NAP: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(15 * 60)
+};
+
 /// Breaks off work that is under way on another thread.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<Mutex<CancelState>>);
@@ -360,7 +368,7 @@ impl UpdateService {
             };
             let wake = match wait {
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
-                Some(wait) => receiver.recv_timeout(wait),
+                Some(wait) => receiver.recv_timeout(wait.min(LONGEST_NAP)),
             };
             let Some(service) = service.upgrade() else {
                 return;
@@ -368,7 +376,11 @@ impl UpdateService {
             match wake {
                 // A look can be due when a request arrives; the request comes first.
                 Ok(Wake::Check) => service.look(true),
-                Err(RecvTimeoutError::Timeout) => service.look(false),
+                Err(RecvTimeoutError::Timeout) => {
+                    if service.until_next_look() == Some(Duration::ZERO) {
+                        service.look(false);
+                    }
+                }
                 Ok(Wake::Download) => service.fetch(),
                 Ok(Wake::Install) => service.put_in_place(),
                 Ok(Wake::Look) => {}
@@ -904,6 +916,22 @@ mod tests {
         // It says nothing before it has found something.
         assert_eq!(rig.next().stage, UpdateStage::Available);
         assert_eq!(source.went_online(), ["check"]);
+    }
+
+    #[test]
+    fn a_day_that_passed_while_the_computer_slept_counts() {
+        let source = FakeUpdates::default();
+        source.answer_check(Ok(None));
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory().expect("open")));
+        let rig = Rig::on(source.clone(), storage, true, true);
+        rig.next();
+        rig.silent();
+        assert_eq!(source.went_online(), ["check"]);
+
+        // The clock has moved on a day; the thread that waits has not.
+        source.answer_check(version_two());
+        rig.service.state().status.checked_at = Some(unix_now() - 24 * 60 * 60);
+        rig.wait_for(UpdateStage::Available);
     }
 
     #[test]
