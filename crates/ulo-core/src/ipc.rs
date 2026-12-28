@@ -71,6 +71,11 @@ pub enum ErrorCode {
     InvalidInput,
     /// The overlay the command names does not exist (any more).
     NotFound,
+    /// The layout the command names, or that overlay in it, does not exist
+    /// (any more).
+    LayoutNotFound,
+    /// Another layout has this name.
+    LayoutNameTaken,
     /// The user has not allowed the app to capture the screen.
     PermissionDenied,
     /// The user has not allowed the app to send input to other
@@ -109,6 +114,10 @@ pub struct CaptureStatus {
 /// Name of the event that carries every overlay (`OverlayInfo[]`) to the
 /// frontend after any of them was created, changed, lost or closed.
 pub const OVERLAYS_CHANGED_EVENT: &str = "overlays:changed";
+
+/// Name of the event that carries every saved layout (`LayoutInfo[]`) to the
+/// frontend after any of them was saved, changed, used or deleted.
+pub const LAYOUTS_CHANGED_EVENT: &str = "layouts:changed";
 
 /// Name of the event that asks the main window to open a screen. The payload
 /// is the screen's path, such as `/capture`.

@@ -12,14 +12,19 @@ import type { Tier } from "@/ipc/bindings/Tier";
 import type {
   AppInfo,
   CaptureStatus,
+  CaptureTarget,
   CommandError,
   CreateOverlay,
+  LayoutDetails,
+  LayoutInfo,
+  LayoutRestoreResult,
   LicenseStatus,
   OverlayInfo,
   OverlayPatch,
   PermissionState,
   Settings,
   SettingsPatch,
+  SourceCandidate,
   SourceList,
   StorageStatus,
 } from "@/ipc/commands";
@@ -86,10 +91,17 @@ export interface FakeBackendOptions {
   inputPermissionAfterRequest?: PermissionState;
   storage?: StorageStatus;
   overlays?: OverlayInfo[];
+  layouts?: FakeLayout[];
   /** Pro unless told otherwise. */
   tier?: Tier;
   /** Other parts of the license answer, such as a free version with other limits. */
   license?: Partial<LicenseStatus>;
+}
+
+/** A saved layout with the overlays in it, as they were when it was saved. */
+export interface FakeLayout {
+  info: LayoutInfo;
+  items: Array<{ id: number; config: OverlayInfo["config"]; shortcut: string | null }>;
 }
 
 export interface FakeBackend {
@@ -99,6 +111,7 @@ export interface FakeBackend {
   callsOf: (command: string) => Array<Record<string, unknown>>;
   overlays: () => OverlayInfo[];
   settings: () => Settings;
+  layouts: () => FakeLayout[];
   /** Makes the next call of `command` fail with this error. */
   failNext: (command: string, error: CommandError) => void;
   /** Makes every call of `command` wait until the returned function is called. */
@@ -177,6 +190,11 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let storage: StorageStatus = options.storage ?? { health: "ok", persistent: true };
   let overlays = options.overlays ?? [];
   let nextId = overlays.reduce((max, overlay) => Math.max(max, overlay.id), 0) + 1;
+  let layouts = options.layouts ?? [];
+  let nextLayoutId = layouts.reduce((max, { info }) => Math.max(max, info.id), 0) + 1;
+  let nextItemId = 1 + Math.max(0, ...layouts.flatMap(({ items }) => items.map(({ id }) => id)));
+  // Seconds, always later than anything saved before.
+  let clock = 1_800_000_000;
   let privacyMode = false;
   let license: LicenseStatus = { ...licenseStatus(options.tier ?? "pro"), ...options.license };
   const failures = new Map<string, CommandError[]>();
@@ -231,7 +249,16 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       ...overlay,
       hiddenByPrivacyMode: privacyMode && overlay.config.sensitive && overlay.config.visible,
     };
-    return { ...next, state: stateOf(next) };
+    const state = stateOf(next);
+    const { stableKey, ambiguous } = next.config.source;
+    // The engine looks for a source only where it can be sure of it.
+    const looksForSource =
+      state === "sourceLost" &&
+      next.lostReason !== "stoppedBySystem" &&
+      !next.frozen &&
+      !ambiguous &&
+      stableKey !== "";
+    return { ...next, state, looksForSource };
   }
 
   function requireFeature(feature: Feature, message: string) {
@@ -262,6 +289,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           label: source.label,
           appName: source.appName,
           stableKey: source.stableKey,
+          ambiguous: false,
         },
         crop: request.crop ?? null,
         frame: request.frame ?? { x: 48, y: 48, width: 480, height: 270 },
@@ -291,6 +319,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       inputRefused: null,
       sourceSize: source.size,
       lostReason: null,
+      looksForSource: false,
       hiddenByPrivacyMode: false,
       preview: request.preview ?? false,
     };
@@ -310,6 +339,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         label: source.label,
         appName: source.appName,
         stableKey: source.stableKey,
+        ambiguous: false,
       };
       next.sourceSize = source.size;
       next.lostReason = null;
@@ -333,6 +363,88 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     const updated = settled(next);
     overlays = overlays.map((overlay) => (overlay.id === id ? updated : overlay));
     return updated;
+  }
+
+  /** Every source of the overlay's kind, as the engine ranks them (simplified). */
+  function candidates(source: OverlayInfo["config"]["source"]): SourceCandidate[] {
+    const rank = { same: 0, similar: 1, sameApp: 2, other: 3 };
+    const list: SourceCandidate[] =
+      source.target.kind === "monitor"
+        ? sources.monitors.map(({ id, name, stableKey }) => ({
+            target: { kind: "monitor", id },
+            label: name,
+            appName: "",
+            likeness: stableKey === source.stableKey ? "same" : "other",
+          }))
+        : sources.windows.map(({ id, title, appName, appKey }) => ({
+            target: { kind: "window", id },
+            label: title,
+            appName,
+            likeness:
+              appKey !== source.stableKey ? "other" : title === source.label ? "same" : "sameApp",
+          }));
+    return list.sort((a, b) => rank[a.likeness] - rank[b.likeness]);
+  }
+
+  /** The one source that is this one beyond doubt. */
+  function recognized(source: OverlayInfo["config"]["source"]): CaptureTarget | undefined {
+    const same = candidates(source).filter(({ likeness }) => likeness === "same");
+    return same.length === 1 && !source.ambiguous ? same[0]?.target : undefined;
+  }
+
+  function findLayout(id: unknown): FakeLayout {
+    const layout = layouts.find(({ info }) => info.id === id);
+    if (!layout) fail("layoutNotFound", "This layout no longer exists.");
+    return layout;
+  }
+
+  function layoutName(name: unknown, except?: unknown): string {
+    const trimmed = String(name).trim();
+    if (trimmed === "" || Array.from(trimmed).length > 80) {
+      fail("invalidInput", "A layout's name must have 1 to 80 characters.");
+    }
+    const taken = layouts.some(
+      ({ info }) => info.id !== except && info.name.toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (taken) fail("layoutNameTaken", "Another layout already has this name.");
+    return trimmed;
+  }
+
+  function itemsOf(ids: unknown): FakeLayout["items"] {
+    return (ids as number[]).map((id) => ({
+      id: nextItemId++,
+      config: find(id).config,
+      shortcut: shortcuts[`overlay:${id}:toggle`] ?? null,
+    }));
+  }
+
+  /** Puts a changed layout in place, tells the frontend and returns what it is now. */
+  async function storeLayout(changed: FakeLayout): Promise<LayoutInfo> {
+    const info = { ...changed.info, overlayCount: changed.items.length };
+    layouts = layouts.map((layout) => (layout.info.id === info.id ? { ...changed, info } : layout));
+    await layoutsChanged();
+    return info;
+  }
+
+  async function layoutsChanged(): Promise<LayoutInfo[]> {
+    const list = layouts.map(({ info }) => info);
+    await emit("layouts:changed", list);
+    return list;
+  }
+
+  function detailsOf({ info, items }: FakeLayout): LayoutDetails {
+    return {
+      layout: info,
+      items: items.map(({ id, config, shortcut }) => ({
+        id,
+        name: config.name,
+        source: config.source,
+        crop: config.crop,
+        sensitive: config.sensitive,
+        shortcut,
+      })),
+      unreadableItems: 0,
+    };
   }
 
   function shortcutList(): ShortcutInfo[] {
@@ -406,6 +518,102 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         overlays = overlays.filter((overlay) => overlay.id !== args.id);
         await changed();
         return undefined;
+      case "overlay_recovery_candidates":
+        return candidates(find(args.id).config.source);
+      case "overlay_reconnect": {
+        const lost = find(args.id);
+        if (lost.lostReason === null) return lost;
+        const target = (args.target as CaptureTarget | null) ?? recognized(lost.config.source);
+        if (!target) fail("sourceUnavailable", "This window or monitor is no longer available.");
+        const overlay = update(args.id, { target, crop: lost.config.crop });
+        await changed();
+        return overlay;
+      }
+      case "layouts_list":
+        return layouts.map(({ info }) => info);
+      case "layout_save": {
+        requireFeature("savedLayouts", "Saved layouts are part of Pro.");
+        const name = layoutName(args.name);
+        const now = clock++;
+        const info: LayoutInfo = {
+          id: nextLayoutId++,
+          name,
+          overlayCount: 0,
+          createdAt: now,
+          updatedAt: now,
+          lastUsedAt: now,
+        };
+        const layout = { info, items: itemsOf(args.overlays) };
+        layouts = [...layouts, layout];
+        return storeLayout(layout);
+      }
+      case "layout_update": {
+        requireFeature("savedLayouts", "Saved layouts are part of Pro.");
+        const { info } = findLayout(args.id);
+        const now = clock++;
+        return storeLayout({
+          info: { ...info, updatedAt: now, lastUsedAt: now },
+          items: itemsOf(args.overlays),
+        });
+      }
+      case "layout_rename": {
+        const layout = findLayout(args.id);
+        const name = layoutName(args.name, args.id);
+        return storeLayout({ ...layout, info: { ...layout.info, name, updatedAt: clock++ } });
+      }
+      case "layouts_reorder": {
+        const ids = args.ids as number[];
+        if (ids.length !== layouts.length) {
+          fail("invalidInput", "The list of layouts has changed. Try again.");
+        }
+        layouts = ids.map(findLayout);
+        return layoutsChanged();
+      }
+      case "layout_delete":
+        findLayout(args.id);
+        layouts = layouts.filter(({ info }) => info.id !== args.id);
+        await layoutsChanged();
+        return undefined;
+      case "layout_details":
+        return detailsOf(findLayout(args.id));
+      case "layout_item_remove": {
+        const layout = findLayout(args.id);
+        const items = layout.items.filter(({ id }) => id !== args.item);
+        await storeLayout({ ...layout, items });
+        return detailsOf(findLayout(args.id));
+      }
+      case "layout_restore": {
+        requireFeature("savedLayouts", "Saved layouts are part of Pro.");
+        const layout = findLayout(args.id);
+        if (!args.keepOpen) overlays = overlays.filter((overlay) => overlay.preview);
+        const result: LayoutRestoreResult = {
+          connected: 0,
+          waiting: 0,
+          failed: 0,
+          shortcutsLost: 0,
+        };
+        for (const { config } of layout.items) {
+          const target = recognized(config.source);
+          result[target ? "connected" : "waiting"] += 1;
+          const overlay: OverlayInfo = {
+            id: nextId++,
+            config: { ...config, source: { ...config.source, ...(target ? { target } : {}) } },
+            state: "live",
+            frozen: false,
+            sourceSize: target ? describe(target).size : null,
+            lostReason: target ? null : "notRestored",
+            looksForSource: false,
+            hiddenByPrivacyMode: false,
+            preview: false,
+            interactive: false,
+            inputRefused: null,
+          };
+          overlays = [...overlays, settled(overlay)];
+        }
+        await changed();
+        await storeLayout({ ...layout, info: { ...layout.info, lastUsedAt: clock++ } });
+        return result;
+      }
       case "overlays_bring_on_screen":
         // Every overlay of the stand-in is on its one screen.
         return false;
@@ -486,6 +694,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       backend.calls.filter((call) => call.command === command).map((call) => call.args),
     overlays: () => overlays,
     settings: () => settings,
+    layouts: () => layouts,
     failNext: (command, error) => {
       failures.set(command, [...(failures.get(command) ?? []), error]);
     },
@@ -522,14 +731,13 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     loseSource: async (overlayId) => {
       overlays = overlays.map((overlay) =>
         overlay.id === overlayId
-          ? {
+          ? settled({
               ...overlay,
-              state: "sourceLost",
               lostReason: "sourceClosed",
               sourceSize: null,
               interactive: false,
               inputRefused: null,
-            }
+            })
           : overlay,
       );
       await changed();

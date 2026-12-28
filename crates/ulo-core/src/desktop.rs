@@ -153,6 +153,9 @@ pub struct DesktopLayout {
 /// reachable, in pixels on each side.
 pub const REACHABLE_SIDE: u32 = 48;
 
+/// How much of a window has to be on a monitor for it to be seen at all.
+const VISIBLE_SIDE: u32 = 16;
+
 impl DesktopLayout {
     /// A layout of monitors that are already placed in desktop pixels, as
     /// Windows reports them: `(id, bounds, work area, scale in percent,
@@ -366,23 +369,33 @@ impl DesktopLayout {
         }
     }
 
+    /// Whether the user can find and grab a window at `frame`. What lies
+    /// behind the taskbar or under the menu bar is on a monitor and still
+    /// cannot be grabbed: the free area counts.
+    pub fn is_reachable(&self, frame: Rect) -> bool {
+        self.displays
+            .iter()
+            .any(|display| shows(frame, display.work_area, REACHABLE_SIDE))
+    }
+
+    /// Whether some of a window at `frame` can be seen on a monitor. Enough
+    /// for a place the user chose, such as over the taskbar or with only a
+    /// strip of the overlay left on screen.
+    pub fn is_visible(&self, frame: Rect) -> bool {
+        self.displays
+            .iter()
+            .any(|display| shows(frame, display.pixels, VISIBLE_SIDE))
+    }
+
     /// `frame`, moved onto a monitor when too little of it is on any for the
     /// user to find and grab it: after a monitor was disconnected, or when a
     /// saved position no longer exists. A frame that is reachable comes back
     /// unchanged, and the size never changes.
     pub fn keep_reachable(&self, frame: Rect) -> Rect {
-        let needed = Size::new(
-            frame.width.min(REACHABLE_SIDE),
-            frame.height.min(REACHABLE_SIDE),
-        );
-        // What lies behind the taskbar or under the menu bar is on a
-        // monitor and still cannot be grabbed: the free area counts.
-        let reachable = self.displays.iter().any(|display| {
-            frame
-                .intersection(display.work_area)
-                .is_some_and(|part| part.width >= needed.width && part.height >= needed.height)
-        });
-        let Some(home) = self.display_for(frame).filter(|_| !reachable) else {
+        if self.is_reachable(frame) {
+            return frame;
+        }
+        let Some(home) = self.display_for(frame) else {
             return frame;
         };
         let area = home.work_area;
@@ -393,6 +406,14 @@ impl DesktopLayout {
             frame.height,
         )
     }
+}
+
+/// Whether at least `side` by `side` of `frame`, or all of a smaller one, is
+/// inside `area`.
+fn shows(frame: Rect, area: Rect, side: u32) -> bool {
+    frame.intersection(area).is_some_and(|part| {
+        part.width >= frame.width.min(side) && part.height >= frame.height.min(side)
+    })
 }
 
 fn place(display: &LogicalDisplay, origin: (i32, i32)) -> DisplayPlace {
@@ -766,6 +787,24 @@ mod tests {
         // Without monitors nothing can be decided.
         let frame = Rect::new(7000, 7000, 100, 100);
         assert_eq!(DesktopLayout::default().keep_reachable(frame), frame);
+    }
+
+    #[test]
+    fn a_frame_can_be_seen_where_it_cannot_be_grabbed() {
+        let layout = windows_layout();
+        for (frame, reachable, visible) in [
+            (Rect::new(100, 100, 400, 300), true, true),
+            // Over the taskbar.
+            (Rect::new(100, 1385, 400, 50), false, true),
+            // A strip at the left edge, and hardly anything there.
+            (Rect::new(-380, 100, 400, 300), false, true),
+            (Rect::new(-390, 100, 400, 300), false, false),
+            // On no monitor.
+            (Rect::new(9000, 100, 400, 300), false, false),
+        ] {
+            assert_eq!(layout.is_reachable(frame), reachable, "{frame:?}");
+            assert_eq!(layout.is_visible(frame), visible, "{frame:?}");
+        }
     }
 
     #[test]

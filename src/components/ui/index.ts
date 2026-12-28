@@ -5,6 +5,7 @@ export * from "./EmptyState";
 export * from "./IconButton";
 export * from "./Kbd";
 export * from "./List";
+export * from "./Menu";
 export * from "./PageHeader";
 export * from "./Section";
 export * from "./SegmentedControl";

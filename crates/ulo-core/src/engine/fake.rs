@@ -20,7 +20,9 @@ use crate::engine::backend::{
 use crate::engine::overlay::OverlayId;
 use crate::engine::pacing::FramePacer;
 use crate::engine::pool::SurfacePool;
-use crate::engine::source::{CaptureTarget, MonitorInfo, SourceInfo, SourceList, WindowInfo};
+use crate::engine::source::{
+    CaptureTarget, MonitorInfo, SensitiveText, SourceInfo, SourceList, WindowInfo,
+};
 use crate::geometry::{Rect, Size};
 
 /// A backend call that a test can make fail, see [`FakeHandle::fail_next`].
@@ -84,6 +86,8 @@ struct SessionState {
     tuning: SessionTuning,
     ended: Option<SessionEndReason>,
     frames_captured: u64,
+    /// The title of a captured window when it was last listed.
+    title: Option<SensitiveText>,
 }
 
 #[derive(Debug)]
@@ -264,12 +268,19 @@ pub fn sample_sources() -> SourceList {
                 Rect::new(2100, 200, 800, 500),
             ),
         ],
+        ..SourceList::default()
     }
 }
 
 impl FakeHandle {
     pub fn set_sources(&self, sources: SourceList) {
-        lock(&self.shared).sources = sources;
+        let mut state = lock(&self.shared);
+        for session in state.sessions.values_mut() {
+            if let Some(SourceInfo::Window(window)) = sources.find(session.key.target) {
+                session.title = Some(window.title);
+            }
+        }
+        state.sources = sources;
     }
 
     /// Makes the backend know the desktop itself, with the free part of
@@ -519,6 +530,10 @@ impl CaptureBackend for FakeBackend {
                 tuning: *tuning,
                 ended,
                 frames_captured: 0,
+                title: match &source {
+                    SourceInfo::Window(window) => Some(window.title.clone()),
+                    SourceInfo::Monitor(_) => None,
+                },
             },
         );
         let source_size = state
@@ -644,6 +659,13 @@ impl CaptureSession for FakeSession {
             .sessions
             .get(&self.id)
             .and_then(|session| session.ended)
+    }
+
+    fn source_title(&self) -> Option<SensitiveText> {
+        lock(&self.shared)
+            .sessions
+            .get(&self.id)
+            .and_then(|session| session.title.clone())
     }
 }
 

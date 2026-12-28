@@ -78,6 +78,16 @@ impl CaptureTarget {
     pub const fn is_monitor(self) -> bool {
         matches!(self, Self::Monitor { .. })
     }
+
+    /// The same kind of target without an id: what is left of a target once
+    /// the app that knew it has ended. No system uses 0 for a source, so
+    /// this never names one.
+    pub const fn without_id(self) -> Self {
+        match self {
+            Self::Monitor { .. } => Self::Monitor { id: 0 },
+            Self::Window { .. } => Self::Window { id: 0 },
+        }
+    }
 }
 
 /// A connected monitor.
@@ -125,9 +135,21 @@ pub struct SourceList {
     pub monitors: Vec<MonitorInfo>,
     /// Topmost first.
     pub windows: Vec<WindowInfo>,
+    /// Windows that exist and are not offered, because the system keeps them
+    /// out of sight: on another virtual desktop, for example. They only
+    /// count when a lost window is looked for, where one that looks the same
+    /// is a reason for doubt wherever it is.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub out_of_sight: Vec<WindowInfo>,
 }
 
 impl SourceList {
+    /// Every window there is, offered or not.
+    pub(crate) fn all_windows(&self) -> impl Iterator<Item = &WindowInfo> {
+        self.windows.iter().chain(&self.out_of_sight)
+    }
+
     /// The listed source with this target, if any.
     pub fn find(&self, target: CaptureTarget) -> Option<SourceInfo> {
         match target {
@@ -215,6 +237,7 @@ mod tests {
                 primary: true,
             }],
             windows: Vec::new(),
+            ..SourceList::default()
         };
         let found = list.find(CaptureTarget::monitor(1)).expect("monitor");
         assert_eq!(found.size(), Size::new(1920, 1080));

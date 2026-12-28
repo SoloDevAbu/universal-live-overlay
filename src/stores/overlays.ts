@@ -9,12 +9,14 @@
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import {
+  type CaptureTarget,
   type CreateOverlay,
   closeOverlay,
   createOverlay,
   type OverlayId,
   type OverlayInfo,
   type OverlayPatch,
+  reconnectOverlay,
   updateOverlay,
 } from "@/ipc/commands";
 import { describeError, errorCode } from "@/lib/errors";
@@ -39,6 +41,11 @@ interface OverlaysStore {
   update: (id: OverlayId, patch: OverlayPatch) => Promise<boolean>;
   /** Resolves with the copy's id, or `undefined` after telling the user why not. */
   duplicate: (id: OverlayId) => Promise<OverlayId | undefined>;
+  /**
+   * Gives a lost overlay its own source back, or the one in `target`.
+   * Rejects with the command's error.
+   */
+  reconnect: (id: OverlayId, target?: CaptureTarget) => Promise<void>;
   /** Resolves with whether the overlay is gone now. */
   remove: (id: OverlayId) => Promise<boolean>;
 }
@@ -118,6 +125,14 @@ export const useOverlaysStore = create<OverlaysStore>()((set, get) => {
           description: describeError(error),
         });
         return undefined;
+      }
+    },
+    reconnect: async (id, target) => {
+      try {
+        await reconnectOverlay(id, target);
+      } catch (error) {
+        if (errorCode(error) === "notFound") forget(id);
+        throw error;
       }
     },
     remove: async (id) => {

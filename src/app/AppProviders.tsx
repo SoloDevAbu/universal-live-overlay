@@ -5,6 +5,7 @@ import { listOverlays, type OverlayInfo } from "@/ipc/commands";
 import { onIpcEvent } from "@/ipc/events";
 import { applyTheme } from "@/lib/theme";
 import { useAppInfoStore } from "@/stores/appInfo";
+import { useLayoutsStore } from "@/stores/layouts";
 import { useLicenseStore } from "@/stores/license";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
@@ -28,6 +29,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     void useStorageStore.getState().load();
     void useLicenseStore.getState().load();
     closeLeftoverPreview();
+    const stopFollowingLayouts = useLayoutsStore.getState().follow();
 
     // The event only reports changes, so overlays that exist before this
     // window listens (a reload, a window opened later) are asked for once.
@@ -52,6 +54,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     return () => {
       current = false;
       stopListening();
+      stopFollowingLayouts();
     };
   }, []);
 

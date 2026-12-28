@@ -1,26 +1,40 @@
-import { LayoutGrid, Pencil, Trash2 } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Ellipsis,
+  Layers,
+  LayoutGrid,
+  Pencil,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
+import { type FormEvent, useRef, useState } from "react";
 import {
   Button,
+  buttonClasses,
   ConfirmDialog,
   Dialog,
   EmptyState,
   IconButton,
   List,
   ListItem,
+  Menu,
   PageHeader,
   TextField,
 } from "@/components/ui";
-import type { Layout } from "@/ipc/models";
+import type { LayoutInfo } from "@/ipc/commands";
+import { cn } from "@/lib/cn";
+import { describeError } from "@/lib/errors";
 import { formatDate, overlayCountText } from "@/lib/format";
 import { LAYOUT_NAME_MAX_LENGTH, useLayoutsStore } from "@/stores/layouts";
 import { useOverlayList } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
+import { LayoutDetailsDialog } from "./LayoutDetailsDialog";
+import { useRestoreLayout } from "./useRestoreLayout";
 
 type OpenDialog =
   | { kind: "save" }
-  | { kind: "rename"; layout: Layout }
-  | { kind: "delete"; layout: Layout }
+  | { kind: "rename" | "delete" | "update" | "details"; layout: LayoutInfo }
   | undefined;
 
 export function LayoutsScreen() {
@@ -28,7 +42,11 @@ export function LayoutsScreen() {
   const save = useLayoutsStore((store) => store.save);
   const rename = useLayoutsStore((store) => store.rename);
   const remove = useLayoutsStore((store) => store.remove);
-  const overlayCount = useOverlayList().length;
+  const update = useLayoutsStore((store) => store.update);
+  const move = useLayoutsStore((store) => store.move);
+  const { restore, dialog: restoreDialog } = useRestoreLayout();
+  const overlayIds = useOverlayList().map((overlay) => overlay.id);
+  const overlayCount = overlayIds.length;
   const [dialog, setDialog] = useState<OpenDialog>();
   const close = () => setDialog(undefined);
 
@@ -59,7 +77,7 @@ export function LayoutsScreen() {
         />
       ) : (
         <List label="Saved layouts">
-          {layouts.map((layout) => (
+          {layouts.map((layout, index) => (
             <ListItem
               key={layout.id}
               leading={<LayoutGrid className="size-4" aria-hidden="true" />}
@@ -70,9 +88,8 @@ export function LayoutsScreen() {
                   <Button
                     size="sm"
                     aria-label={`Restore ${layout.name}`}
-                    onClick={() =>
-                      showToast({ tone: "success", title: `Restored "${layout.name}"` })
-                    }
+                    disabled={layout.overlayCount === 0}
+                    onClick={() => restore(layout)}
                   >
                     Restore
                   </Button>
@@ -88,6 +105,42 @@ export function LayoutsScreen() {
                   >
                     <Trash2 aria-hidden="true" />
                   </IconButton>
+                  <Menu
+                    trigger={
+                      <button
+                        type="button"
+                        aria-label={`More actions for ${layout.name}`}
+                        className={cn(buttonClasses("ghost", "md"), "w-8 px-0")}
+                      >
+                        <Ellipsis aria-hidden="true" />
+                      </button>
+                    }
+                    items={[
+                      {
+                        label: "Show its overlays",
+                        icon: <Layers aria-hidden="true" />,
+                        onSelect: () => setDialog({ kind: "details", layout }),
+                      },
+                      {
+                        label: "Replace with open overlays",
+                        icon: <RefreshCw aria-hidden="true" />,
+                        disabled: !canSave,
+                        onSelect: () => setDialog({ kind: "update", layout }),
+                      },
+                      {
+                        label: "Move up",
+                        icon: <ArrowUp aria-hidden="true" />,
+                        disabled: index === 0,
+                        onSelect: () => void move(layout.id, -1),
+                      },
+                      {
+                        label: "Move down",
+                        icon: <ArrowDown aria-hidden="true" />,
+                        disabled: index === layouts.length - 1,
+                        onSelect: () => void move(layout.id, 1),
+                      },
+                    ]}
+                  />
                 </>
               }
             />
@@ -102,8 +155,8 @@ export function LayoutsScreen() {
           initialName=""
           submitLabel="Save"
           onClose={close}
-          onSubmit={(name) => {
-            save(name, overlayCount);
+          onSubmit={async (name) => {
+            await save(name, overlayIds);
             showToast({ tone: "success", title: `Saved "${name}"` });
           }}
         />
@@ -127,10 +180,33 @@ export function LayoutsScreen() {
         confirmLabel="Delete"
         onConfirm={() => {
           if (dialog?.kind !== "delete") return;
-          remove(dialog.layout.id);
-          showToast({ title: "Layout deleted" });
+          void remove(dialog.layout.id).then((removed) => {
+            if (removed) showToast({ title: "Layout deleted" });
+          });
         }}
       />
+      {dialog?.kind === "update" ? (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) close();
+          }}
+          title={`Replace what is saved in "${dialog.layout.name}"?`}
+          description={`The layout then holds the ${overlayCountText(overlayCount)} open now. What it held before is gone.`}
+          confirmLabel="Replace"
+          confirmVariant="primary"
+          onConfirm={() => {
+            const { layout } = dialog;
+            void update(layout.id, overlayIds).then((updated) => {
+              if (updated) showToast({ tone: "success", title: `Updated "${layout.name}"` });
+            });
+          }}
+        />
+      ) : null}
+      {dialog?.kind === "details" ? (
+        <LayoutDetailsDialog layout={dialog.layout} onClose={close} />
+      ) : null}
+      {restoreDialog}
     </>
   );
 }
@@ -140,7 +216,8 @@ interface NameDialogProps {
   description?: string;
   initialName: string;
   submitLabel: string;
-  onSubmit: (name: string) => void;
+  /** A rejection stays in the dialog as the reason why the name was not taken. */
+  onSubmit: (name: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -154,17 +231,25 @@ function NameDialog({
   onClose,
 }: NameDialogProps) {
   const [name, setName] = useState(initialName);
-  const [showError, setShowError] = useState(false);
-  const trimmed = name.trim();
+  const [error, setError] = useState<string>();
+  const busy = useRef(false);
 
-  function submit(event: FormEvent) {
+  async function submit(event: FormEvent) {
     event.preventDefault();
+    const trimmed = name.trim();
+    if (busy.current) return;
     if (trimmed === "") {
-      setShowError(true);
+      setError("Enter a name.");
       return;
     }
-    onSubmit(trimmed);
-    onClose();
+    busy.current = true;
+    try {
+      await onSubmit(trimmed);
+      onClose();
+    } catch (reason) {
+      setError(describeError(reason));
+      busy.current = false;
+    }
   }
 
   return (
@@ -176,13 +261,16 @@ function NameDialog({
       title={title}
       description={description}
     >
-      <form onSubmit={submit} noValidate>
+      <form onSubmit={(event) => void submit(event)} noValidate>
         <TextField
           label="Name"
           value={name}
           maxLength={LAYOUT_NAME_MAX_LENGTH}
-          error={showError && trimmed === "" ? "Enter a name." : undefined}
-          onChange={(event) => setName(event.target.value)}
+          error={error}
+          onChange={(event) => {
+            setName(event.target.value);
+            setError(undefined);
+          }}
         />
         <div className="mt-5 flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>

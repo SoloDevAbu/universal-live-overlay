@@ -3,4 +3,4 @@
 /**
  * Why a capture session ended without the engine stopping it.
  */
-export type SessionEndReason = "sourceClosed" | "stoppedBySystem" | "deviceLost" | "failed";
+export type SessionEndReason = "sourceClosed" | "stoppedBySystem" | "deviceLost" | "failed" | "notRestored";

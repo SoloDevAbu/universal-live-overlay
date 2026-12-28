@@ -11,6 +11,7 @@ pub mod forward;
 pub mod geometry;
 pub mod interact;
 pub mod ipc;
+pub mod layout;
 pub mod look;
 pub mod plan;
 pub mod refresh;
