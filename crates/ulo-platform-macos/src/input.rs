@@ -33,9 +33,11 @@ use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventType, CGMainDisplayID,
     CGPreflightPostEventAccess, CGRequestPostEventAccess,
 };
+use ulo_core::Size;
 use ulo_core::engine::{CaptureTarget, OverlayId};
 use ulo_core::forward::{
     InputInjector, InputRefusal, InputTarget, PointerButton, PointerInput, SourceInput,
+    place_of_pixel,
 };
 
 use crate::desktop::{self, Desktop, PointRect, WindowRecord};
@@ -201,8 +203,17 @@ struct Receiver {
     window: u32,
     /// Where the source is, in global points: the window or the display.
     source: PointRect,
+    /// How many pixels the source had there.
+    source_size: Size,
     /// The top left corner of the window, in global points.
     origin: (f64, f64),
+}
+
+impl Receiver {
+    /// Where an input is in global points.
+    fn place(&self, input: SourceInput) -> (f64, f64) {
+        place(input, self.source, self.source_size)
+    }
 }
 
 /// A press the source is in the middle of.
@@ -213,8 +224,8 @@ struct Press {
     /// Ties the press to its drags and its release.
     number: isize,
     /// Everything until the release goes where the press went. The place of
-    /// the source is kept with it: a source the user moves by dragging it
-    /// would otherwise run away from the pointer. `None` for a press that
+    /// the source is kept with it: a source the user moves or resizes by
+    /// dragging would otherwise run away from the pointer. `None` for a press that
     /// was refused: what belongs to it goes nowhere.
     receiver: Option<Receiver>,
 }
@@ -288,7 +299,7 @@ impl<S: InputSystem> EventInput<S> {
                         // It closed meanwhile. What was behind it is not
                         // what the user clicked.
                         .ok_or(InputRefusal::Failed)?,
-                    None => self.window_at(place(target, input, display), display)?,
+                    None => self.window_at(place(input, display, target.source_size), display)?,
                 };
                 if !takes_input(&window) {
                     return Err(InputRefusal::NotAccepted);
@@ -306,6 +317,7 @@ impl<S: InputSystem> EventInput<S> {
                 process: window.process,
                 window: window.id,
                 source,
+                source_size: target.source_size,
                 origin: (window.bounds.x, window.bounds.y),
             },
             bounds: window.bounds,
@@ -348,9 +360,7 @@ impl<S: InputSystem> EventInput<S> {
         if let Some(hovered) = &self.hovered
             && hovered.source == target.source
             && hovered.looked.elapsed() < HOVER_MAX_AGE
-            && hovered
-                .bounds
-                .contains(place(target, input, hovered.receiver.source))
+            && hovered.bounds.contains(hovered.receiver.place(input))
         {
             return Ok(hovered.receiver);
         }
@@ -469,7 +479,7 @@ impl<S: InputSystem> EventInput<S> {
         kind: NSEventType,
         press: Option<Press>,
     ) -> Result<(), InputRefusal> {
-        let at = place(target, input, receiver.source);
+        let at = receiver.place(input);
         // An application that moves its window along with a drag measures
         // from where the window is by now.
         if press.is_some()
@@ -515,7 +525,7 @@ impl<S: InputSystem> EventInput<S> {
                 found.receiver
             }
         };
-        let at = place(target, input, receiver.source);
+        let at = receiver.place(input);
         // There is no way to make a scroll event for a window. One that says
         // where it happened in a window can be turned into one.
         let event = event_in_window(NSEventType::MouseMoved, at, receiver, None)
@@ -625,10 +635,12 @@ fn event_in_window(
         .or_else(|| releases.contains(&kind).then_some(event))
 }
 
-/// Where an input is in global points, on a source that is at `source`.
-fn place(target: &InputTarget, input: SourceInput, source: PointRect) -> (f64, f64) {
-    target.place(
+/// Where an input is in global points, on a source of `size` pixels that is at
+/// `source`.
+fn place(input: SourceInput, source: PointRect, size: Size) -> (f64, f64) {
+    place_of_pixel(
         input.at,
+        size,
         (source.x, source.y),
         (source.width, source.height),
     )
@@ -893,8 +905,13 @@ mod tests {
         injector
             .inject(&target, input(100, 0, PointerInput::Move))
             .expect("accepted");
+        // Nor does it matter that the source has grown meanwhile.
+        let grown = InputTarget {
+            source_size: Size::new(target.source_size.width * 2, target.source_size.height),
+            ..target
+        };
         injector
-            .inject(&target, input(100, 0, up(Right)))
+            .inject(&grown, input(100, 0, up(Right)))
             .expect("accepted");
         let events = posted(&injector);
         assert_eq!(events[1].kind, CGEventType::RightMouseDragged);

@@ -361,6 +361,8 @@ struct SurfaceState {
     pressed: Option<OverlayControl>,
     /// What the source knows of the pointer, in interactive mode.
     interaction: Interaction,
+    /// The keys that were held with the last input the source was sent.
+    given_keys: u64,
     /// The pointer is where a press would go to the source.
     on_source: bool,
     /// The pointer is on the window.
@@ -1305,6 +1307,7 @@ impl Runtime {
                 drag: None,
                 pressed: None,
                 interaction: Interaction::default(),
+                given_keys: 0,
                 on_source: false,
                 hover: false,
                 hot: None,
@@ -1933,7 +1936,7 @@ impl Runtime {
             overlay: state.map_or(OverlayId(0), |state| state.overlay),
             source: session.map_or(SourceTarget::window(0), |session| session.target),
             source_size: session.map_or(Size::new(1, 1), |session| session.source_size),
-            keys: 0,
+            keys: state.map_or(0, |state| state.given_keys),
             window: None,
         }
     }
@@ -1941,6 +1944,11 @@ impl Runtime {
     fn forward(&mut self, target: InputTarget, inputs: impl IntoIterator<Item = SourceInput>) {
         for input in inputs {
             self.forwarder.send(target, input);
+            for state in self.surfaces.values_mut() {
+                if state.overlay == target.overlay {
+                    state.given_keys = target.keys;
+                }
+            }
         }
     }
 

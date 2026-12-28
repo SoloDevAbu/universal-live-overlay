@@ -35,6 +35,11 @@ use crate::view::{ViewLayout, ViewSpec, layout};
 /// replaced by the newest one.
 pub const MOVE_SPACING: Duration = Duration::from_millis(8);
 
+/// How far apart two scrolls with a move in between can be, in source pixels,
+/// and still be for the same thing. The hand moves a little on the wheel, and
+/// one pixel of an overlay can be several of the source.
+const SAME_SPOT: u32 = 24;
+
 /// A button of the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PointerButton {
@@ -350,14 +355,23 @@ impl InputTarget {
     /// Where the middle of the source pixel `at` is while the source is at
     /// `origin` with `extent`, in whatever unit those two are in.
     pub fn place(&self, at: Point, origin: (f64, f64), extent: (f64, f64)) -> (f64, f64) {
-        let axis = |at: i32, size: u32, origin: f64, extent: f64| {
-            origin + (f64::from(at) + 0.5) * extent / f64::from(size.max(1))
-        };
-        (
-            axis(at.x, self.source_size.width, origin.0, extent.0),
-            axis(at.y, self.source_size.height, origin.1, extent.1),
-        )
+        place_of_pixel(at, self.source_size, origin, extent)
     }
+}
+
+/// Where the middle of a pixel of a source of `size` pixels is while the
+/// source is at `origin` with `extent`, in whatever unit those two are in.
+/// During a drag these three stay those of the press, also when the source is
+/// moved or resized by it: a pixel beyond the old size is beyond the old
+/// extent.
+pub fn place_of_pixel(at: Point, size: Size, origin: (f64, f64), extent: (f64, f64)) -> (f64, f64) {
+    let axis = |at: i32, size: u32, origin: f64, extent: f64| {
+        origin + (f64::from(at) + 0.5) * extent / f64::from(size.max(1))
+    };
+    (
+        axis(at.x, size.width, origin.0, extent.0),
+        axis(at.y, size.height, origin.1, extent.1),
+    )
 }
 
 /// A system's way of giving input to a source. Called from the forwarder's
@@ -540,7 +554,12 @@ fn is_merged(jobs: &mut VecDeque<Job>, target: &InputTarget, input: SourceInput)
             let Some(Job::Input(scroll_target, scroll)) = latest.next() else {
                 return false;
             };
-            if scroll_target != target || !matches!(scroll.input, PointerInput::Scroll { .. }) {
+            let is_near = scroll.at.x.abs_diff(input.at.x) <= SAME_SPOT
+                && scroll.at.y.abs_diff(input.at.y) <= SAME_SPOT;
+            if scroll_target != target
+                || !matches!(scroll.input, PointerInput::Scroll { .. })
+                || !is_near
+            {
                 return false;
             }
             add_scroll(scroll, input);
@@ -1212,10 +1231,13 @@ mod tests {
                 .forwarder
                 .send(TARGET, input(x + 1, PointerInput::Move));
         }
-        // Another window gets its own.
+        // Another place and another window get their own.
         bench
             .forwarder
-            .send(TARGET, input(30, PointerInput::Scroll { x: 0, y: 120 }));
+            .send(scrolled, input(300, PointerInput::Scroll { x: 0, y: 120 }));
+        bench
+            .forwarder
+            .send(TARGET, input(301, PointerInput::Scroll { x: 0, y: 120 }));
         drop(open);
         bench.forwarder.finish(WAIT);
         let got: Vec<SourceInput> = bench.got.try_iter().skip(2).collect();
@@ -1224,7 +1246,8 @@ mod tests {
             [
                 input(20, PointerInput::Scroll { x: 0, y: 2400 }),
                 input(21, PointerInput::Move),
-                input(30, PointerInput::Scroll { x: 0, y: 120 }),
+                input(300, PointerInput::Scroll { x: 0, y: 120 }),
+                input(301, PointerInput::Scroll { x: 0, y: 120 }),
             ]
         );
     }

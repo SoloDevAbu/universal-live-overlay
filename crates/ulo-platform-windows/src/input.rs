@@ -20,8 +20,9 @@ use std::ffi::c_void;
 use ulo_core::engine::{CaptureTarget, OverlayId};
 use ulo_core::forward::{
     InputInjector, InputRefusal, InputTarget, PointerButton, PointerInput, SourceInput,
+    place_of_pixel,
 };
-use ulo_core::{Point, Rect};
+use ulo_core::{Point, Rect, Size};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError,
     WIN32_ERROR, WPARAM,
@@ -103,11 +104,57 @@ pub(crate) struct WindowInput {
 struct Held {
     overlay: OverlayId,
     window: HWND,
-    /// Where the source was at the press. An application that moves its
-    /// window along with a drag would otherwise take the pointer along too,
-    /// and move on and on.
-    source: Rect,
+    source: SourcePlace,
     buttons: Vec<PointerButton>,
+}
+
+/// Where a source was and how many pixels it had. A press keeps this until its
+/// release: an application that moves or resizes its window along with a drag
+/// would otherwise take the pointer along too, and go on and on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourcePlace {
+    /// On the screen, in physical pixels.
+    bounds: Rect,
+    /// In the pixels that inputs are counted in.
+    size: Size,
+}
+
+impl SourcePlace {
+    /// Where the source is right now.
+    fn now(target: &InputTarget) -> Result<Self, InputRefusal> {
+        let bounds = match target.source {
+            CaptureTarget::Window { id } => {
+                sources::window_bounds(sources::window_handle(id), false)
+            }
+            CaptureTarget::Monitor { id } => {
+                sources::monitor_info(id)
+                    .ok_or(InputRefusal::Failed)?
+                    .bounds
+            }
+        };
+        if bounds.is_empty() {
+            return Err(InputRefusal::Failed);
+        }
+        Ok(Self {
+            bounds,
+            size: target.source_size,
+        })
+    }
+
+    /// Where a pixel of the source is on the screen.
+    fn place(self, at: Point) -> Place {
+        let bounds = self.bounds;
+        let (x, y) = place_of_pixel(
+            at,
+            self.size,
+            (f64::from(bounds.x), f64::from(bounds.y)),
+            (f64::from(bounds.width), f64::from(bounds.height)),
+        );
+        Place(POINT {
+            x: x.floor() as i32,
+            y: y.floor() as i32,
+        })
+    }
 }
 
 impl WindowInput {
@@ -119,7 +166,7 @@ impl WindowInput {
     }
 
     /// The window that has the press of an overlay, and where the source was.
-    fn held_for(&self, target: &InputTarget) -> Option<(HWND, Rect)> {
+    fn held_for(&self, target: &InputTarget) -> Option<(HWND, SourcePlace)> {
         self.held
             .as_ref()
             .filter(|held| held.overlay == target.overlay)
@@ -135,7 +182,7 @@ impl WindowInput {
             return Ok(());
         }
         let (window, place) = match self.held_for(target) {
-            Some((window, source)) => (window, place_in(source, target, at)),
+            Some((window, source)) => (window, source.place(at)),
             None => match find(target, at, Purpose::Point) {
                 Ok((window, _, place)) => (window, place),
                 Err(refusal) => {
@@ -160,7 +207,7 @@ impl WindowInput {
         clicks: u8,
     ) -> Result<(), InputRefusal> {
         let (window, source, place) = match self.held_for(target) {
-            Some((window, source)) => (window, source, place_in(source, target, at)),
+            Some((window, source)) => (window, source, source.place(at)),
             None => find(target, at, Purpose::Point)?,
         };
         let mut buttons = self.buttons().to_vec();
@@ -221,7 +268,7 @@ impl WindowInput {
         if !held.buttons.is_empty() {
             self.held = Some(held);
         }
-        let client = place_in(source, target, at).in_client(window);
+        let client = source.place(at).in_client(window);
         post(window, message, keys, client)
     }
 
@@ -236,7 +283,7 @@ impl WindowInput {
             return Ok(());
         }
         let (window, place) = match self.held_for(target) {
-            Some((window, source)) => (window, place_in(source, target, at)),
+            Some((window, source)) => (window, source.place(at)),
             None => {
                 let (window, _, place) = find(target, at, Purpose::Scroll)?;
                 (window, place)
@@ -304,10 +351,21 @@ impl Place {
     /// its own, in which the window is not scaled.
     fn for_window(self, window: HWND) -> POINT {
         let mut point = self.0;
-        // SAFETY: `point` is valid for the call. A point it cannot convert
-        // is left as it is.
-        let _ = unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut point) };
-        point
+        // SAFETY: `point` is valid for the call.
+        let converted = unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut point) };
+        if converted.as_bool() {
+            return point;
+        }
+        // The system only does it for points on the window. A drag leaves it.
+        let physical = rect_in_view(window);
+        let logical = {
+            let _as_window = DpiOf::window(window);
+            rect_in_view(window)
+        };
+        match (physical, logical) {
+            (Some(physical), Some(logical)) => converted_by(physical, logical, self.0),
+            _ => self.0,
+        }
     }
 
     /// The place in the client area of `window`, in its own coordinates.
@@ -318,6 +376,27 @@ impl Place {
         // it fails, and posting to it will too.
         let _ = unsafe { ScreenToClient(window, &mut point) };
         point
+    }
+}
+
+/// Where a window is, in the coordinates the calling thread sees.
+fn rect_in_view(window: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is valid for the call.
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    let rect = sources::rect_of(rect);
+    (!rect.is_empty()).then_some(rect)
+}
+
+/// The point that is to `to` what `point` is to `from`, also outside them.
+fn converted_by(from: Rect, to: Rect, point: POINT) -> POINT {
+    let axis = |at: i32, from: i32, extent: u32, to: i32, new_extent: u32| {
+        let along = (i64::from(at) - i64::from(from)) * i64::from(new_extent);
+        (i64::from(to) + along.div_euclid(i64::from(extent.max(1)))) as i32
+    };
+    POINT {
+        x: axis(point.x, from.x, from.width, to.x, to.width),
+        y: axis(point.y, from.y, from.height, to.y, to.height),
     }
 }
 
@@ -339,42 +418,13 @@ impl Drop for DpiOf {
     }
 }
 
-/// Where the source is on the screen right now, in physical pixels.
-fn bounds_of(target: &InputTarget) -> Result<Rect, InputRefusal> {
-    let bounds = match target.source {
-        CaptureTarget::Window { id } => sources::window_bounds(sources::window_handle(id), false),
-        CaptureTarget::Monitor { id } => {
-            sources::monitor_info(id)
-                .ok_or(InputRefusal::Failed)?
-                .bounds
-        }
-    };
-    if bounds.is_empty() {
-        return Err(InputRefusal::Failed);
-    }
-    Ok(bounds)
-}
-
-/// Where a pixel of the source is on the screen while the source is at `bounds`.
-fn place_in(bounds: Rect, target: &InputTarget, at: Point) -> Place {
-    let (x, y) = target.place(
-        at,
-        (f64::from(bounds.x), f64::from(bounds.y)),
-        (f64::from(bounds.width), f64::from(bounds.height)),
-    );
-    Place(POINT {
-        x: x.floor() as i32,
-        y: y.floor() as i32,
-    })
-}
-
 /// The window that a real pointer at this pixel of the source would reach,
 /// if nothing covered the source. Says also where the source is.
 fn find(
     target: &InputTarget,
     at: Point,
     purpose: Purpose,
-) -> Result<(HWND, Rect, Place), InputRefusal> {
+) -> Result<(HWND, SourcePlace, Place), InputRefusal> {
     let named = match target.source {
         CaptureTarget::Window { id } => Some(id),
         CaptureTarget::Monitor { .. } => target.window,
@@ -395,8 +445,8 @@ fn find(
         }
         None => None,
     };
-    let source = bounds_of(target)?;
-    let place = place_in(source, target, at);
+    let source = SourcePlace::now(target)?;
+    let place = source.place(at);
     let top = match top {
         Some(window) => window,
         None => top_window_at(place).ok_or(InputRefusal::Failed)?,
@@ -435,8 +485,8 @@ pub(crate) fn window_hit(target: &InputTarget, at: Point) -> Option<u64> {
     let CaptureTarget::Monitor { .. } = target.source else {
         return None;
     };
-    let bounds = bounds_of(target).ok()?;
-    top_window_at(place_in(bounds, target, at)).map(sources::window_id)
+    let source = SourcePlace::now(target).ok()?;
+    top_window_at(source.place(at)).map(sources::window_id)
 }
 
 /// The topmost window at a place of the desktop that the user sees in an
@@ -668,6 +718,35 @@ mod tests {
     }
 
     #[test]
+    fn a_press_keeps_the_place_and_the_scale_of_its_source() {
+        let source = SourcePlace {
+            bounds: Rect::new(100, 50, 800, 600),
+            size: Size::new(800, 600),
+        };
+        assert_eq!(
+            source.place(Point { x: 0, y: 0 }).0,
+            POINT { x: 100, y: 50 }
+        );
+        // The source has grown meanwhile: its pixels go on beyond the size
+        // it had.
+        assert_eq!(
+            source.place(Point { x: 900, y: 10 }).0,
+            POINT { x: 1000, y: 60 }
+        );
+    }
+
+    #[test]
+    fn a_point_beside_a_scaled_window_is_converted_too() {
+        // As on a monitor of 150 %.
+        let physical = Rect::new(300, 600, 1200, 900);
+        let logical = Rect::new(200, 400, 800, 600);
+        let converted = |x, y| converted_by(physical, logical, POINT { x, y });
+        assert_eq!(converted(300, 600), POINT { x: 200, y: 400 });
+        assert_eq!(converted(450, 510), POINT { x: 300, y: 340 });
+        assert_eq!(converted(1800, 1500), POINT { x: 1200, y: 1000 });
+    }
+
+    #[test]
     fn a_click_for_a_window_that_closed_goes_to_no_other() {
         let monitor = sources::list().monitors[0].clone();
         let mut target = InputTarget {
@@ -692,7 +771,7 @@ mod tests {
             let target = InputTarget {
                 overlay: OverlayId(1),
                 source: CaptureTarget::window(1),
-                source_size: ulo_core::Size::new(1, 1),
+                source_size: Size::new(1, 1),
                 keys: u64::from(keys),
                 window: None,
             };

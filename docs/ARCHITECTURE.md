@@ -456,9 +456,14 @@ stays where it is.
 - **Never in the way.** Injection runs on a thread of its own, which starts with the first input.
   Moves are at most one in 8 ms and replace each other in the queue; an app that hangs delays
   no overlay. When an overlay stops forwarding, what a slow source has not been given yet is
-  taken back, except the releases of presses it did get. The keys held with an input are noted
-  when it happens, and presses only count as a double click when one window got both.
-  Quitting waits up to two seconds for the releases. Nothing runs while no overlay is interactive.
+  taken back, except the releases of presses it did get. Presses only count as a double click
+  when one window got both. Quitting waits up to two seconds for the releases. Nothing runs
+  while no overlay is interactive.
+- **Late input.** Whoever acts on an input can be behind, so what belongs to it is noted when it
+  happens: the keys held with it and, on an overlay of a monitor, the window under it. If that
+  window is gone by then, the click goes nowhere. A drag keeps the place and size of the source
+  it began with, so an app that moves or resizes its window along cannot run away from the
+  pointer.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.
@@ -476,8 +481,7 @@ stays where it is.
   our own, Chrome and Safari. Posting needs the Accessibility permission, which the app asks for
   only after the user turned the mode on and read why. Refused: windows that hide their content
   from other apps, password and permission prompts, windows that are not on the screen, the menu
-  bar and the Dock. A drag keeps the place of the source it began with, so an app that moves its
-  window along cannot run away from the pointer.
+  bar and the Dock.
 - **macOS, apps that are not in front.** Every view decides whether it takes a left click while
   its app is behind another (`acceptsFirstMouse`). Chrome does, Safari's pages do not; right
   clicks and scrolling always arrive. There is no public way to learn that a click was dropped,
