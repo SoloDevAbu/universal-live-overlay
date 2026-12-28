@@ -4,6 +4,7 @@
 mod recovery;
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use crate::controls::OverlayControl;
@@ -50,6 +51,16 @@ pub struct EngineStats {
     pub sessions: usize,
 }
 
+/// For privacy mode, which has to reach every window: one that panics counts
+/// as one that refuses, and does not keep the others on the screen.
+fn apply_caught<S: OverlaySurface>(
+    surface: &mut S,
+    spec: &SurfaceSpec,
+) -> Result<(), BackendError> {
+    catch_unwind(AssertUnwindSafe(|| surface.apply(spec)))
+        .unwrap_or_else(|_| Err(BackendError::Failed("the window panicked".into())))
+}
+
 struct Entry<S> {
     config: OverlayConfig,
     lifecycle: Lifecycle,
@@ -57,9 +68,8 @@ struct Entry<S> {
     /// The session the surface is connected to. `None` while the source is lost.
     session: Option<SessionId>,
     lost: Option<SessionEndReason>,
-    /// The window refused the last switch of privacy mode, or was not
-    /// reached by it: it is not in the state the mode asks for. Tried again
-    /// with the next call.
+    /// The window refused the last switch of privacy mode: it is not in the
+    /// state the mode asks for. Tried again with the next call.
     privacy_unapplied: bool,
     interaction: InteractiveMode,
     /// What the engine keeps for getting a lost source back.
@@ -679,11 +689,6 @@ impl<B: CaptureBackend> Engine<B> {
             return self.settle_privacy_mode();
         }
         self.privacy_mode = on;
-        // Until its window has answered: should one of them panic, the next
-        // call to the engine still brings the others in line.
-        for entry in self.overlays.values_mut() {
-            entry.privacy_unapplied |= entry.config.sensitive && entry.config.visible;
-        }
         let snapping = self.snapping();
         let mut changed = false;
         let mut sessions = Vec::new();
@@ -693,10 +698,8 @@ impl<B: CaptureBackend> Engine<B> {
             }
             let spec = entry.spec(on, snapping);
             // A window that does not answer is asked a second time at once.
-            let applied = entry
-                .surface
-                .apply(&spec)
-                .or_else(|_| entry.surface.apply(&spec));
+            let applied = apply_caught(&mut entry.surface, &spec)
+                .or_else(|_| apply_caught(&mut entry.surface, &spec));
             match applied {
                 Ok(()) => {
                     entry.privacy_unapplied = false;
@@ -707,6 +710,7 @@ impl<B: CaptureBackend> Engine<B> {
                     // overlay that is still on the screen is not reported
                     // as hidden. The next call to the engine tries again.
                     tracing::warn!(%error, overlay = id.0, "could not apply privacy mode to an overlay");
+                    entry.privacy_unapplied = true;
                 }
             }
             sessions.extend(entry.session);
@@ -741,7 +745,7 @@ impl<B: CaptureBackend> Engine<B> {
                 continue;
             }
             let spec = entry.spec(on, snapping);
-            if entry.surface.apply(&spec).is_ok() {
+            if apply_caught(&mut entry.surface, &spec).is_ok() {
                 entry.privacy_unapplied = false;
                 let _ = entry.lifecycle.set_visible(spec.visible);
                 sessions.extend(entry.session);

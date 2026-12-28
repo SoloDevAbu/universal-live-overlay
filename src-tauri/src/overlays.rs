@@ -379,7 +379,15 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
                 if overlay.config.visible {
                     were_visible.push(overlay.id);
                 }
-                make_safe(engine, overlay.id);
+                // One that panics must not keep the others on the screen.
+                let safe = catch_unwind(AssertUnwindSafe(|| make_safe(engine, overlay.id)));
+                if safe.is_err() {
+                    tracing::error!(
+                        overlay = overlay.id.0,
+                        "emergency recovery closes an overlay"
+                    );
+                    let _ = catch_unwind(AssertUnwindSafe(|| engine.close_overlay(overlay.id)));
+                }
             }
         });
         were_visible

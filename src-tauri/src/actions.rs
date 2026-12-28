@@ -612,6 +612,18 @@ mod tests {
     }
 
     #[test]
+    fn emergency_hides_the_others_when_one_window_panics() {
+        let rig = Rig::new();
+        let broken = rig.overlay(WINDOW, A, true);
+        let other = rig.overlay(MONITOR, B, true);
+        rig.fake.panic_next(FakeCall::Apply);
+        rig.run(ShortcutAction::Emergency, None);
+        rig.assert_nothing_visible_or_click_through();
+        let left: Vec<OverlayId> = rig.host.overlays().iter().map(|info| info.id).collect();
+        assert_eq!(left, [other], "{broken:?} is closed");
+    }
+
+    #[test]
     fn a_second_emergency_does_not_forget_what_the_first_hid() {
         let rig = Rig::new();
         let first = rig.overlay(WINDOW, A, false);

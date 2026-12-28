@@ -21,7 +21,7 @@ use ulo_core::engine::{
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 use ulo_storage::Fact;
 
-use crate::layouts::LayoutService;
+use crate::layouts::{LayoutService, restore_last_in_background};
 use crate::licensing::testing::TestSeller;
 use crate::state::AppState;
 use crate::updates::testing::FakeUpdates;
@@ -1010,6 +1010,30 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
     std::thread::sleep(Duration::from_millis(300));
     app.ok("layout_restore", json!({ "id": saved }));
     assert_eq!(opening(&app), None);
+}
+
+#[test]
+fn what_is_open_when_the_app_goes_down_after_a_start_stays_closed() {
+    let app = TestApp::start("layout-watch");
+    let (ids, first) = save_work(&app);
+    let layouts = app._app.state::<Arc<LayoutService>>().inner().clone();
+    // A start that is watched for longer than this test takes.
+    restore_last_in_background(layouts, Duration::from_secs(3600)).expect("start");
+    let noted = || {
+        let state = app._app.state::<AppState>();
+        let storage = state.storage();
+        storage.facts().get(Fact::OpeningLastLayout).expect("read")
+    };
+    assert_eq!(noted(), Some(first["id"].to_string()));
+    // The user saves it under another name, which is then the last one.
+    wait_until("the layout was not opened", || {
+        let open = app.ok("overlay_list", json!({}));
+        open.as_array().is_some_and(|open| open.len() == 4)
+    });
+    let second = app.ok("layout_save", json!({ "name": "Copy", "overlays": ids }));
+    wait_until("the note is about the old one", || {
+        noted() == Some(second["id"].to_string())
+    });
 }
 
 #[test]

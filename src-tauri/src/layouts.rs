@@ -235,7 +235,19 @@ impl LayoutService {
     /// Notes that a layout is the one in use. What it follows has happened,
     /// so a failure here must not be reported as a failure of that.
     fn note_used(&self, id: i64) {
-        if let Err(error) = self.stored(|storage| storage.layouts().mark_used(id)) {
+        let noted = self.stored(|storage| {
+            storage.layouts().mark_used(id)?;
+            // While a start is being watched, whatever is open by now is
+            // what the next start must not open if this one ends badly.
+            // Asked under the storage lock, which `forget_opening` needs.
+            if self.opening_last.load(Ordering::Acquire) {
+                storage
+                    .facts()
+                    .set(Fact::OpeningLastLayout, &id.to_string())?;
+            }
+            Ok(())
+        });
+        if let Err(error) = noted {
             tracing::warn!(code = ?error.code, "could not note that a layout was used");
         }
     }
