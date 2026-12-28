@@ -359,13 +359,22 @@ impl<R: Runtime> Shell for DesktopShell<R> {
     }
 
     fn exit(&self) {
+        engine_answered(&self.0);
         self.0.exit(0);
     }
 
     fn restart(&self) {
+        engine_answered(&self.0);
         // The new process starts after this one has let go of everything,
         // so it is not taken for a second start of a running app.
         self.0.request_restart();
+    }
+}
+
+/// The actions thread ends the app only after the engine closed everything.
+fn engine_answered<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(layouts) = app.try_state::<Arc<LayoutService>>() {
+        layouts.engine_answered();
     }
 }
 
@@ -502,8 +511,9 @@ fn end_after_grace(end: impl FnOnce() + Send + 'static) {
 }
 
 /// Closes every overlay, but does not wait for one that hangs: used where
-/// the process ends right after this returns.
-pub fn close_overlays(host: &Arc<dyn OverlayService>) {
+/// the process ends right after this returns. Returns whether all of it was
+/// done.
+pub fn close_overlays(host: &Arc<dyn OverlayService>) -> bool {
     let (sender, closed) = std::sync::mpsc::channel();
     let host = host.clone();
     let spawned = std::thread::Builder::new()
@@ -512,9 +522,11 @@ pub fn close_overlays(host: &Arc<dyn OverlayService>) {
             host.shutdown();
             let _ = sender.send(());
         });
-    if spawned.is_ok() && closed.recv_timeout(QUIT_GRACE).is_err() {
-        tracing::warn!("closing the overlays took too long");
+    let done = spawned.is_ok() && closed.recv_timeout(QUIT_GRACE).is_ok();
+    if !done {
+        tracing::warn!("the overlays could not be closed in time");
     }
+    done
 }
 
 /// Opens folders and pages of the system settings with the program the

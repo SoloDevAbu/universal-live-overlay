@@ -21,6 +21,7 @@ use ulo_core::engine::{
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 use ulo_storage::Fact;
 
+use crate::layouts::LayoutService;
 use crate::licensing::testing::TestSeller;
 use crate::state::AppState;
 use crate::updates::testing::FakeUpdates;
@@ -986,6 +987,39 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
         opening(&app).is_none()
     });
     assert_eq!(app.ok("layouts_left_closed", json!({})), false);
+
+    // Opening it goes wrong without ending the app: not again next time,
+    // however well the app ends.
+    let app = app.restart(|events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        backend.handle().panic_next(FakeCall::CreateSurface);
+        backend
+    });
+    let layouts = app._app.state::<Arc<LayoutService>>().inner().clone();
+    std::thread::sleep(Duration::from_millis(300));
+    layouts.engine_answered();
+    layouts.last_layout_is_fine();
+    assert_eq!(opening(&app).as_deref(), Some("1"));
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert_eq!(app.ok("layouts_left_closed", json!({})), true);
+}
+
+#[test]
+fn a_command_that_goes_wrong_is_answered() {
+    let mut fake = None;
+    let app = TestApp::start_on("command-panic", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    fake.expect("backend was created")
+        .panic_next(FakeCall::CreateSurface);
+    let request = json!({ "request": { "target": { "kind": "window", "id": 101 } } });
+    let error = app
+        .invoke("overlay_create", request.clone())
+        .expect_err("the panic");
+    assert_eq!(error["code"], "internal");
+    app.ok("overlay_create", request);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! when the overlays changed. No overlay logic lives here; that is
 //! `ulo_core::engine`.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -162,10 +162,15 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
             }));
             if handled.is_err() {
                 tracing::error!("an event of the capture engine could not be handled");
-                // What is left to look for, but not at once again: that may
+                // Some of it may have happened. This can go wrong for the
+                // same reason.
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let engine = host.engine();
+                    schedule.update(engine.recovery_wanted(), started.elapsed());
+                    (host.notify)(&engine.overlays());
+                }));
+                // Whatever is left to look for, not at once again: that may
                 // be what went wrong.
-                let wanted = host.engine().recovery_wanted();
-                schedule.update(wanted, started.elapsed());
                 schedule.looked(started.elapsed());
             }
         }
@@ -205,7 +210,7 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
     /// can change it again. A change that failed is normally not announced,
     /// because nothing happened; but when it failed half way and left an
     /// overlay different (it lost its source while being moved), the
-    /// frontend must hear of that too.
+    /// frontend must hear of that too. The same goes for one that panics.
     fn change<T>(
         &self,
         change: impl FnOnce(&mut Engine<B>) -> Result<T, EngineError>,
@@ -213,13 +218,15 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         let mut engine = self.engine();
         let before = engine.overlays();
         let wanted = engine.recovery_wanted();
-        let result = change(&mut engine);
+        let result = catch_unwind(AssertUnwindSafe(|| change(&mut engine)));
         let after = engine.overlays();
         self.look_if_changed(&engine, wanted);
-        if result.is_ok() || after != before {
+        if matches!(result, Ok(Ok(_))) || after != before {
             (self.notify)(&after);
         }
-        result.map_err(engine_error)
+        result
+            .unwrap_or_else(|panic| resume_unwind(panic))
+            .map_err(engine_error)
     }
 
     /// Tells the engine's thread when there is something new to look for, or
@@ -236,11 +243,14 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         let mut engine = self.engine();
         let before = engine.overlays();
         let wanted = engine.recovery_wanted();
-        work(&mut engine);
+        let result = catch_unwind(AssertUnwindSafe(|| work(&mut engine)));
         let after = engine.overlays();
         self.look_if_changed(&engine, wanted);
         if after != before {
             (self.notify)(&after);
+        }
+        if let Err(panic) = result {
+            resume_unwind(panic);
         }
     }
 }
@@ -601,6 +611,8 @@ mod tests {
     fn an_event_that_goes_wrong_does_not_end_the_thread() {
         let mut handle = None;
         let (sender, announced) = channel();
+        let broken = std::sync::atomic::AtomicBool::new(true);
+        let live = |overlay: &OverlayInfo| overlay.state == OverlayState::Live;
         let host = EngineHost::start(
             |events| {
                 let backend = FakeBackend::with_sample_sources(events);
@@ -609,23 +621,25 @@ mod tests {
             },
             &Settings::default(),
             Box::new(move |overlays| {
-                let _ = sender.send(overlays.len());
-                let lost = |overlay: &OverlayInfo| overlay.state == OverlayState::SourceLost;
-                assert_ne!(overlays.iter().filter(|each| lost(each)).count(), 1);
+                let all_live = overlays.iter().all(live);
+                if !all_live && broken.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("the announcement goes wrong");
+                }
+                let _ = sender.send(all_live);
             }),
         )
         .expect("start host");
         let fake = handle.expect("backend was created");
         for target in [WINDOW, CaptureTarget::monitor(1)] {
             host.create(&CreateOverlay::of(target)).expect("create");
-            announced.recv_timeout(WAIT).expect("creation announced");
+            assert_eq!(announced.recv_timeout(WAIT), Ok(true));
         }
         let session = fake.session_for(WINDOW).expect("session").id;
         fake.end_session(session, SessionEndReason::Failed);
-        announced.recv_timeout(WAIT).expect("loss announced");
-        // The overlay still gets its source back by itself.
-        announced.recv_timeout(WAIT).expect("return announced");
-        let live = |overlay: &OverlayInfo| overlay.state == OverlayState::Live;
+        // The loss is still announced, and the overlay gets its source back
+        // by itself.
+        assert_eq!(announced.recv_timeout(WAIT), Ok(false));
+        assert_eq!(announced.recv_timeout(WAIT), Ok(true));
         assert!(host.overlays().iter().all(live));
     }
 
