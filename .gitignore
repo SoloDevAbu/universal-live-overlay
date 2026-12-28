@@ -17,3 +17,6 @@ secrets/
 # Output of the end-to-end test (scripts/e2e-smoke.mjs).
 e2e-dist/
 e2e-out/
+# Output of the installer build and its check (.github/workflows/installers.yml).
+installers/
+installer-check/

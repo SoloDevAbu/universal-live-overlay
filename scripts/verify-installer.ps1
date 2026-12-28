@@ -1,0 +1,250 @@
+# Checks the Windows installer on a CI machine, the way a customer uses it:
+# install, first start, close to the tray, start again, install over the
+# running app as an update does, uninstall, and uninstall with all data.
+#
+# It works the release build through Windows' accessibility interface, because
+# that build has no debugging port for a WebDriver. The features themselves
+# are covered by scripts/e2e-smoke.mjs; this is about what only the installed
+# app can show. Screenshots go to the output folder.
+#
+#   powershell -File scripts/verify-installer.ps1 -Setup <setup.exe> -Output <folder> -LicenseKeyFile <file>
+#
+# Only for CI: it installs and removes the app and its data. ASCII only, or
+# Windows PowerShell misreads the file.
+param(
+  [Parameter(Mandatory)] [string] $Setup,
+  [Parameter(Mandatory)] [string] $Output,
+  # A key that unlocks Pro in this build. Left out for a release, whose keys
+  # only the owner can make.
+  [string] $LicenseKeyFile
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if (-not $env:CI) { throw 'Only for CI: this installs and removes the app and its data.' }
+
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+
+$config = Get-Content (Join-Path $PSScriptRoot '../src-tauri/tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$name = $config.productName
+$processName = 'universal-live-overlay'
+$program = Join-Path $env:LOCALAPPDATA "$name\$processName.exe"
+$uninstaller = Join-Path $env:LOCALAPPDATA "$name\uninstall.exe"
+$data = Join-Path $env:APPDATA $config.identifier
+$localData = Join-Path $env:LOCALAPPDATA $config.identifier
+$log = Join-Path $localData 'logs\app.log'
+$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$name.lnk"
+$uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$name"
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+New-Item -ItemType Directory -Force $Output | Out-Null
+
+function Step([string] $text) { Write-Host "[installer] $text" }
+
+function Assert([bool] $condition, [string] $what) {
+  if (-not $condition) { throw "Not true: $what" }
+  Write-Host "  ok  $what"
+}
+
+# Runs $test until it gives something, or fails after $seconds.
+function WaitFor([string] $what, [scriptblock] $test, [int] $seconds = 60) {
+  $deadline = (Get-Date).AddSeconds($seconds)
+  while ($true) {
+    $result = $null
+    # A window can go away while it is being read.
+    try { $result = & $test } catch { $problem = $_.Exception.Message }
+    if ($result) { Write-Host "  ok  $what"; return $result }
+    if ((Get-Date) -gt $deadline) {
+      if (Get-Variable problem -ErrorAction SilentlyContinue) { Write-Host "  last error: $problem" }
+      throw "Did not happen in $seconds seconds: $what"
+    }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
+function HasValue([string] $key, [string] $value) {
+  $item = Get-Item $key -ErrorAction SilentlyContinue
+  return ($null -ne $item) -and ($item.GetValueNames() -contains $value)
+}
+
+function AppProcesses { @(Get-Process $processName -ErrorAction SilentlyContinue) }
+
+function Screenshot([string] $file) {
+  try {
+    $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $image = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+    $graphics = [System.Drawing.Graphics]::FromImage($image)
+    $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $image.Size)
+    $image.Save((Join-Path $Output "$file.png"))
+    $graphics.Dispose(); $image.Dispose()
+  } catch {
+    # A picture for people; the checks do not depend on it.
+    Write-Host "  screenshot '$file' failed: $($_.Exception.Message)"
+  }
+}
+
+function MainWindow {
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  $byName = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $byName)) {
+    if (@(AppProcesses).Id -contains $window.Current.ProcessId) { return $window }
+  }
+}
+
+# The first element in the app's window whose name matches, as a screen reader
+# would find it.
+function Find([string] $pattern) {
+  $window = MainWindow
+  if (-not $window) { return }
+  $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+    [System.Windows.Automation.Condition]::TrueCondition)
+  foreach ($element in $all) {
+    if ($element.Current.Name -cmatch $pattern) { return $element }
+  }
+}
+
+function WaitForElement([string] $pattern) { WaitFor "the window shows '$pattern'" { Find $pattern } }
+
+function Press([string] $pattern) {
+  $element = WaitForElement $pattern
+  $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+# The installer and the uninstaller end before the copy of themselves that
+# does the work, so callers wait for the result and not for the process.
+function RunInstaller([string[]] $arguments) {
+  $process = Start-Process $Setup -ArgumentList $arguments -PassThru
+  if (-not $process.WaitForExit(180000)) { throw 'The installer did not end within 3 minutes.' }
+  Assert ($process.ExitCode -eq 0) "the installer ends well (code $($process.ExitCode))"
+}
+
+try {
+  Step 'install, without questions'
+  RunInstaller '/S'
+  Assert (Test-Path $program) 'the program is installed for this user'
+  Assert (Test-Path $startMenu) 'the Start menu has an entry'
+  $entry = Get-ItemProperty $uninstallKey
+  Assert ($entry.Publisher -eq $config.bundle.publisher) "Windows lists it with its publisher ($($entry.Publisher))"
+  Write-Host "  version $($entry.DisplayVersion), $([math]::Round((Get-Item $Setup).Length / 1MB, 1)) MB installer, $([math]::Round((Get-Item $program).Length / 1MB, 1)) MB program"
+  # A computer without Microsoft's C++ runtime could not start it otherwise.
+  $bytes = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($program))
+  Assert (-not ($bytes -match '(?i)vcruntime140|msvcp140')) 'the program needs no C++ runtime of its own'
+
+  Step 'first start: the introduction'
+  Start-Process $program
+  WaitForElement '^Welcome to ' | Out-Null
+  Screenshot '1-first-start'
+  Press '^Continue$'
+  WaitForElement '^There is always a way back$' | Out-Null
+  Press '^Continue$'
+  $switch = WaitForElement '^Open at login$'
+  # The label has the same name as the switch, so take the one that toggles.
+  $switch = WaitFor 'the switch for opening at login' {
+    $window = MainWindow
+    foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)) {
+      $toggle = $null
+      if ($element.Current.Name -ceq 'Open at login' -and
+        $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $toggle)) {
+        return $toggle
+      }
+    }
+  }
+  $switch.Toggle()
+  WaitFor 'Windows starts the app at sign-in' { HasValue $runKey $name } | Out-Null
+  $command = (Get-ItemProperty $runKey).$name
+  Assert ($command -like "*$program*--autostart*") 'the entry starts the installed program'
+  Press '^Look around first$'
+  WaitForElement '^No overlays yet$' | Out-Null
+  WaitForElement "^Version $([regex]::Escape($entry.DisplayVersion))$" | Out-Null
+  Assert ((Get-Content $log -Raw) -match 'started') 'the log file is written'
+
+  if ($LicenseKeyFile) {
+    Step 'unlock Pro with the license key of this build'
+    Press '^License\b'
+    $field = WaitFor 'the field for the key' {
+      $window = MainWindow
+      foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+          [System.Windows.Automation.Condition]::TrueCondition)) {
+        $value = $null
+        if ($element.Current.Name -ceq 'License key' -and
+          $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref] $value)) {
+          return $value
+        }
+      }
+    }
+    $field.SetValue((Get-Content $LicenseKeyFile -Raw).Trim())
+    WaitFor 'the button takes the key' { (Find '^Unlock Pro$').Current.IsEnabled } | Out-Null
+    Press '^Unlock Pro$'
+    WaitForElement '^Purchase number$' | Out-Null
+    Screenshot '2-pro'
+  }
+
+  Step 'closing the window leaves the app in the tray, a second start brings it back'
+  $first = @(AppProcesses)[0].Id
+  $window = MainWindow
+  $window.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+  WaitFor 'the window is gone' { -not (MainWindow) } | Out-Null
+  Start-Sleep -Seconds 2
+  Assert (@(AppProcesses).Id -contains $first) 'the app still runs'
+  Start-Process $program
+  WaitFor 'the window is back' { MainWindow } | Out-Null
+  WaitFor 'there is one app, the first one' {
+    $running = @(AppProcesses)
+    $running.Count -eq 1 -and $running[0].Id -eq $first
+  } | Out-Null
+
+  Step 'install over the running app, with what the updater passes'
+  RunInstaller '/P', '/UPDATE', '/R'
+  WaitFor 'the app was started again' {
+    $running = @(AppProcesses)
+    $running.Count -eq 1 -and $running[0].Id -ne $first
+  } | Out-Null
+  WaitForElement '^No overlays yet$' | Out-Null
+  Assert (-not (Find '^Welcome to ')) 'the introduction does not come back'
+  if ($LicenseKeyFile) { WaitForElement '^(License )?Pro$' | Out-Null }
+  Assert (HasValue $runKey $name) 'the app still starts at sign-in'
+  Screenshot '3-after-update'
+
+  Step 'uninstall while the app runs, keeping the data'
+  # As Windows writes it when the user switches the entry in the Task Manager.
+  if (-not (Test-Path $approvedKey)) { New-Item $approvedKey -Force | Out-Null }
+  Set-ItemProperty $approvedKey $name ([byte[]] (2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) -Type Binary
+  Start-Process $uninstaller '/S'
+  WaitFor 'Windows no longer lists the app' { -not (Test-Path $uninstallKey) } | Out-Null
+  WaitFor 'the program folder is gone' { -not (Test-Path (Split-Path $program)) } | Out-Null
+  Assert (@(AppProcesses).Count -eq 0) 'the app was closed'
+  Assert (-not (Test-Path $startMenu)) 'the Start menu entry is gone'
+  Assert (-not (HasValue $runKey $name)) 'Windows no longer starts it at sign-in'
+  WaitFor 'nor remembers whether that was allowed' { -not (HasValue $approvedKey $name) } | Out-Null
+  Assert (Test-Path (Join-Path $data 'app.db')) 'the settings are kept'
+
+  Step 'install again and uninstall with all data'
+  RunInstaller '/S'
+  Start-Process $program
+  WaitForElement '^No overlays yet$' | Out-Null
+  Start-Process $uninstaller '/S', '/DELETEAPPDATA'
+  WaitFor 'the program folder is gone' { -not (Test-Path (Split-Path $program)) } | Out-Null
+  WaitFor 'the settings are gone' { -not (Test-Path $data) } | Out-Null
+  WaitFor 'the log and the web view data are gone' { -not (Test-Path $localData) } | Out-Null
+
+  Step 'done'
+} catch {
+  Screenshot 'failure'
+  Write-Host "The app's processes: $((AppProcesses | ForEach-Object Id) -join ', ')"
+  $window = try { MainWindow } catch { $null }
+  if ($window) {
+    $names = foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+        [System.Windows.Automation.Condition]::TrueCondition)) { $element.Current.Name }
+    Write-Host "What the window shows: $(($names | Where-Object { $_ }) -join ' | ')"
+  }
+  foreach ($folder in $data, $localData) {
+    if (Test-Path $folder) {
+      Write-Host "Left in ${folder}:"
+      Get-ChildItem $folder -Recurse -File -ErrorAction SilentlyContinue |
+        Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.FullName)" }
+    }
+  }
+  if (Test-Path $log) { Get-Content $log -Tail 40 }
+  throw
+}
