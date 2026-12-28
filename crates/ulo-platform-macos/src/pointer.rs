@@ -356,6 +356,20 @@ impl OverlayView {
         self.show_controls(hands);
     }
 
+    /// Takes over the scale of the display the window is on, after the
+    /// displays changed.
+    pub(crate) fn set_scale(&self, scale_percent: u32) {
+        let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
+            return;
+        };
+        // Read again with the next event of the pointer.
+        hands.desktop = None;
+        if hands.scale_percent != scale_percent {
+            hands.scale_percent = scale_percent;
+            self.show_controls(&mut hands);
+        }
+    }
+
     pub(crate) fn status(&self) -> Option<PointerStatus> {
         let hands = self.ivars().hands.try_borrow().ok()?;
         Some(PointerStatus {

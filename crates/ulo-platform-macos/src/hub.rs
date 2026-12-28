@@ -842,8 +842,10 @@ fn reason_for_stop(code: isize) -> SessionEndReason {
     match code {
         // No window list, no display list, no capture source.
         -3815..=-3813 => SessionEndReason::SourceClosed,
-        // Declined by the user, stopped by the user, stopped by the system.
-        -3801 | -3817 | -3821 => SessionEndReason::StoppedBySystem,
+        // Declined by the user, stopped by the user.
+        -3801 | -3817 => SessionEndReason::StoppedBySystem,
+        // Among the rest is -3821, a stream the system interrupted: nobody
+        // decided against the capture, so it may be started again.
         _ => SessionEndReason::Failed,
     }
 }
@@ -989,7 +991,8 @@ mod tests {
     fn stop_codes_are_told_apart() {
         assert_eq!(reason_for_stop(-3815), SessionEndReason::SourceClosed);
         assert_eq!(reason_for_stop(-3801), SessionEndReason::StoppedBySystem);
-        assert_eq!(reason_for_stop(-3821), SessionEndReason::StoppedBySystem);
+        assert_eq!(reason_for_stop(-3817), SessionEndReason::StoppedBySystem);
+        assert_eq!(reason_for_stop(-3821), SessionEndReason::Failed);
         assert_eq!(reason_for_stop(-3811), SessionEndReason::Failed);
     }
 }

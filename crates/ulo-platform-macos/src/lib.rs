@@ -33,6 +33,7 @@ mod renderer;
 pub mod standalone;
 mod stats;
 pub mod synthetic;
+mod watch;
 
 pub use activity::LiveActivity;
 pub use backend::{
