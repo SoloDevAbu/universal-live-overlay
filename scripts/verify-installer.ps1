@@ -131,6 +131,28 @@ function WaitForElement([string] $pattern, $can) {
   WaitFor "the window shows '$pattern'" { Find $pattern $can }
 }
 
+# Presses the default button (Next, Install, Uninstall, Finish) of the installer
+# or of the uninstaller it has opened, if one waits. Gives back its name.
+function PressDefaultButton {
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  $windows = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ClassNameProperty, '#32770')
+  $default = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, '1')
+  foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $windows)) {
+    if ($window.Current.Name -notmatch "^$([regex]::Escape($name))") { continue }
+    try {
+      $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Children, $default)
+      if (-not $button -or -not $button.Current.IsEnabled -or $button.Current.IsOffscreen) { continue }
+      $label = $button.Current.Name
+      $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+      return $label
+    } catch {
+      # The page changed at that moment.
+    }
+  }
+}
+
 function Press([string] $pattern) {
   (WaitForElement $pattern ([System.Windows.Automation.InvokePattern])).Invoke()
 }
@@ -151,6 +173,7 @@ function RunInstaller([string[]] $arguments) {
   Assert ($process.ExitCode -eq 0) "the installer ends well (code $($process.ExitCode))"
 }
 
+$keyIsShown = $false
 try {
   Step 'install, without questions'
   RunInstaller '/S'
@@ -195,10 +218,12 @@ try {
     Step 'unlock Pro with the license key of this build'
     Press '^License\b'
     $field = WaitForElement '^License key$' ([System.Windows.Automation.ValuePattern])
+    $keyIsShown = $true
     $field.SetValue((Get-Content $LicenseKeyFile -Raw).Trim())
     WaitFor 'the button takes the key' { (Find '^Unlock Pro$').Current.IsEnabled } | Out-Null
     Press '^Unlock Pro$'
     WaitForElement '^Purchase number$' | Out-Null
+    $keyIsShown = $false
     Screenshot '2-pro'
   }
 
@@ -260,6 +285,24 @@ try {
   Write-Host 'The log so far:'
   Get-Content $log | ForEach-Object { Write-Host "  $_" }
 
+  Step 'open the installer of a new version by hand, and take what it offers'
+  Set-ItemProperty $uninstallKey DisplayVersion '0.0.1'
+  $installer = Start-Process $Setup -PassThru
+  $pages = @()
+  $deadline = (Get-Date).AddMinutes(3)
+  while (-not $installer.HasExited) {
+    if ((Get-Date) -gt $deadline) { throw "The installer does not end. Pages: $($pages -join ' > ')" }
+    $page = PressDefaultButton
+    if ($page) { $pages += $page }
+    Start-Sleep -Milliseconds 700
+  }
+  Write-Host "  buttons pressed: $($pages -join ' > ')"
+  Assert (($pages -match 'Uninstall').Count -ge 1) 'the old version was uninstalled first'
+  WaitForElement '^Overlays$' | Out-Null
+  Assert ((Get-ItemProperty $uninstallKey).DisplayVersion -eq $entry.DisplayVersion) 'the new version is there'
+  Assert (Test-Path $startMenu) 'the Start menu still has its entry'
+  Assert (HasValue $runKey $name) 'Windows still starts the app at sign-in'
+
   Step 'uninstall while the app runs, keeping the data'
   # As Windows writes it when the user switches the entry in the Task Manager.
   if (-not (Test-Path $approvedKey)) { New-Item $approvedKey -Force | Out-Null }
@@ -284,7 +327,8 @@ try {
 
   Step 'done'
 } catch {
-  Screenshot 'failure'
+  # The pictures can be downloaded by anyone.
+  if (-not $keyIsShown) { Screenshot 'failure' }
   Write-Host "The app's processes: $((AppProcesses | ForEach-Object Id) -join ', ')"
   $window = try { MainWindow } catch { $null }
   if ($window) {

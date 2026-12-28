@@ -12,7 +12,7 @@
 //
 // The steps to a release are in docs/RELEASE.md.
 import { generateKeyPairSync } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -115,7 +115,9 @@ function main([command, ...args]) {
   throw new Error("Use: check | test-build BUILD-NUMBER OUTPUT-FOLDER");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Node resolves links in the second path only. Without this the check would
+// pass without having run in a checkout that is reached through a link.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     main(process.argv.slice(2));
   } catch (error) {

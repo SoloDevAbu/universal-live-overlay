@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { readLicenseKey } from "./license-keys.mjs";
@@ -18,6 +20,21 @@ describe("the check before an installer is made", () => {
       errors: [],
       warnings: [],
     });
+  });
+
+  it.skipIf(process.platform === "win32")("also runs in a checkout reached through a link", () => {
+    const folder = mkdtempSync(join(tmpdir(), "ulo-link-"));
+    try {
+      symlinkSync(join(import.meta.dirname, ".."), join(folder, "checkout"));
+      const script = join(folder, "checkout", "scripts", "release.mjs");
+      const { status, stderr } = spawnSync(process.execPath, [script, "no such command"], {
+        encoding: "utf8",
+      });
+      expect(stderr).toContain("Use: check");
+      expect(status).toBe(1);
+    } finally {
+      rmSync(folder, { recursive: true });
+    }
   });
 
   it("refuses an app that would accept no license key", () => {

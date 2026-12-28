@@ -47,7 +47,7 @@ export function DrawCropLayer({ boxRef, sourceSize, crop, onDraw, onCancel }: Dr
   function drawn(to: Point): Rect | undefined {
     const box = boxRef.current?.getBoundingClientRect();
     if (!drag || !box) return undefined;
-    return cropFromDrag(drag.from, to, pictureArea(box, sourceSize), sourceSize);
+    return cropFromDrag(drag.from, to, pictureArea(box, sourceSize, devicePixelRatio), sourceSize);
   }
 
   const point = (event: PointerEvent): Point => ({ x: event.clientX, y: event.clientY });
@@ -55,7 +55,7 @@ export function DrawCropLayer({ boxRef, sourceSize, crop, onDraw, onCancel }: Dr
   const percent = (part: number, whole: number) => `${(part / whole) * 100}%`;
 
   // The picture's place, in the box's own coordinates.
-  const picture = boxSize && pictureArea({ x: 0, y: 0, ...boxSize }, sourceSize);
+  const picture = boxSize && pictureArea({ x: 0, y: 0, ...boxSize }, sourceSize, devicePixelRatio);
 
   return (
     <div

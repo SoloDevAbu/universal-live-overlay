@@ -13,7 +13,7 @@ One short entry per phase, newest first. Details are in the pull requests.
   accessibility interface: silent install, no C++ runtime needed, the introduction, opening at
   sign-in, unlocking Pro, drawing a region with the real mouse and making it an overlay, closing to
   the tray, the single-instance guard, installing over the running app with the updater's
-  arguments, uninstalling with and without the data. macOS: the image, the architecture, the
+  arguments, installing a new version by hand, uninstalling with and without the data. macOS: the image, the architecture, the
   oldest system, the seal, only system libraries, start, second start, quit, replacing the app.
 - **Guards.** No installer is made while `trusted-keys.txt` holds no key, or with the key of a test
   build (`scripts/release.mjs`, run by Tauri before bundling). The installer refuses Windows older

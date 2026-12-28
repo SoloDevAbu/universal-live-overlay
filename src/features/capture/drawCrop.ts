@@ -17,16 +17,24 @@ const SHORTEST_DRAG = 5;
 /** Space kept free inside the preview box, in CSS pixels. */
 export const PREVIEW_PADDING = 8;
 
+/** The engine's smallest overlay side, in desktop pixels. */
+export const MIN_SIDE = 32;
+
 type Area = Point & Size;
 
-/** Where a picture lies in the preview box, whole and centred, in CSS pixels. */
-export function pictureArea(box: Area, picture: Size): Area {
+/**
+ * Where the preview of a picture lies in its box, whole and centred, in CSS
+ * pixels. A long thin picture (a status bar, a ticker) would be thinner than
+ * the engine's smallest overlay: its short side is stretched to that.
+ * `scale` is how many desktop pixels a CSS pixel has.
+ */
+export function pictureArea(box: Area, picture: Size, scale: number): Area {
   const fit = Math.min(
     (box.width - 2 * PREVIEW_PADDING) / picture.width,
     (box.height - 2 * PREVIEW_PADDING) / picture.height,
   );
-  const width = picture.width * fit;
-  const height = picture.height * fit;
+  const width = Math.max(picture.width * fit, MIN_SIDE / scale);
+  const height = Math.max(picture.height * fit, MIN_SIDE / scale);
   return {
     x: box.x + (box.width - width) / 2,
     y: box.y + (box.height - height) / 2,
