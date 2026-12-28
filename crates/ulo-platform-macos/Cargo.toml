@@ -38,6 +38,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSCursor",
     "NSEvent",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSPanel",
     "NSResponder",
     "NSRunningApplication",
@@ -47,6 +48,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWindow",
     "NSWorkspace",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "objc2-quartz-core",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
@@ -67,6 +69,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGDirectDisplay",
     "CGDisplayConfiguration",
     "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
     "CGGeometry",
     "CGImage",
     "CGWindow",

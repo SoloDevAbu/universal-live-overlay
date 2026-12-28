@@ -7,12 +7,14 @@
 //!
 //! `run` performs this platform's scenarios and prints the report as JSON.
 //! `--check` then compares it with the committed baseline and exits with a
-//! failure on a regression. `--update` records the run as the new baseline.
+//! failure on a regression. When something is worse, the whole run is
+//! repeated up to twice in a process of its own, because hosted machines
+//! stall now and then: a scenario that is worse every time is a regression. `--update` records the run as the new baseline.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ulo_bench::baseline::{compare, has_failure, record};
+use ulo_bench::baseline::{Finding, compare, failing_every_time, has_failure, record};
 use ulo_bench::report::Report;
 
 #[cfg(target_os = "macos")]
@@ -126,7 +128,7 @@ fn run(args: &RunArgs) -> Result<bool, String> {
         return Ok(true);
     }
     match baseline {
-        Some(baseline) => Ok(check(&baseline, &report)),
+        Some(baseline) => check_repeatedly(&baseline, &report),
         // A platform with no scenarios yet has nothing to protect.
         None if report.scenarios.is_empty() => {
             eprintln!("no scenarios and no baseline for {}", platform::PLATFORM);
@@ -139,7 +141,51 @@ fn run(args: &RunArgs) -> Result<bool, String> {
     }
 }
 
-fn check(baseline: &Report, report: &Report) -> bool {
+/// Runs made in all before something that got worse counts as a regression.
+const ATTEMPTS: usize = 3;
+
+/// Checks `report`, and while a scenario has failed in every run so far,
+/// runs the benchmarks again.
+fn check_repeatedly(baseline: &Report, report: &Report) -> Result<bool, String> {
+    let mut runs = vec![findings(baseline, report)];
+    while !failing_every_time(&runs).is_empty() && runs.len() < ATTEMPTS {
+        eprintln!(
+            "worse than the baseline: measuring again (run {} of {ATTEMPTS})",
+            runs.len() + 1
+        );
+        runs.push(findings(baseline, &run_in_new_process()?));
+    }
+    let still = failing_every_time(&runs);
+    if !still.is_empty() {
+        eprintln!("worse in each of {} runs:", runs.len());
+        for finding in &still {
+            eprintln!("{finding}");
+        }
+    }
+    Ok(verdict(!still.is_empty()))
+}
+
+/// A fresh process, so that memory the first run left behind is not counted
+/// against the next.
+fn run_in_new_process() -> Result<Report, String> {
+    let program = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    let out = std::env::temp_dir().join(format!("ulo-bench-{}.json", std::process::id()));
+    let status = std::process::Command::new(program)
+        .arg("run")
+        .arg("--out")
+        .arg(&out)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("cannot run the benchmarks again: {e}"))?;
+    if !status.success() {
+        return Err(format!("running the benchmarks again failed: {status}"));
+    }
+    let report = read_report(&out);
+    let _ = std::fs::remove_file(&out);
+    report
+}
+
+fn findings(baseline: &Report, report: &Report) -> Vec<Finding> {
     let findings = compare(baseline, report);
     for finding in &findings {
         eprintln!("{finding}");
@@ -147,7 +193,14 @@ fn check(baseline: &Report, report: &Report) -> bool {
     for note in &report.notes {
         eprintln!("note  {note}");
     }
-    let failed = has_failure(&findings);
+    findings
+}
+
+fn check(baseline: &Report, report: &Report) -> bool {
+    verdict(has_failure(&findings(baseline, report)))
+}
+
+fn verdict(failed: bool) -> bool {
     eprintln!(
         "{}",
         if failed {

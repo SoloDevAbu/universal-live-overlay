@@ -9,11 +9,13 @@
 
 pub mod backend;
 pub mod capture;
+mod compare;
 pub mod diagnostics;
 mod error;
 mod event;
 pub mod frame;
 pub mod gpu;
+mod input;
 pub mod keyboard;
 pub mod metrics;
 pub mod overlay;

@@ -23,14 +23,15 @@
 use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use objc2_core_foundation::{CFDictionary, CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsOnline, CGDisplayMode,
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGGetActiveDisplayList,
     CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGWindowBounds, kCGWindowName,
+    CGWindowListOption, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
+    kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID, kCGWindowSharingState,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use ulo_core::desktop::{DesktopLayout, LogicalDisplay, LogicalRect};
 use ulo_core::engine::SensitiveText;
 use ulo_core::{Rect, Size};
@@ -52,7 +53,7 @@ impl PointRect {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
     }
 
-    fn contains(self, (x, y): (f64, f64)) -> bool {
+    pub(crate) fn contains(self, (x, y): (f64, f64)) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
     }
 
@@ -422,37 +423,122 @@ pub(crate) fn display_is_connected(id: u32) -> bool {
 /// Where a window is right now, in global points. `None` when the window no
 /// longer exists. Needs no permission.
 pub(crate) fn window_bounds(id: u32) -> Option<PointRect> {
-    window_now(id).map(|(bounds, _)| bounds)
+    window_record(id).map(|window| window.bounds)
+}
+
+/// What the window server tells about a window without any permission. Its
+/// title is not among it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowRecord {
+    pub id: u32,
+    /// The process the window belongs to.
+    pub process: i32,
+    /// 0 for an ordinary window; panels, menus, the Dock and the menu bar
+    /// are above, the desktop is below.
+    pub layer: i64,
+    pub on_screen: bool,
+    /// Whether the window lets other applications see its content.
+    pub shared: bool,
+    /// Whether the window is not fully transparent.
+    pub visible: bool,
+    /// In global points.
+    pub bounds: PointRect,
+}
+
+/// The window `id` right now. `None` when it no longer exists.
+pub(crate) fn window_record(id: u32) -> Option<WindowRecord> {
+    read_windows(CGWindowListOption::OptionIncludingWindow, id, read_window)
+        .into_iter()
+        .find(|window| window.id == id)
+}
+
+/// The windows on the screen, front to back.
+pub(crate) fn windows_on_screen() -> Vec<WindowRecord> {
+    read_windows(CGWindowListOption::OptionOnScreenOnly, 0, read_window)
 }
 
 /// Where a window is right now, and its title. The title is missing when the
 /// window has none or the screen may not be recorded.
 pub(crate) fn window_now(id: u32) -> Option<(PointRect, Option<SensitiveText>)> {
-    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
+    read_windows(CGWindowListOption::OptionIncludingWindow, id, |window| {
+        let record = read_window(window).filter(|window| window.id == id)?;
+        // SAFETY: an immutable CFString constant exported by CoreGraphics.
+        let title = window
+            .objectForKey(bridged(unsafe { kCGWindowName }))
+            .and_then(|name| name.downcast::<NSString>().ok())
+            .map(|name| name.to_string())
+            .filter(|name| !name.is_empty())
+            .map(SensitiveText::from);
+        Some((record.bounds, title))
+    })
+    .pop()
+}
+
+fn read_windows<T>(
+    option: CGWindowListOption,
+    relative_to: u32,
+    read: impl Fn(&NSDictionary) -> Option<T>,
+) -> Vec<T> {
+    let Some(list) = CGWindowListCopyWindowInfo(option, relative_to) else {
+        return Vec::new();
+    };
     // SAFETY: CFArray is toll-free bridged to NSArray, and the reference does
     // not outlive `list`.
     let list: &NSArray = unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
-    let window = list.firstObject()?.downcast::<NSDictionary>().ok()?;
-    // SAFETY: an immutable CFString constant exported by CoreGraphics;
-    // CFString is toll-free bridged to NSString.
-    let key: &NSString = unsafe { &*std::ptr::from_ref(kCGWindowBounds).cast() };
-    let bounds = window.objectForKey(key)?.downcast::<NSDictionary>().ok()?;
+    list.iter()
+        .filter_map(|window| window.downcast::<NSDictionary>().ok())
+        .filter_map(|window| read(&window))
+        .collect()
+}
+
+fn read_window(window: &NSDictionary) -> Option<WindowRecord> {
+    let number = |key: &CFString| {
+        window
+            .objectForKey(bridged(key))?
+            .downcast::<NSNumber>()
+            .ok()
+    };
+    // SAFETY: immutable CFString constants exported by CoreGraphics.
+    let (id, process, layer, on_screen, sharing, alpha, bounds) = unsafe {
+        (
+            kCGWindowNumber,
+            kCGWindowOwnerPID,
+            kCGWindowLayer,
+            kCGWindowIsOnscreen,
+            kCGWindowSharingState,
+            kCGWindowAlpha,
+            kCGWindowBounds,
+        )
+    };
+    let bounds = window
+        .objectForKey(bridged(bounds))?
+        .downcast::<NSDictionary>()
+        .ok()?;
     // SAFETY: NSDictionary is toll-free bridged to CFDictionary, and the
     // reference does not outlive `bounds`.
     let bounds: &CFDictionary = unsafe { &*std::ptr::from_ref(&*bounds).cast() };
     let mut rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
     // SAFETY: the dictionary is the rectangle representation CoreGraphics
     // itself produced, and `rect` is a valid place for the result.
-    let parsed = unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut rect) };
-    // SAFETY: as for `kCGWindowBounds`.
-    let key: &NSString = unsafe { &*std::ptr::from_ref(kCGWindowName).cast() };
-    let title = window
-        .objectForKey(key)
-        .and_then(|name| name.downcast::<NSString>().ok())
-        .map(|name| name.to_string())
-        .filter(|name| !name.is_empty())
-        .map(SensitiveText::from);
-    parsed.then(|| (PointRect::from(rect), title))
+    if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut rect) } {
+        return None;
+    }
+    Some(WindowRecord {
+        id: number(id)?.unsignedIntValue(),
+        process: number(process)?.intValue(),
+        layer: number(layer).map_or(0, |layer| layer.longLongValue()),
+        // Left out by the system when it is false.
+        on_screen: number(on_screen).is_some_and(|on_screen| on_screen.boolValue()),
+        shared: number(sharing).is_none_or(|sharing| sharing.intValue() != 0),
+        visible: number(alpha).is_none_or(|alpha| alpha.doubleValue() > 0.0),
+        bounds: PointRect::from(rect),
+    })
+}
+
+fn bridged(key: &CFString) -> &NSString {
+    // SAFETY: CFString is toll-free bridged to NSString, and the result
+    // lives no longer than the original.
+    unsafe { &*std::ptr::from_ref(key).cast() }
 }
 
 #[cfg(test)]

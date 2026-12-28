@@ -93,6 +93,7 @@
 //! top-left corner.
 
 mod backend;
+mod echo;
 pub mod fake;
 mod lifecycle;
 mod matching;
@@ -110,6 +111,7 @@ pub use backend::{
     OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionKey, SessionTuning,
     SurfaceSpec,
 };
+pub use echo::EchoWatch;
 pub use lifecycle::{Lifecycle, LifecycleError, OverlayState};
 pub use matching::{Likeness, SourceCandidate};
 pub use overlay::{
