@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine::backend::{BackendError, CaptureBackend, SessionEndReason};
 use crate::engine::lifecycle::Lifecycle;
-use crate::engine::matching::{Search, SourceCandidate};
+use crate::engine::matching::{Search, SourceCandidate, holds};
 use crate::engine::overlay::{OverlayConfig, OverlayId, OverlayInfo, OverlayPatch, OverlaySource};
 use crate::engine::runtime::{Engine, EngineError, Entry};
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
@@ -68,6 +68,18 @@ impl Recovery {
             .is_some_and(|since| since.elapsed() < enough);
         self.failures = if failed { self.failures + 1 } else { 0 };
     }
+}
+
+/// Whether showing `crop` of a source shows only what was chosen. Of a
+/// monitor with a lower resolution the rest of the area will do. A window
+/// that is too small may only be minimized, so it has to hold all of it.
+fn keeps_crop(source: &SourceInfo, crop: Option<Rect>) -> bool {
+    let Some(area) = crop.filter(|_| source.target().is_monitor()) else {
+        return holds(source, crop);
+    };
+    let size = source.size();
+    area.clamped_to(Rect::new(0, 0, size.width, size.height))
+        .is_some()
 }
 
 impl<S> Entry<S> {
@@ -175,6 +187,10 @@ impl<B: CaptureBackend> Engine<B> {
         for id in ids {
             let entry = self.overlays.get(id).ok_or(EngineError::NotFound(*id))?;
             let mut config = entry.config.clone();
+            // An overlay moved aside while its monitor is away belongs there.
+            if let Some(home) = entry.recovery.home {
+                config.frame = home;
+            }
             // A lost source keeps the description it had.
             if entry.session.is_some() {
                 let target = config.source.target;
@@ -253,6 +269,7 @@ impl<B: CaptureBackend> Engine<B> {
                         && entry.lost.is_some()
                         && !entry.lifecycle.is_frozen()
                         && entry.config.source == lost
+                        && keeps_crop(&source, entry.config.crop)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -365,7 +382,8 @@ impl<B: CaptureBackend> Engine<B> {
             let now = OverlaySource::from(&found);
             let same = !source.stable_key.reveal().is_empty()
                 && now.stable_key == source.stable_key
-                && (!entry.config.sensitive || now.label == source.label);
+                && (!entry.config.sensitive || now.label == source.label)
+                && keeps_crop(&found, entry.config.crop);
             if same {
                 return Some(found);
             }
@@ -381,7 +399,8 @@ impl<B: CaptureBackend> Engine<B> {
     }
 
     /// Connects a lost overlay to `source`, which stands for the source it
-    /// had: the part of it that was shown is shown again.
+    /// had: the part of it that was shown is shown again. A window too small
+    /// for that part, which only the user can have picked, is shown whole.
     fn connect_to(
         &mut self,
         id: OverlayId,
@@ -390,10 +409,14 @@ impl<B: CaptureBackend> Engine<B> {
         let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
         let frozen = entry.lifecycle.is_frozen();
         let mut config = entry.config.clone();
+        let is_monitor = config.source.target.is_monitor();
         let target = source.target();
-        if config.source.target.is_monitor() == target.is_monitor() {
-            // Under its new id it is the same source, so the crop stays.
-            config.source.target = target;
+        // Under its new id it is the same source, so the crop stays. It is
+        // not limited to a smaller window: that would be another part than
+        // the one chosen.
+        config.source.target = target;
+        if !keeps_crop(source, config.crop) || is_monitor != target.is_monitor() {
+            config.crop = None;
         }
         let config = config.patched(&OverlayPatch::default(), Some(source), Some(source.size()))?;
         self.commit(id, config, frozen, true)
@@ -413,28 +436,27 @@ impl<B: CaptureBackend> Engine<B> {
         target: CaptureTarget,
         reason: SessionEndReason,
     ) {
-        let window_closed = reason == SessionEndReason::SourceClosed && !target.is_monitor();
-        let sources =
-            (window_closed && !overlays.is_empty()).then(|| self.backend.list_sources().ok());
+        if overlays.is_empty() {
+            return;
+        }
+        // Whatever ended the capture: a source that is still there now can
+        // go away before the overlay is connected again.
+        let sources = self.backend.list_sources().ok();
         for id in overlays {
             let Some(entry) = self.overlays.get_mut(id) else {
                 continue;
             };
             let recovery = &mut entry.recovery;
             recovery.ended(reason);
-            let Some(sources) = &sources else {
-                continue;
-            };
             let source = &mut entry.config.source;
-            let Some(sources) = sources else {
+            let Some(sources) = &sources else {
                 // There may have been a double, and nobody can tell any more.
                 source.ambiguous = true;
                 continue;
             };
             source.ambiguous |= source.has_double_in(sources);
             recovery.others = sources
-                .windows
-                .iter()
+                .all_windows()
                 .map(|window| CaptureTarget::window(window.id))
                 .filter(|other| *other != target)
                 .collect();

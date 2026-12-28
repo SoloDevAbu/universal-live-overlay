@@ -135,9 +135,21 @@ pub struct SourceList {
     pub monitors: Vec<MonitorInfo>,
     /// Topmost first.
     pub windows: Vec<WindowInfo>,
+    /// Windows that exist and are not offered, because the system keeps them
+    /// out of sight: on another virtual desktop, for example. They only
+    /// count when a lost window is looked for, where one that looks the same
+    /// is a reason for doubt wherever it is.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub out_of_sight: Vec<WindowInfo>,
 }
 
 impl SourceList {
+    /// Every window there is, offered or not.
+    pub(crate) fn all_windows(&self) -> impl Iterator<Item = &WindowInfo> {
+        self.windows.iter().chain(&self.out_of_sight)
+    }
+
     /// The listed source with this target, if any.
     pub fn find(&self, target: CaptureTarget) -> Option<SourceInfo> {
         match target {
@@ -225,6 +237,7 @@ mod tests {
                 primary: true,
             }],
             windows: Vec::new(),
+            ..SourceList::default()
         };
         let found = list.find(CaptureTarget::monitor(1)).expect("monitor");
         assert_eq!(found.size(), Size::new(1920, 1080));

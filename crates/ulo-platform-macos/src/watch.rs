@@ -2,6 +2,7 @@
 
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -17,6 +18,15 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName}
 /// How long after the system's word the change is acted on: the window
 /// server first moves windows around itself.
 const SETTLE: Duration = Duration::from_millis(500);
+
+/// Changes that were announced and not acted on yet.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the displays have just changed. Where the windows are now is then
+/// the system's doing, and they are about to be put back.
+pub(crate) fn desktop_is_settling() -> bool {
+    PENDING.load(Ordering::Relaxed) > 0
+}
 
 type Observer = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 
@@ -51,12 +61,16 @@ impl DesktopWatch {
             let block = RcBlock::new(move |_: NonNull<NSNotification>| {
                 let changed = changed.clone();
                 let act = move || {
+                    PENDING.fetch_sub(1, Ordering::Relaxed);
                     if let Some(mtm) = MainThreadMarker::new() {
                         changed(mtm);
                     }
                 };
+                PENDING.fetch_add(1, Ordering::Relaxed);
                 let when = DispatchTime::try_from(SETTLE).unwrap_or(DispatchTime::NOW);
-                let _ = DispatchQueue::main().after(when, act);
+                if DispatchQueue::main().after(when, act).is_err() {
+                    PENDING.fetch_sub(1, Ordering::Relaxed);
+                }
             });
             // SAFETY: the block may run on any thread: what it holds is
             // `Send` and `Sync`, and it only queues work for the main thread.

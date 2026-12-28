@@ -260,6 +260,7 @@ pub fn sample_sources() -> SourceList {
                 Rect::new(2100, 200, 800, 500),
             ),
         ],
+        ..SourceList::default()
     }
 }
 

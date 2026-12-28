@@ -355,7 +355,7 @@ fn monitor_info(
         name: name
             .cloned()
             .unwrap_or_else(|| format!("Display {}", index + 1)),
-        stable_key: display.stable_key(),
+        stable_key: desktop.identifying_key(display),
         bounds: desktop.pixel_bounds(display.id).unwrap_or_default(),
         scale_percent: display.scale_percent(),
         primary: display.primary,
@@ -729,7 +729,12 @@ impl CaptureBackend for MacBackend {
                 .iter()
                 .map(|window| window_info(window, &desktop))
                 .collect();
-            Ok(SourceList { monitors, windows })
+            // Windows on other Spaces are in the list like all others.
+            Ok(SourceList {
+                monitors,
+                windows,
+                ..SourceList::default()
+            })
         })
     }
 

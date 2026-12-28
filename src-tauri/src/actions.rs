@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ulo_core::engine::{OverlayId, OverlayInfo, OverlayPatch};
+use ulo_core::engine::{OverlayId, OverlayInfo, OverlayPatch, SessionEndReason};
 use ulo_core::ipc::CAPTURE_SCREEN_PATH;
 use ulo_core::shortcuts::{Accelerator, ShortcutAction};
 use ulo_core::{Point, Rect};
@@ -279,14 +279,15 @@ impl Actions {
 
     fn toggle_all(&mut self) {
         let overlays = self.host.overlays();
-        // What is on the screen: privacy mode takes a sensitive overlay
-        // off it without changing the user's own choice.
-        let visible: Vec<OverlayId> = overlays
-            .iter()
-            .filter(|overlay| overlay.config.visible && !overlay.hidden_by_privacy_mode)
-            .map(|overlay| overlay.id)
-            .collect();
-        if !visible.is_empty() {
+        if overlays.iter().any(is_on_screen) {
+            // With them go the ones that wait for their source, or they
+            // would turn up while everything is hidden. Privacy mode takes
+            // a sensitive overlay off the screen by itself.
+            let visible: Vec<OverlayId> = overlays
+                .iter()
+                .filter(|overlay| overlay.config.visible && !overlay.hidden_by_privacy_mode)
+                .map(|overlay| overlay.id)
+                .collect();
             self.host.set_visible(&visible, false);
             self.remember_hidden(visible);
             return;
@@ -317,21 +318,26 @@ impl Actions {
         }
     }
 
-    /// The overlay on the screen that the pointer is over (not one that
-    /// privacy mode has hidden). Where several overlap, the newest one,
+    /// The overlay on the screen that the pointer is over. Where several overlap, the newest one,
     /// which is the one most likely on top.
     fn overlay_under(&self, pointer: Option<&Pointer>) -> Option<OverlayInfo> {
         let pointer = pointer?;
         self.host
             .overlays()
             .into_iter()
-            .filter(|overlay| {
-                overlay.config.visible
-                    && !overlay.hidden_by_privacy_mode
-                    && pointer.is_over(overlay.config.frame)
-            })
+            .filter(|overlay| is_on_screen(overlay) && pointer.is_over(overlay.config.frame))
             .max_by_key(|overlay| overlay.id)
     }
+}
+
+/// Whether the user can see the overlay, or could if nothing covered it.
+/// Privacy mode takes a sensitive one off the screen without changing the
+/// user's own choice, and one opened from a layout is not on it before its
+/// source has been found.
+fn is_on_screen(overlay: &OverlayInfo) -> bool {
+    overlay.config.visible
+        && !overlay.hidden_by_privacy_mode
+        && overlay.lost_reason != Some(SessionEndReason::NotRestored)
 }
 
 #[cfg(test)]
@@ -655,6 +661,41 @@ mod tests {
         assert_eq!(rig.visible(), [private]);
         rig.run(ShortcutAction::ToggleAll, None);
         assert_eq!(rig.visible(), [below, private]);
+    }
+
+    #[test]
+    fn an_overlay_that_waits_for_its_source_is_not_acted_on_as_if_it_were_there() {
+        let rig = Rig::new();
+        let frame = Rect::new(100, 100, 400, 300);
+        let shown = rig.overlay(CaptureTarget::monitor(1), frame, false);
+        let mut missing = rig.host.describe_for_saving(&[shown]).expect("describe");
+        missing[0].source.stable_key = "gone".into();
+        let opened = rig.host.restore(missing, false).expect("restore");
+        let waiting = opened[0].as_ref().expect("opened").id;
+
+        // The newest one there, but not on the screen.
+        rig.run(
+            ShortcutAction::ToggleClickThrough,
+            Some(Point { x: 200, y: 200 }),
+        );
+        let through = |id: OverlayId| {
+            let overlays = rig.host.overlays();
+            let overlay = overlays.iter().find(|overlay| overlay.id == id);
+            overlay.expect("overlay").config.click_through
+        };
+        assert!(through(shown));
+        assert!(!through(waiting));
+
+        // It is hidden with the others, or it would turn up on its own.
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), []);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), [shown, waiting]);
+
+        // Alone, there is nothing on the screen to hide.
+        rig.host.set_visible(&[shown], false);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert!(rig.visible().contains(&shown));
     }
 
     #[test]

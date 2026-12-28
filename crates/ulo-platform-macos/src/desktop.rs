@@ -258,6 +258,18 @@ impl Desktop {
         })
     }
 
+    /// The display's own key, or nothing while a second display has the same
+    /// one: two of a model without serial numbers cannot be told apart, and
+    /// the one that comes back first must not pass for the other.
+    pub(crate) fn identifying_key(&self, display: &Display) -> String {
+        let key = display.stable_key();
+        let double = self
+            .displays
+            .iter()
+            .any(|other| other.id != display.id && other.stable_key() == key);
+        if double { String::new() } else { key }
+    }
+
     pub(crate) fn displays(&self) -> &[Display] {
         &self.displays
     }
@@ -568,6 +580,24 @@ mod tests {
     fn a_display_without_hardware_numbers_has_no_stable_key() {
         let desktop = Desktop::from_point_rects(&[(1, points(0.0, 0.0, 100.0, 100.0), 1.0)]);
         assert_eq!(desktop.display(1).expect("display").stable_key(), "");
+    }
+
+    #[test]
+    fn displays_that_cannot_be_told_apart_have_no_identifying_key() {
+        let mut desktop = Desktop::from_point_rects(&[
+            (1, points(0.0, 0.0, 100.0, 100.0), 1.0),
+            (2, points(100.0, 0.0, 100.0, 100.0), 1.0),
+            (3, points(200.0, 0.0, 100.0, 100.0), 1.0),
+        ]);
+        for display in &mut desktop.displays {
+            (display.vendor, display.model) = (7, if display.id == 3 { 9 } else { 8 });
+        }
+        let keys: Vec<String> = desktop
+            .displays()
+            .iter()
+            .map(|display| desktop.identifying_key(display))
+            .collect();
+        assert_eq!(keys, ["", "", "7-9-0"]);
     }
 
     #[test]

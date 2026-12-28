@@ -36,6 +36,7 @@ use ulo_core::{Point, Rect};
 use crate::desktop::{Desktop, PointRect};
 use crate::hub::lock;
 use crate::overlay::place_window;
+use crate::watch::desktop_is_settling;
 
 /// How long the arrangement of the displays is trusted while the pointer
 /// only hovers. A drag reads it afresh when it begins.
@@ -395,6 +396,10 @@ impl OverlayView {
                 .map(|window| window.convertPointToScreen(event.locationInWindow())),
             PointerAction::Move | PointerAction::Leave => None,
         };
+        // The window is not where it belongs, so there is nothing to grab.
+        if action == PointerAction::Down && desktop_is_settling() {
+            return;
+        }
         let Some(at) = self.pointer(happened_at) else {
             return;
         };
@@ -441,6 +446,7 @@ impl OverlayView {
         });
         if let Some(real) = real
             && displaced(real, hands.placed)
+            && !desktop_is_settling()
         {
             hands.placed = real;
             if let Some(binding) = &hands.binding {

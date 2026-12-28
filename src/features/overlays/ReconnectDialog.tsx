@@ -81,6 +81,9 @@ export function ReconnectDialog({ overlay, onClose }: ReconnectDialogProps) {
         <>
           "{config.name}" showed {sourceText(config)}. It was not found beyond doubt, so please
           choose what it should show.
+          {config.crop && isWindow
+            ? " A window too small for the part it showed is shown whole."
+            : null}
         </>
       }
       footer={

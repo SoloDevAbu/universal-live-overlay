@@ -172,6 +172,127 @@ fn a_window_that_had_a_double_when_it_closed_is_left_to_the_user() {
 }
 
 #[test]
+fn a_double_out_of_sight_counts_too() {
+    // The same document is open a second time on another virtual desktop.
+    let elsewhere = |windows: Vec<WindowInfo>| SourceList {
+        out_of_sight: vec![window(202, "Sample video")],
+        ..with_player_windows(windows)
+    };
+    let (mut engine, fake) = setup();
+    fake.set_sources(elsewhere(vec![window(101, "Sample video")]));
+    let overlay = create(&mut engine, WINDOW);
+    let layout = saved(&mut engine, &[overlay.id]);
+    assert!(layout[0].source.ambiguous);
+
+    fake.set_sources(elsewhere(vec![]));
+    end(&mut engine, &fake, WINDOW, SessionEndReason::SourceClosed);
+    assert!(info(&engine, overlay.id).config.source.ambiguous);
+    // The user goes to that desktop, and the double is the only one there.
+    fake.set_sources(with_player_windows([window(202, "Sample video")]));
+    assert!(!engine.recover());
+
+    // Out of sight, the right one is not taken either, but it is waited for.
+    let mut engine = {
+        let mut source = layout[0].clone();
+        source.source.ambiguous = false;
+        let (engine, fake_two, opened) = restore(vec![source], elsewhere(vec![]));
+        assert_eq!(opened[0].state, OverlayState::SourceLost);
+        fake_two.set_sources(with_player_windows([window(202, "Sample video")]));
+        engine
+    };
+    assert!(engine.recover());
+}
+
+#[test]
+fn a_monitor_with_a_twin_is_left_to_the_user() {
+    let (mut engine, fake) = setup();
+    let mut twins = sample_sources();
+    twins.monitors[1].stable_key = twins.monitors[0].stable_key.clone();
+    fake.set_sources(twins.clone());
+    let overlay = create(&mut engine, MONITOR);
+    twins.monitors.remove(0);
+    fake.set_sources(twins);
+    end(&mut engine, &fake, MONITOR, SessionEndReason::SourceClosed);
+
+    assert!(!engine.recover(), "the twin shows something else");
+    assert_eq!(info(&engine, overlay.id).state, OverlayState::SourceLost);
+}
+
+#[test]
+fn a_window_that_closes_after_its_capture_died_is_not_mistaken_for_its_double() {
+    let (mut engine, fake) = setup();
+    let double = window(202, "Sample video");
+    fake.set_sources(with_player_windows([
+        window(101, "Sample video"),
+        double.clone(),
+    ]));
+    let overlay = create(&mut engine, WINDOW);
+    end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
+    fake.set_sources(with_player_windows([double]));
+
+    assert!(!engine.recover());
+    assert_eq!(engine.reconnect_overlay(overlay.id), Err(NOT_FOUND));
+}
+
+#[test]
+fn a_part_of_a_window_never_comes_back_as_all_of_it() {
+    let (mut engine, fake) = setup();
+    let clock = Rect::new(1100, 600, 100, 40);
+    let region = |crop| CreateOverlay {
+        crop: Some(crop),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let picture = Rect::new(0, 0, 100, 20);
+    let a = engine.create_overlay(&region(clock)).expect("create");
+    let b = engine.create_overlay(&region(picture)).expect("create");
+    end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
+
+    // While it is minimized the system reports a small rectangle for it.
+    let mut minimized = window(101, "Sample video");
+    minimized.minimized = true;
+    minimized.bounds = Rect::new(-32000, -32000, 160, 28);
+    fake.set_sources(with_player_windows([minimized]));
+    assert!(engine.recover(), "the other overlay's part is there");
+    assert_eq!(info(&engine, b.id).config.crop, Some(picture));
+    let waiting = info(&engine, a.id);
+    assert_eq!(waiting.state, OverlayState::SourceLost);
+    assert_eq!(waiting.config.crop, Some(clock));
+
+    fake.set_sources(with_player_windows([window(101, "Sample video")]));
+    assert!(engine.recover());
+    let back = info(&engine, a.id);
+    assert_eq!(back.state, OverlayState::Live);
+    assert_eq!(back.config.crop, Some(clock));
+}
+
+#[test]
+fn a_choice_for_one_overlay_does_not_uncover_a_window_in_another() {
+    let (mut engine, fake) = setup();
+    let whole = create(&mut engine, WINDOW);
+    let clock = engine
+        .create_overlay(&CreateOverlay {
+            crop: Some(Rect::new(1100, 600, 100, 40)),
+            ..CreateOverlay::of(WINDOW)
+        })
+        .expect("create");
+    close_window(&mut engine, &fake, vec![]);
+    let mut small = window(900, "Something else");
+    small.bounds = Rect::new(0, 0, 640, 360);
+    fake.set_sources(with_player_windows([small]));
+
+    let target = CaptureTarget::window(900);
+    engine
+        .reconnect_overlay_to(whole.id, target)
+        .expect("choose");
+    assert_eq!(info(&engine, clock.id).state, OverlayState::SourceLost);
+    // Asked for this overlay itself, the window is shown whole.
+    let back = engine
+        .reconnect_overlay_to(clock.id, target)
+        .expect("choose");
+    assert_eq!(back.config.crop, None);
+}
+
+#[test]
 fn a_loss_nobody_could_look_at_counts_as_doubtful() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);
@@ -643,6 +764,18 @@ fn an_overlay_follows_its_monitor_away_and_back() {
         &fake,
         &[(1, LEFT), (2, RIGHT)]
     ));
+}
+
+#[test]
+fn a_layout_saved_while_a_monitor_is_away_keeps_the_places_on_it() {
+    let (mut engine, fake, overlay) = on_the_right();
+    desktop_becomes(&mut engine, &fake, &[(1, LEFT)]);
+    let moved = info(&engine, overlay.id).config.frame;
+    assert_ne!(moved, overlay.config.frame);
+
+    let layout = saved(&mut engine, &[overlay.id]);
+    assert_eq!(layout[0].frame, overlay.config.frame);
+    assert_eq!(info(&engine, overlay.id).config.frame, moved);
 }
 
 #[test]

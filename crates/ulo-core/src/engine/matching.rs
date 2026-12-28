@@ -89,11 +89,12 @@ impl OverlaySource {
             SourceInfo::Monitor(first.clone())
         } else {
             // Doubles are looked for among all windows, the excluded ones
-            // too: a window that looks the same and is known to be another
+            // and those out of sight too: a window that looks the same and is known to be another
             // one is what makes a third that looks the same doubtful.
-            let mut same = sources.windows.iter().filter(|w| self.is_window(w));
+            let mut same = sources.all_windows().filter(|w| self.is_window(w));
             let first = same.next()?;
-            if same.next().is_some() {
+            let offered = sources.windows.iter().any(|w| w.id == first.id);
+            if same.next().is_some() || !offered {
                 return None;
             }
             if search.sensitive && first.title != self.label {
@@ -115,8 +116,7 @@ impl OverlaySource {
                 .any(|m| CaptureTarget::monitor(m.id) != self.target && self.is_monitor(m))
         } else {
             sources
-                .windows
-                .iter()
+                .all_windows()
                 .any(|w| CaptureTarget::window(w.id) != self.target && self.is_window(w))
         }
     }
@@ -200,7 +200,7 @@ impl OverlaySource {
 const SIMILAR_PERCENT: u32 = 50;
 
 /// Whether the shown part lies inside the source as it is now.
-fn holds(source: &SourceInfo, crop: Option<Rect>) -> bool {
+pub(crate) fn holds(source: &SourceInfo, crop: Option<Rect>) -> bool {
     let size = source.size();
     let bounds = Rect::new(0, 0, size.width, size.height);
     crop.is_none_or(|crop| crop.clamped_to(bounds) == Some(crop))
@@ -298,6 +298,7 @@ mod tests {
         SourceList {
             monitors: Vec::new(),
             windows: windows.into_iter().collect(),
+            ..SourceList::default()
         }
     }
 
@@ -467,6 +468,7 @@ mod tests {
         let list = |monitors: Vec<MonitorInfo>| SourceList {
             monitors,
             windows: Vec::new(),
+            ..SourceList::default()
         };
         // It came back second, under another name.
         let moved = list(vec![
@@ -536,6 +538,7 @@ mod tests {
                 monitor(3, "Display 2", "a"),
             ],
             windows: vec![window(9, "Display 1", CHROME)],
+            ..SourceList::default()
         };
         let ranked: Vec<Likeness> = source
             .candidates(&list)

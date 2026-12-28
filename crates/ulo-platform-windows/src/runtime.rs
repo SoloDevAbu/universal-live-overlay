@@ -57,8 +57,9 @@ use crate::sources;
 use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
 use crate::time::QpcTime;
 use crate::window::{
-    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, drag_keys,
-    show_cursor_for, take_desktop_change, take_pointer_events, use_physical_pixels_on_this_thread,
+    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, desktop_change_waits,
+    drag_keys, show_cursor_for, take_desktop_change, take_pointer_events,
+    use_physical_pixels_on_this_thread,
 };
 
 /// Work for the overlay thread.
@@ -1505,6 +1506,12 @@ impl Runtime {
         self.events.send(BackendEvent::DesktopChanged);
     }
 
+    /// The monitors have just changed: where the windows are now is the
+    /// system's doing, and they are about to be put back.
+    fn desktop_is_settling(&self) -> bool {
+        self.desktop_due.is_some() || desktop_change_waits()
+    }
+
     // ---- The user's hands -----------------------------------------------
 
     /// Acts on what the pointer did on the overlay windows.
@@ -1550,6 +1557,10 @@ impl Runtime {
     }
 
     fn pointer_down(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
+        // The window is not where it belongs, so there is nothing to grab.
+        if self.desktop_is_settling() {
+            return;
+        }
         let others: Vec<Rect> = self
             .surfaces
             .iter()
@@ -1599,6 +1610,7 @@ impl Runtime {
             .surfaces
             .get(&key)
             .is_some_and(|state| self.excluded(&state.spec));
+        let settling = self.desktop_is_settling();
         let gpu = self.gpu.as_ref();
         let Some(state) = self.surfaces.get_mut(&key) else {
             return;
@@ -1611,7 +1623,7 @@ impl Runtime {
             return;
         }
         let Some(drag) = state.drag.as_ref() else {
-            let displaced = settle_place(state, &self.events);
+            let displaced = !settling && settle_place(state, &self.events);
             let local = local_point(state.placed, at);
             let scale = scale_of(&state.native.window);
             let controls = controls_layout(state, scale);

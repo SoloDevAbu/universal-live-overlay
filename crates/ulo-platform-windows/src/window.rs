@@ -87,6 +87,11 @@ pub(crate) fn take_desktop_change() -> bool {
     DESKTOP_CHANGED.take()
 }
 
+/// Whether [`take_desktop_change`] would say yes.
+pub(crate) fn desktop_change_waits() -> bool {
+    DESKTOP_CHANGED.get()
+}
+
 /// Takes what the pointer did on this thread's overlay windows since the
 /// last call, oldest first.
 pub(crate) fn take_pointer_events() -> Vec<PointerEvent> {

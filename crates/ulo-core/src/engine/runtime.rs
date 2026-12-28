@@ -264,7 +264,11 @@ impl<B: CaptureBackend> Engine<B> {
         };
         let config = old_config.patched(patch, new_source.as_ref(), source_size)?;
         let frozen = patch.frozen.unwrap_or(old_frozen);
-        let info = self.commit(id, config, frozen, new_source.is_some())?;
+        let mut info = self.commit(id, config, frozen, new_source.is_some())?;
+        if self.overlays.get(&id).and_then(|entry| entry.session) != old_session {
+            self.fit_crop_to_source(id);
+            info = self.overlay(id)?;
+        }
         if patch.frame.is_some()
             && let Some(entry) = self.overlays.get_mut(&id)
         {
@@ -322,9 +326,6 @@ impl<B: CaptureBackend> Engine<B> {
         let _ = entry.lifecycle.set_visible(spec.visible);
         let _ = entry.lifecycle.set_frozen(frozen);
         let session = entry.session;
-        if switch_session {
-            self.fit_crop_to_source(id);
-        }
         if thawed && session.is_none() {
             // It was left alone while its last picture was being kept.
             self.look_soon();
@@ -835,6 +836,9 @@ impl<B: CaptureBackend> Engine<B> {
     /// capture can be a little smaller than that: a window's listed bounds
     /// may include an invisible border. A crop that lies entirely outside
     /// is dropped, so the overlay shows its source rather than nothing.
+    ///
+    /// Not for an overlay that gets its source back by itself: a window that
+    /// is small for the moment must not cost the user the part they chose.
     fn fit_crop_to_source(&mut self, id: OverlayId) {
         let Some(entry) = self.overlays.get(&id) else {
             return;
