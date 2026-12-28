@@ -1,6 +1,6 @@
 //! The native window an overlay is shown in.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -24,13 +24,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE, GetClientRect,
     GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST,
+    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -74,6 +75,16 @@ thread_local! {
     /// yet. The procedure runs inside the thread's message pump and cannot
     /// reach the thread's state, so it leaves a note here.
     static POINTER_EVENTS: RefCell<Vec<PointerEvent>> = const { RefCell::new(Vec::new()) };
+    /// Set when the system told a window of this thread that the monitors
+    /// changed or that the computer woke up.
+    static DESKTOP_CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the monitors changed or the computer woke up since the last call.
+/// The system tells every window, shown or not, so this works as long as the
+/// thread has one.
+pub(crate) fn take_desktop_change() -> bool {
+    DESKTOP_CHANGED.take()
 }
 
 /// Takes what the pointer did on this thread's overlay windows since the
@@ -478,6 +489,16 @@ extern "system" fn window_proc(
         // the rectangle it was given: the overlay thread decides what size
         // an overlay has on another monitor (`ulo_core::interact`).
         WM_DPICHANGED => LRESULT(0),
+        WM_DISPLAYCHANGE => {
+            DESKTOP_CHANGED.set(true);
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                DESKTOP_CHANGED.set(true);
+            }
+            LRESULT(1)
+        }
         // The pointer is only noted here; the overlay thread acts on it
         // after the message pump. The position is turned into desktop
         // pixels now, while the window is where the message found it.

@@ -58,7 +58,7 @@ use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
 use crate::time::QpcTime;
 use crate::window::{
     OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, drag_keys,
-    show_cursor_for, take_pointer_events, use_physical_pixels_on_this_thread,
+    show_cursor_for, take_desktop_change, take_pointer_events, use_physical_pixels_on_this_thread,
 };
 
 /// Work for the overlay thread.
@@ -97,6 +97,10 @@ const REUSE_WAIT: Duration = Duration::from_millis(100);
 /// stays away. The wait doubles each time.
 const HARDWARE_PROBE_FIRST: Duration = Duration::from_secs(5);
 const HARDWARE_PROBE_LONGEST: Duration = Duration::from_secs(300);
+/// How long after the last word of a change of the monitors the overlays
+/// are put back in their places: the desktop first moves windows around
+/// itself.
+const DESKTOP_SETTLE: Duration = Duration::from_millis(500);
 /// Buffer size of a window while it waits in the pool, so an idle window
 /// holds no overlay-sized memory.
 const POOLED_SIDE: u32 = 8;
@@ -384,8 +388,8 @@ struct SessionState {
     fresh_due: Option<Duration>,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
-    /// For a monitor: where its top left corner is on the desktop.
-    origin: Option<(i32, i32)>,
+    /// For a monitor: its id and where its top left corner is on the desktop.
+    origin: Option<(u64, (i32, i32))>,
     /// Until then every frame is handed on, see [`ACCEPT_ALL_FOR`].
     accept_all_until: Duration,
     /// The frames in the pool are from before the session was last without
@@ -423,6 +427,8 @@ pub(crate) struct Runtime {
     /// the wait before that look was.
     hardware_probe_due: Option<Duration>,
     hardware_probe_wait: Duration,
+    /// When to act on a change of the monitors, see [`DESKTOP_SETTLE`].
+    desktop_due: Option<Duration>,
     quit: bool,
 }
 
@@ -454,6 +460,7 @@ impl Runtime {
             had_hardware: false,
             hardware_probe_due: None,
             hardware_probe_wait: HARDWARE_PROBE_FIRST,
+            desktop_due: None,
             quit: false,
         })
     }
@@ -483,6 +490,7 @@ impl Runtime {
             let now = self.now();
             self.return_to_hardware(now);
             self.renew_stale_sources(now);
+            self.follow_desktop(now);
             waiting.clear();
             let next_due = self.draw_due(now, &mut waiting);
             let stop_due = self.give_up_freeze_frames(now);
@@ -491,6 +499,7 @@ impl Runtime {
                 stop_due,
                 self.next_fresh_due(),
                 self.hardware_probe_due,
+                self.desktop_due,
             ]
             .into_iter()
             .flatten()
@@ -630,7 +639,7 @@ impl Runtime {
             // not in it. Handing such a frame on would make the overlay
             // present again, and a still screen would be redrawn for ever.
             let changed = capture.take_changed();
-            if let Some(origin) = session.origin
+            if let Some((_, origin)) = session.origin
                 && now >= session.accept_all_until
                 && only_own_presents(
                     changed.as_deref(),
@@ -953,7 +962,7 @@ impl Runtime {
         self.stats.sessions_started += 1;
         let origin = match key.target {
             SourceTarget::Monitor { id } => {
-                sources::monitor_info(id).map(|monitor| (monitor.bounds.x, monitor.bounds.y))
+                sources::monitor_info(id).map(|monitor| (id, (monitor.bounds.x, monitor.bounds.y)))
             }
             SourceTarget::Window { .. } => None,
         };
@@ -1447,6 +1456,53 @@ impl Runtime {
         }
         let session = state.session;
         self.want_fresh_frame(session);
+    }
+
+    /// Puts the windows back where they belong some time after the monitors
+    /// changed or the computer woke up, and tells the engine.
+    fn follow_desktop(&mut self, now: Duration) {
+        if take_desktop_change() {
+            self.desktop_due = Some(now + DESKTOP_SETTLE);
+        }
+        if self.desktop_due.is_none_or(|due| now < due) {
+            return;
+        }
+        self.desktop_due = None;
+        for session in self.sessions.values_mut() {
+            if let Some((id, origin)) = &mut session.origin
+                && let Some(monitor) = sources::monitor_info(*id)
+            {
+                *origin = (monitor.bounds.x, monitor.bounds.y);
+            }
+        }
+        let keys: Vec<u32> = self.surfaces.keys().copied().collect();
+        for key in keys {
+            let Some(state) = self.surfaces.get(&key) else {
+                continue;
+            };
+            if state.drag.is_some() {
+                continue;
+            }
+            let excluded = self.excluded(&state.spec);
+            let Some(state) = self.surfaces.get_mut(&key) else {
+                continue;
+            };
+            let wanted = window_rect(state.placed);
+            let window = &state.native.window;
+            if window.rect().is_ok_and(|real| real != wanted)
+                && let Err(error) = window.set_rect(wanted)
+            {
+                tracing::warn!(%error, "could not put an overlay back after the monitors changed");
+            }
+            // The place may have another scale now.
+            let rescaled = scale_of(window) != state.drawn_scale;
+            sync_shadow(state, excluded);
+            sync_controls(state, self.gpu.as_ref());
+            if rescaled {
+                self.refresh_picture(key);
+            }
+        }
+        self.events.send(BackendEvent::DesktopChanged);
     }
 
     // ---- The user's hands -----------------------------------------------

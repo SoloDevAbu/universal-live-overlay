@@ -97,7 +97,9 @@ pub(crate) fn monitor_info(id: u64) -> Option<MonitorInfo> {
     Some(MonitorInfo {
         id,
         name: display_name(&device),
-        stable_key: device_path(&info.szDevice).unwrap_or(device),
+        // The system's own name for the monitor ("\\\\.\\DISPLAY1") goes to
+        // whichever is connected first, so it identifies nothing.
+        stable_key: device_path(&info.szDevice).unwrap_or_default(),
         bounds: rect_of(info.monitorInfo.rcMonitor),
         scale_percent: dpi_x.max(1) * 100 / BASE_DPI,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,

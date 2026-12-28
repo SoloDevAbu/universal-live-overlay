@@ -91,37 +91,6 @@ impl<S> Entry<S> {
             && !source.stable_key.reveal().is_empty()
             && findable
     }
-
-    /// The overlay's source, if it is in the list beyond doubt.
-    fn find_source(&self, sources: &SourceList) -> Option<SourceInfo> {
-        let source = &self.config.source;
-        let only_the_capture_died = matches!(
-            self.lost,
-            Some(
-                SessionEndReason::Failed
-                    | SessionEndReason::DeviceLost
-                    | SessionEndReason::StoppedBySystem
-            )
-        );
-        if only_the_capture_died && let Some(found) = sources.find(source.target) {
-            // The source was there all along, under the id it has.
-            let now = OverlaySource::from(&found);
-            let same = !source.stable_key.reveal().is_empty()
-                && now.stable_key == source.stable_key
-                && (!self.config.sensitive || now.label == source.label);
-            if same {
-                return Some(found);
-            }
-        }
-        source.find_in(
-            sources,
-            Search {
-                crop: self.config.crop,
-                sensitive: self.config.sensitive,
-                excluded: &self.recovery.others,
-            },
-        )
-    }
 }
 
 impl<B: CaptureBackend> Engine<B> {
@@ -250,8 +219,8 @@ impl<B: CaptureBackend> Engine<B> {
             return self.overlay(id);
         }
         let sources = self.backend.list_sources()?;
-        let found = entry
-            .find_source(&sources)
+        let found = self
+            .find_source(id, &sources)
             .ok_or(BackendError::SourceNotFound)?;
         self.forget_failures(id);
         self.connect_to(id, &found)
@@ -348,11 +317,7 @@ impl<B: CaptureBackend> Engine<B> {
         // every other one of the same source.
         let mut failed: BTreeMap<CaptureTarget, bool> = BTreeMap::new();
         for id in lost {
-            let Some(found) = self
-                .overlays
-                .get(&id)
-                .and_then(|entry| entry.find_source(&sources))
-            else {
+            let Some(found) = self.find_source(id, &sources) else {
                 continue;
             };
             let target = found.target();
@@ -379,6 +344,40 @@ impl<B: CaptureBackend> Engine<B> {
             }
         }
         changed
+    }
+
+    /// The source of a lost overlay, if it is there beyond doubt. `sources`
+    /// is the list as it is now.
+    fn find_source(&mut self, id: OverlayId, sources: &SourceList) -> Option<SourceInfo> {
+        let entry = self.overlays.get(&id)?;
+        let source = &entry.config.source;
+        let only_the_capture_died = matches!(
+            entry.lost,
+            Some(
+                SessionEndReason::Failed
+                    | SessionEndReason::DeviceLost
+                    | SessionEndReason::StoppedBySystem
+            )
+        );
+        // Then the source was there all along, under the id it has. The list
+        // may leave it out, for example on another virtual desktop.
+        if only_the_capture_died && let Ok(found) = self.backend.source_info(source.target) {
+            let now = OverlaySource::from(&found);
+            let same = !source.stable_key.reveal().is_empty()
+                && now.stable_key == source.stable_key
+                && (!entry.config.sensitive || now.label == source.label);
+            if same {
+                return Some(found);
+            }
+        }
+        source.find_in(
+            sources,
+            Search {
+                crop: entry.config.crop,
+                sensitive: entry.config.sensitive,
+                excluded: &entry.recovery.others,
+            },
+        )
     }
 
     /// Connects a lost overlay to `source`, which stands for the source it
