@@ -1,7 +1,7 @@
 //! Live capture of a monitor or a window with Windows Graphics Capture.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows::Foundation::Metadata::ApiInformation;
@@ -43,43 +43,91 @@ pub fn reports_changed_regions() -> bool {
     })
 }
 
-/// Asks Windows once for the right to capture without the yellow border around
-/// the source. Without having asked, `SetIsBorderRequired` succeeds and changes
-/// nothing. A desktop program gets the answer without a question to the user;
-/// if one is shown after all, captures do not wait for it.
-fn ask_to_capture_without_border() {
-    static ASKED: OnceLock<()> = OnceLock::new();
-    ASKED.get_or_init(|| {
+/// The answer of Windows about captures without the yellow border around the
+/// source, and the captures that started before it came.
+struct BorderAnswer {
+    answered: bool,
+    waiting: Vec<GraphicsCaptureSession>,
+}
+
+static BORDER_ANSWER: Mutex<BorderAnswer> = Mutex::new(BorderAnswer {
+    answered: false,
+    waiting: Vec::new(),
+});
+
+fn border_answer() -> MutexGuard<'static, BorderAnswer> {
+    BORDER_ANSWER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Asks Windows once for the right to capture without the border. Without
+/// having asked, switching the border off succeeds and changes nothing. The
+/// answer is awaited on a thread of its own: this never blocks, and a failure
+/// only leaves the border where it is.
+pub(crate) fn ask_to_capture_without_border() {
+    static ASKED: Once = Once::new();
+    ASKED.call_once(|| {
         let known =
             ApiInformation::IsTypePresent(h!("Windows.Graphics.Capture.GraphicsCaptureAccess"));
         if !known.unwrap_or(false) {
-            return; // Windows 10, which always draws the border.
+            // Windows 10, which always draws the border.
+            border_answer().answered = true;
+            return;
         }
-        let (answer, answered) = mpsc::channel();
-        std::thread::spawn(move || {
-            let status =
-                GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-                    .and_then(|request| request.join());
-            // Nobody waits any more when the answer took too long.
-            let _ = answer.send(status);
-        });
-        match answered.recv_timeout(BORDER_ANSWER_TIMEOUT) {
-            Ok(Ok(AppCapabilityAccessStatus::Allowed)) => {}
-            Ok(Ok(status)) => {
-                tracing::info!(
-                    status = status.0,
-                    "Windows keeps the border around captures"
-                );
-            }
-            Ok(Err(error)) => {
-                tracing::info!(
-                    code = error.code().0,
-                    "could not ask for captures without a border"
-                );
-            }
-            Err(_) => tracing::info!("no answer yet about captures without a border"),
+        let asking = std::thread::Builder::new()
+            .name("ulo-capture-border".into())
+            .spawn(|| {
+                match GraphicsCaptureAccess::RequestAccessAsync(
+                    GraphicsCaptureAccessKind::Borderless,
+                )
+                .and_then(|request| request.join())
+                {
+                    Ok(AppCapabilityAccessStatus::Allowed) => {}
+                    Ok(status) => tracing::info!(
+                        status = status.0,
+                        "Windows keeps the border around captures"
+                    ),
+                    Err(error) => tracing::info!(
+                        code = error.code().0,
+                        "could not ask for captures without a border"
+                    ),
+                }
+                border_answered();
+            });
+        if asking.is_err() {
+            border_answered();
         }
     });
+}
+
+/// Switches the border off again for the captures that did so too early.
+fn border_answered() {
+    let waiting = {
+        let mut answer = border_answer();
+        answer.answered = true;
+        std::mem::take(&mut answer.waiting)
+    };
+    for session in waiting {
+        // Fails for a capture that has ended meanwhile.
+        let _ = session.SetIsBorderRequired(false);
+    }
+}
+
+/// Switches the border around the source of a capture off, now or as soon as
+/// Windows allows it.
+fn remove_border(session: &GraphicsCaptureSession) {
+    ask_to_capture_without_border();
+    {
+        let mut answer = border_answer();
+        if !answer.answered {
+            answer.waiting.push(session.clone());
+        }
+    }
+    let _ = session.SetIsBorderRequired(false);
+}
+
+/// Lets go of a capture that ends before Windows has answered.
+fn stop_waiting_for_border(session: &GraphicsCaptureSession) {
+    border_answer().waiting.retain(|other| other != session);
 }
 
 /// A part of a frame, in pixels of the frame: left, top, width, height.
@@ -88,9 +136,6 @@ pub type ChangedRegion = [i32; 4];
 /// Buffers in the frame pool. One is being drawn while the system fills the
 /// other. More would only add memory and latency.
 const POOL_BUFFERS: i32 = 2;
-
-/// How long the first capture waits for the answer about the border.
-const BORDER_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether this Windows build offers Windows Graphics Capture.
 pub fn is_capture_supported() -> bool {
@@ -243,16 +288,18 @@ impl WgcSession {
         // Both settings are missing on older Windows 10 builds. Capture works
         // without them, so a failure here is not an error.
         let _ = session.SetIsCursorCaptureEnabled(options.cursor);
-        if !options.border {
-            ask_to_capture_without_border();
+        if options.border {
+            let _ = session.SetIsBorderRequired(true);
+        } else {
+            remove_border(&session);
         }
-        let _ = session.SetIsBorderRequired(options.border);
         if reports_changed_regions() {
             // The whole frame is still rendered; the system only adds what
             // changed in it.
             let _ = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly);
         }
         if let Err(error) = session.StartCapture() {
+            stop_waiting_for_border(&session);
             let _ = session.Close();
             return Err(classify("start capture", error));
         }
@@ -435,6 +482,7 @@ impl Drop for WgcSession {
     fn drop(&mut self) {
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self.item.RemoveClosed(self.closed_token);
+        stop_waiting_for_border(&self.session);
         // Closing in this order stops delivery before the buffers are freed.
         let _ = self.session.Close();
         let _ = self.pool.Close();

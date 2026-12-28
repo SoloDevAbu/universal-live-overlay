@@ -50,8 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::h;
 
 use crate::capture::{
-    CaptureOptions, CaptureTarget, ChangedRegion, WgcSession, is_capture_supported,
-    reports_changed_regions,
+    CaptureOptions, CaptureTarget, ChangedRegion, WgcSession, ask_to_capture_without_border,
+    is_capture_supported, reports_changed_regions,
 };
 use crate::compare::FrameComparer;
 use crate::diagnostics::{Image, read_texture};
@@ -205,6 +205,8 @@ pub(crate) fn spawn(
             // Before any window exists, so every size on this thread is in
             // physical pixels from the start.
             use_physical_pixels_on_this_thread();
+            // Early, so that the answer is there before the first capture.
+            ask_to_capture_without_border();
             match Runtime::new(events) {
                 Ok(runtime) => {
                     let _ends_the_app = EndsAppOnPanic;
