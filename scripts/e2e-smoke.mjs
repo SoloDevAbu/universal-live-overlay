@@ -26,10 +26,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import {
+  copyFileSync,
   createReadStream,
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -193,6 +195,18 @@ function describeApp(pid) {
 
 const FIREWALL_RULES = "ULO end-to-end test";
 
+/** Whether the program (a copy of curl) gets an answer from outside this machine. */
+function reachesNetwork(program) {
+  try {
+    execFileSync(program, ["-sS", "-m", "10", "-o", "NUL", "https://github.com"], {
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Cuts the app and its webview off from the network, so that the whole flow
  * proves that the app works without one. Only on a CI machine: this changes
@@ -213,21 +227,30 @@ function cutOffNetwork() {
     powershell(`Remove-NetFirewallRule -Group '${FIREWALL_RULES}' -ErrorAction SilentlyContinue`);
     if (off) powershell(`Set-NetFirewallProfile -Name ${off} -Enabled False`);
   };
+  // Blocked like the app, to see that the rules do what they say.
+  const probe = join(tmpdir(), "ulo-e2e-probe.exe");
   try {
-    const app = appPath.replaceAll("'", "''");
+    copyFileSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "curl.exe"), probe);
+    if (!reachesNetwork(probe)) throw new Error("The network check does not work here.");
+    // The rules want the real path, and the temporary folder comes as a short one.
+    const [app, blocked] = [appPath, probe].map((path) =>
+      realpathSync.native(path).replaceAll("'", "''"),
+    );
     powershell(
       "$ErrorActionPreference = 'Stop'; " +
-        `$programs = @('${app}') + @(Get-ChildItem 'C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application' ` +
+        `$programs = @('${app}', '${blocked}') + @(Get-ChildItem 'C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application' ` +
         "-Recurse -Filter msedgewebview2.exe | ForEach-Object { $_.FullName }); " +
-        "if ($programs.Count -lt 2) { throw 'the webview was not found' }; " +
+        "if ($programs.Count -lt 3) { throw 'the webview was not found' }; " +
         "foreach ($program in $programs) { New-NetFirewallRule -DisplayName $program " +
         `-Group '${FIREWALL_RULES}' -Direction Outbound -Action Block -Program $program | Out-Null }`,
     );
     if (off) powershell(`Set-NetFirewallProfile -Name ${off} -Enabled True`);
+    if (reachesNetwork(probe)) throw new Error("The firewall rules do not block anything.");
   } catch (error) {
     restore();
     throw error;
   }
+  log("the app and its webview are cut off from the network");
   return restore;
 }
 
