@@ -35,10 +35,12 @@ use crate::view::{ViewLayout, ViewSpec, layout};
 /// replaced by the newest one.
 pub const MOVE_SPACING: Duration = Duration::from_millis(8);
 
-/// How far apart two scrolls with a move in between can be, in source pixels,
-/// and still be for the same thing. The hand moves a little on the wheel, and
-/// one pixel of an overlay can be several of the source.
+/// How far apart two scrolls can be, in source pixels, and still be for the
+/// same thing. The hand moves a little on the wheel. On a large source, one
+/// pixel of an overlay can be many of the source: there it is this part of
+/// the longer side.
 const SAME_SPOT: u32 = 24;
+const SAME_SPOT_PART: u32 = 50;
 
 /// A button of the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -195,10 +197,15 @@ impl SourceMap {
 /// It keeps two promises. Every press the source is told of is followed by
 /// exactly one release, whatever happens to the overlay in between. And a
 /// press that began on the picture stays the source's until its release,
-/// also when the pointer leaves the overlay.
+/// also when the pointer leaves the overlay. The whole press is counted in
+/// the source's pixels as they were at its beginning: where it resizes the
+/// source, the pointer would otherwise be somewhere else on it with every
+/// new size, and the source would go on resizing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Interaction {
     held: Vec<PointerButton>,
+    /// The map the press began with. `None` while no button is held.
+    began_with: Option<SourceMap>,
     /// Where the source last saw the pointer. `None` while it does not.
     at: Option<Point>,
 }
@@ -214,6 +221,11 @@ impl Interaction {
         &self.held
     }
 
+    /// The map that counts now: that of the press, or else `current`.
+    fn map(&self, current: &SourceMap) -> SourceMap {
+        self.began_with.unwrap_or(*current)
+    }
+
     /// Whether what the pointer does at `local` is for the source. When it
     /// is not, it is the overlay's own: moving it, resizing it.
     pub fn takes(&self, map: &SourceMap, local: Point) -> bool {
@@ -225,7 +237,7 @@ impl Interaction {
         if !self.takes(map, local) {
             return self.left();
         }
-        let at = map.nearest_source_point(local);
+        let at = self.map(map).nearest_source_point(local);
         if self.at == Some(at) {
             return None;
         }
@@ -247,12 +259,14 @@ impl Interaction {
         if !self.takes(map, local) {
             return Vec::new();
         }
-        let at = map.nearest_source_point(local);
         let mut inputs = Vec::with_capacity(2);
         // The release of an earlier press got lost on its way here.
         if self.held.contains(&button) {
             inputs.extend(self.released(map, local, button));
         }
+        let map = self.map(map);
+        let at = map.nearest_source_point(local);
+        self.began_with = Some(map);
         self.held.push(button);
         self.at = Some(at);
         inputs.push(SourceInput {
@@ -274,8 +288,11 @@ impl Interaction {
         button: PointerButton,
     ) -> Option<SourceInput> {
         let index = self.held.iter().position(|held| *held == button)?;
+        let at = self.map(map).nearest_source_point(local);
         self.held.remove(index);
-        let at = map.nearest_source_point(local);
+        if self.held.is_empty() {
+            self.began_with = None;
+        }
         self.at = Some(at);
         Some(SourceInput {
             at,
@@ -294,7 +311,7 @@ impl Interaction {
         if (x, y) == (0, 0) || !self.takes(map, local) {
             return None;
         }
-        let at = map.nearest_source_point(local);
+        let at = self.map(map).nearest_source_point(local);
         self.at = Some(at);
         Some(SourceInput {
             at,
@@ -316,6 +333,7 @@ impl Interaction {
     /// The overlay stops forwarding, or the system took the pointer away:
     /// every held button comes up where the source last saw the pointer.
     pub fn interrupted(&mut self) -> Vec<SourceInput> {
+        self.began_with = None;
         let Some(at) = self.at else {
             return Vec::new();
         };
@@ -543,8 +561,7 @@ fn is_merged(jobs: &mut VecDeque<Job>, target: &InputTarget, input: SourceInput)
             true
         }
         (PointerInput::Scroll { .. }, PointerInput::Scroll { .. }) if last_target == target => {
-            add_scroll(last, input);
-            true
+            is_added(last, target, input)
         }
         // The hand moves a little between two steps of the wheel. Only
         // scrolls name a window, so the target of the move can differ.
@@ -554,31 +571,31 @@ fn is_merged(jobs: &mut VecDeque<Job>, target: &InputTarget, input: SourceInput)
             let Some(Job::Input(scroll_target, scroll)) = latest.next() else {
                 return false;
             };
-            let is_near = scroll.at.x.abs_diff(input.at.x) <= SAME_SPOT
-                && scroll.at.y.abs_diff(input.at.y) <= SAME_SPOT;
-            if scroll_target != target
-                || !matches!(scroll.input, PointerInput::Scroll { .. })
-                || !is_near
-            {
-                return false;
+            let added = scroll_target == target && is_added(scroll, target, input);
+            if added {
+                last.at = input.at;
             }
-            add_scroll(scroll, input);
-            last.at = input.at;
-            true
+            added
         }
         _ => false,
     }
 }
 
-/// Adds a scroll to an earlier one. It happens where the newer one does.
-fn add_scroll(scroll: &mut SourceInput, newer: SourceInput) {
-    if let (PointerInput::Scroll { x, y }, PointerInput::Scroll { x: dx, y: dy }) =
-        (&mut scroll.input, newer.input)
-    {
-        *x = x.saturating_add(dx);
-        *y = y.saturating_add(dy);
-        scroll.at = newer.at;
+/// Adds a scroll to an earlier one near it, which stays where it began.
+fn is_added(earlier: &mut SourceInput, target: &InputTarget, newer: SourceInput) -> bool {
+    let side = target.source_size.width.max(target.source_size.height);
+    let near = SAME_SPOT.max(side / SAME_SPOT_PART);
+    if earlier.at.x.abs_diff(newer.at.x) > near || earlier.at.y.abs_diff(newer.at.y) > near {
+        return false;
     }
+    let (PointerInput::Scroll { x, y }, PointerInput::Scroll { x: dx, y: dy }) =
+        (&mut earlier.input, newer.input)
+    else {
+        return false;
+    };
+    *x = x.saturating_add(dx);
+    *y = y.saturating_add(dy);
+    true
 }
 
 /// Takes out what the sources of some overlays have not been given yet,
@@ -972,6 +989,37 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_that_resizes_its_source_goes_on_in_the_size_it_began_with() {
+        let map = |width: u32| {
+            SourceMap::new(
+                Size::new(width, 600),
+                None,
+                Size::new(400, 300),
+                &ViewSpec {
+                    fit: ContentFit::Stretch,
+                    ..ViewSpec::default()
+                },
+                &OverlayStyle::default(),
+                100,
+            )
+            .expect("a map")
+        };
+        let mut interaction = Interaction::default();
+        let left = PointerButton::Left;
+        interaction.pressed(&map(800), at(396, 100), left, 1);
+        let moved = interaction.moved(&map(800), at(392, 100)).expect("a move");
+        // The source has followed. The pointer rests, so nothing changes.
+        assert_eq!(interaction.moved(&map(792), at(392, 100)), None);
+        let up = interaction.released(&map(792), at(392, 100), left);
+        assert_eq!(up.expect("a release").at, moved.at);
+        // Without a button the size it has now counts.
+        let hover = interaction.moved(&map(400), at(392, 100)).expect("a move");
+        assert_eq!(hover.at.x, 392);
+        interaction.left();
+        assert_eq!(interaction, Interaction::default());
+    }
+
+    #[test]
     fn a_press_stays_the_sources_until_its_release() {
         let map = bare(None, Size::new(400, 400), &ViewSpec::default());
         let mut interaction = Interaction::default();
@@ -1244,7 +1292,7 @@ mod tests {
         assert_eq!(
             got,
             [
-                input(20, PointerInput::Scroll { x: 0, y: 2400 }),
+                input(1, PointerInput::Scroll { x: 0, y: 2400 }),
                 input(21, PointerInput::Move),
                 input(300, PointerInput::Scroll { x: 0, y: 120 }),
                 input(301, PointerInput::Scroll { x: 0, y: 120 }),

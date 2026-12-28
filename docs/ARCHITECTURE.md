@@ -462,8 +462,8 @@ stays where it is.
 - **Late input.** Whoever acts on an input can be behind, so what belongs to it is noted when it
   happens: the keys held with it and, on an overlay of a monitor, the window under it. If that
   window is gone by then, the click goes nowhere. A drag keeps the place and size of the source
-  it began with, so an app that moves or resizes its window along cannot run away from the
-  pointer.
+  it began with, in `Interaction` and in the injector, so an app that moves or resizes its
+  window along cannot run away from the pointer.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.
