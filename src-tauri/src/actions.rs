@@ -619,8 +619,9 @@ mod tests {
         rig.fake.panic_next(FakeCall::Apply);
         rig.run(ShortcutAction::Emergency, None);
         rig.assert_nothing_visible_or_click_through();
+        // It went well when the window was asked again.
         let left: Vec<OverlayId> = rig.host.overlays().iter().map(|info| info.id).collect();
-        assert_eq!(left, [other], "{broken:?} is closed");
+        assert_eq!(left, [broken, other]);
     }
 
     #[test]
@@ -636,10 +637,13 @@ mod tests {
             assert_eq!(session.tuning.demand, None);
         }
 
-        // The window can neither be hidden nor closed at the first try.
+        // The window cannot be hidden, and closing it goes wrong, too.
         rig.run(ShortcutAction::ToggleAll, None);
         assert_eq!(rig.visible().len(), 1);
-        rig.fake.panic_next(FakeCall::Apply);
+        for _ in 0..20 {
+            let refusal = BackendError::Failed("always".into());
+            rig.fake.fail_next(FakeCall::Apply, refusal);
+        }
         rig.fake.panic_next(FakeCall::Disconnect);
         rig.run(ShortcutAction::Emergency, None);
         assert!(rig.host.overlays().is_empty());

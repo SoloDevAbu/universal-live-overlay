@@ -65,9 +65,10 @@ struct Entry<S> {
     /// The session the surface is connected to. `None` while the source is lost.
     session: Option<SessionId>,
     lost: Option<SessionEndReason>,
-    /// The window refused the last switch of privacy mode: it is not in the
-    /// state the mode asks for. Tried again with the next call.
-    privacy_unapplied: bool,
+    /// The window refused the last switch of privacy mode, or to go back
+    /// after a change that failed: it is not in the state this record
+    /// describes. Tried again with the next call.
+    unapplied: bool,
     interaction: InteractiveMode,
     /// What the engine keeps for getting a lost source back.
     recovery: Recovery,
@@ -251,7 +252,7 @@ impl<B: CaptureBackend> Engine<B> {
         }
         for (id, entry) in &mut self.overlays {
             // This window is sent its description again anyway.
-            if entry.privacy_unapplied {
+            if entry.unapplied {
                 continue;
             }
             let spec = entry.spec(self.privacy_mode, snapping);
@@ -320,7 +321,7 @@ impl<B: CaptureBackend> Engine<B> {
                 surface,
                 session: None,
                 lost: None,
-                privacy_unapplied: false,
+                unapplied: false,
                 interaction: InteractiveMode::default(),
                 recovery: Recovery::default(),
                 preview,
@@ -352,7 +353,7 @@ impl<B: CaptureBackend> Engine<B> {
         id: OverlayId,
         patch: &OverlayPatch,
     ) -> Result<OverlayInfo, EngineError> {
-        self.settle_privacy_mode();
+        self.settle_windows();
         let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
         let old_session = entry.session;
         let old_config = entry.config.clone();
@@ -460,9 +461,12 @@ impl<B: CaptureBackend> Engine<B> {
             let demand = (spec.visible && !frozen).then_some(config.refresh_rate);
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
         } else {
-            self.apply_spec(id, &spec).inspect_err(|_| {
-                self.restore_spec(id, &old_spec);
-            })
+            let applied = caught(|| self.apply_spec(id, &spec));
+            if applied.is_err() && !self.restore_spec(id, &old_spec) {
+                // Half changed, it could show what its crop is there to hide.
+                self.lose_source(id, old_session);
+            }
+            applied
         };
         if let Err(error) = changed {
             if let Some(session) = old_session {
@@ -478,7 +482,7 @@ impl<B: CaptureBackend> Engine<B> {
         entry.config = config;
         entry.interaction = interaction;
         // The window has just taken in all of it.
-        entry.privacy_unapplied = false;
+        entry.unapplied = false;
         let _ = entry.lifecycle.set_visible(spec.visible);
         let _ = entry.lifecycle.set_frozen(frozen);
         let session = entry.session;
@@ -685,7 +689,7 @@ impl<B: CaptureBackend> Engine<B> {
         if self.privacy_mode == on {
             // Asked again for what should already hold: a window that
             // refused the last time gets another try.
-            return self.settle_privacy_mode();
+            return self.settle_windows();
         }
         self.privacy_mode = on;
         let snapping = self.snapping();
@@ -701,7 +705,7 @@ impl<B: CaptureBackend> Engine<B> {
             let applied = apply().or_else(|_| apply());
             match applied {
                 Ok(()) => {
-                    entry.privacy_unapplied = false;
+                    entry.unapplied = false;
                     let _ = entry.lifecycle.set_visible(spec.visible);
                 }
                 Err(error) => {
@@ -709,7 +713,7 @@ impl<B: CaptureBackend> Engine<B> {
                     // overlay that is still on the screen is not reported
                     // as hidden. The next call to the engine tries again.
                     tracing::warn!(%error, overlay = id.0, "could not apply privacy mode to an overlay");
-                    entry.privacy_unapplied = true;
+                    entry.unapplied = true;
                 }
             }
             sessions.extend(entry.session);
@@ -727,32 +731,36 @@ impl<B: CaptureBackend> Engine<B> {
     /// `false` after a window refused the last switch; the engine tries
     /// again with every later call that changes or reports overlays.
     pub fn privacy_mode_settled(&self) -> bool {
-        self.overlays.values().all(|entry| !entry.privacy_unapplied)
+        self.overlays
+            .values()
+            .all(|entry| !entry.unapplied || !entry.config.sensitive || !entry.config.visible)
     }
 
-    /// Tries again to bring the overlays whose window refused the last
-    /// switch of privacy mode in line with it. Returns whether any changed.
-    fn settle_privacy_mode(&mut self) -> bool {
-        if self.privacy_mode_settled() {
+    /// Tries again to bring the windows that refused the last switch of
+    /// privacy mode, or to go back after a failed change, in line with what
+    /// is recorded. Returns whether any changed.
+    fn settle_windows(&mut self) -> bool {
+        if self.overlays.values().all(|entry| !entry.unapplied) {
             return false;
         }
         let on = self.privacy_mode;
         let snapping = self.snapping();
+        let mut changed = false;
         let mut sessions = Vec::new();
         for entry in self.overlays.values_mut() {
-            if !entry.privacy_unapplied {
+            if !entry.unapplied {
                 continue;
             }
             let spec = entry.spec(on, snapping);
             if caught(|| entry.surface.apply(&spec)).is_ok() {
-                entry.privacy_unapplied = false;
+                entry.unapplied = false;
                 let _ = entry.lifecycle.set_visible(spec.visible);
                 sessions.extend(entry.session);
+                changed = true;
             }
         }
         sessions.sort_unstable();
         sessions.dedup();
-        let changed = !sessions.is_empty();
         for session in sessions {
             self.retune(session);
         }
@@ -764,7 +772,7 @@ impl<B: CaptureBackend> Engine<B> {
     /// overlay enough of which is on a monitor stays where it is. Returns
     /// whether any overlay moved.
     pub fn bring_on_screen(&mut self) -> Result<bool, EngineError> {
-        self.settle_privacy_mode();
+        self.settle_windows();
         let layout = self.desktop()?;
         let moves: Vec<(OverlayId, Rect)> = self
             .overlays
@@ -910,13 +918,10 @@ impl<B: CaptureBackend> Engine<B> {
             self.release(id, new);
             let restored = self.restore_spec(id, old_spec);
             // Not back to the old source with the new description either.
-            if let Some(old) = old
-                && !(restored && caught(|| self.connect(id, old)).is_ok())
+            if let Some(session) = old
+                && !(restored && caught(|| self.connect(id, session)).is_ok())
             {
-                self.leave(id, old);
-                self.release(id, old);
-                self.mark_lost(id, SessionEndReason::Failed);
-                self.end_interaction_without_source(id);
+                self.lose_source(id, old);
             }
             return Err(error);
         }
@@ -928,6 +933,18 @@ impl<B: CaptureBackend> Engine<B> {
         }
         self.mark_restored(id);
         Ok(())
+    }
+
+    /// Takes an overlay off its session because it cannot be shown as it
+    /// should be. It counts as one that lost its source.
+    fn lose_source(&mut self, id: OverlayId, session: Option<SessionId>) {
+        let Some(session) = session else {
+            return;
+        };
+        self.leave(id, session);
+        self.release(id, session);
+        self.mark_lost(id, SessionEndReason::Failed);
+        self.end_interaction_without_source(id);
     }
 
     /// Gives the overlay a session for its current configuration and
@@ -1113,7 +1130,8 @@ impl<B: CaptureBackend> Engine<B> {
         entry.interaction = InteractiveMode::default();
         let spec = entry.spec(self.privacy_mode, snapping);
         // Without a source nothing is forwarded, whatever the window says.
-        if let Err(error) = entry.surface.apply(&spec) {
+        if let Err(error) = caught(|| entry.surface.apply(&spec)) {
+            entry.unapplied = true;
             tracing::warn!(%error, overlay = id.0, "could not end interactive mode on an overlay");
         }
     }
@@ -1137,13 +1155,18 @@ impl<B: CaptureBackend> Engine<B> {
     }
 
     /// Puts a surface back the way it was after a change failed half way.
-    /// Returns whether that worked.
+    /// Returns whether that worked. A window that does not answer is asked a
+    /// second time at once, and again with the next call to the engine.
     fn restore_spec(&mut self, id: OverlayId, spec: &SurfaceSpec) -> bool {
-        caught(|| self.apply_spec(id, spec))
-            .inspect_err(|error| {
-                tracing::warn!(%error, "could not put an overlay back after a failed change");
-            })
-            .is_ok()
+        let mut apply = || caught(|| self.apply_spec(id, spec));
+        let restored = apply().or_else(|_| apply());
+        if let Err(error) = &restored {
+            tracing::warn!(%error, "could not put an overlay back after a failed change");
+        }
+        if let Some(entry) = self.overlays.get_mut(&id) {
+            entry.unapplied = restored.is_err();
+        }
+        restored.is_ok()
     }
 
     /// Limits the overlay's crop to the frames its session really delivers.
@@ -1195,7 +1218,7 @@ impl<B: CaptureBackend> Engine<B> {
             looks_for_source: entry.wants_source(),
             hidden_by_privacy_mode: entry.config.visible
                 && !entry.config.shown(self.privacy_mode)
-                && !entry.privacy_unapplied,
+                && !entry.unapplied,
             preview: entry.preview,
         }
     }

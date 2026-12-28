@@ -1779,6 +1779,7 @@ fn an_overlay_never_returns_to_its_old_source_with_the_look_for_the_new_one() {
         ..Default::default()
     };
     fake.fail_after(FakeCall::Apply, 1, BackendError::Failed("busy".into()));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("still busy".into()));
     assert!(engine.update_overlay(overlay.id, &moved).is_err());
     let info = engine.overlay(overlay.id).expect("overlay");
     assert_eq!(info.state, OverlayState::SourceLost);
@@ -1788,6 +1789,45 @@ fn an_overlay_never_returns_to_its_old_source_with_the_look_for_the_new_one() {
     engine.reconnect_overlay(overlay.id).expect("reconnect");
     let surface = fake.surface(overlay.id).expect("surface");
     assert_eq!(surface.spec.crop, Some(Rect::new(0, 0, 200, 100)));
+}
+
+#[test]
+fn a_half_changed_window_is_taken_off_its_source_and_put_right_later() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    engine.set_privacy_mode(true);
+    // One refusal on the way back costs nothing.
+    fake.panic_next(FakeCall::Apply);
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    assert!(
+        engine
+            .update_overlay(overlay.id, &sensitive(false))
+            .is_err()
+    );
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").lost_reason,
+        None
+    );
+
+    // Two do.
+    fake.panic_next(FakeCall::Apply);
+    for _ in 0..2 {
+        fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    }
+    assert!(
+        engine
+            .update_overlay(overlay.id, &sensitive(false))
+            .is_err()
+    );
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.lost_reason, Some(SessionEndReason::Failed));
+    assert!(!info.hidden_by_privacy_mode, "nobody knows");
+    assert!(!engine.privacy_mode_settled());
+    assert_eq!(fake.stats().live_sessions, 0);
+    engine.set_privacy_mode(true);
+    assert!(engine.privacy_mode_settled());
+    assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
 }
 
 #[test]
