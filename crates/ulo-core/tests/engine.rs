@@ -1712,6 +1712,26 @@ fn privacy_mode_hides_what_it_can_when_a_window_refuses() {
 }
 
 #[test]
+fn privacy_mode_reaches_every_window_after_a_panic() {
+    let (mut engine, fake) = setup();
+    let overlays = [WINDOW, MONITOR].map(|target| create(&mut engine, target).id);
+    for id in overlays {
+        patch(&mut engine, id, sensitive(true));
+    }
+    fake.panic_next(FakeCall::Apply);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.set_privacy_mode(true);
+    }));
+    assert!(panicked.is_err());
+    assert!(!engine.privacy_mode_settled());
+    // Asked again, as the user will.
+    assert!(engine.set_privacy_mode(true));
+    for id in overlays {
+        assert!(!fake.surface(id).expect("surface").spec.visible);
+    }
+}
+
+#[test]
 fn a_window_that_refuses_privacy_mode_once_is_asked_again_at_once() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);

@@ -331,6 +331,11 @@ impl LayoutService {
 
         // The overlays are open, whatever the database says now.
         self.note_used(id);
+        // An earlier try at the start went wrong; now a layout opens. While
+        // the start is still being watched, the note stays.
+        if !self.opening_last.load(Ordering::Acquire) {
+            self.forget_opening();
+        }
         if let Err(error) = self.announce_list() {
             tracing::warn!(code = ?error.code, "could not read the layouts after opening one");
         }
@@ -358,10 +363,17 @@ impl LayoutService {
     /// app or its graphics driver down must not do so at every start.
     fn may_open_last(&self) -> bool {
         let interrupted = self.stored(|storage| {
+            let last = storage.layouts().recent(1)?;
+            let last = last.first().map(|layout| layout.id.to_string());
             let facts = storage.facts();
-            let interrupted = facts.take(Fact::OpeningLastLayout)?.is_some();
-            if !interrupted {
-                facts.set(Fact::OpeningLastLayout, "1")?;
+            // Another layout may have been used since.
+            let interrupted = facts
+                .take(Fact::OpeningLastLayout)?
+                .is_some_and(|noted| Some(noted) == last);
+            if let Some(last) = last
+                && !interrupted
+            {
+                facts.set(Fact::OpeningLastLayout, &last)?;
             }
             Ok(interrupted)
         });
@@ -383,8 +395,13 @@ impl LayoutService {
     pub fn last_layout_is_fine(&self) {
         if self.engine_answered.load(Ordering::Acquire)
             && self.opening_last.swap(false, Ordering::AcqRel)
-            && let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout))
         {
+            self.forget_opening();
+        }
+    }
+
+    fn forget_opening(&self) {
+        if let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout)) {
             tracing::warn!(code = ?error.code, "could not note that the last layout is fine");
         }
     }

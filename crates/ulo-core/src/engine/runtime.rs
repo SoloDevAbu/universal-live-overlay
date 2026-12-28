@@ -57,8 +57,9 @@ struct Entry<S> {
     /// The session the surface is connected to. `None` while the source is lost.
     session: Option<SessionId>,
     lost: Option<SessionEndReason>,
-    /// The window refused the last switch of privacy mode: it is not in the
-    /// state the mode asks for. Tried again with the next call.
+    /// The window refused the last switch of privacy mode, or was not
+    /// reached by it: it is not in the state the mode asks for. Tried again
+    /// with the next call.
     privacy_unapplied: bool,
     interaction: InteractiveMode,
     /// What the engine keeps for getting a lost source back.
@@ -678,6 +679,11 @@ impl<B: CaptureBackend> Engine<B> {
             return self.settle_privacy_mode();
         }
         self.privacy_mode = on;
+        // Until its window has answered: should one of them panic, the next
+        // call to the engine still brings the others in line.
+        for entry in self.overlays.values_mut() {
+            entry.privacy_unapplied |= entry.config.sensitive && entry.config.visible;
+        }
         let snapping = self.snapping();
         let mut changed = false;
         let mut sessions = Vec::new();
@@ -701,7 +707,6 @@ impl<B: CaptureBackend> Engine<B> {
                     // overlay that is still on the screen is not reported
                     // as hidden. The next call to the engine tries again.
                     tracing::warn!(%error, overlay = id.0, "could not apply privacy mode to an overlay");
-                    entry.privacy_unapplied = true;
                 }
             }
             sessions.extend(entry.session);

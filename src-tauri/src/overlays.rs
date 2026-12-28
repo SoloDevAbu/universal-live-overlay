@@ -352,8 +352,12 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
 
     fn set_privacy_mode(&self, on: bool) -> bool {
         let mut engine = self.engine();
-        if engine.set_privacy_mode(on) {
+        let result = catch_unwind(AssertUnwindSafe(|| engine.set_privacy_mode(on)));
+        if !matches!(result, Ok(false)) {
             (self.notify)(&engine.overlays());
+        }
+        if let Err(panic) = result {
+            resume_unwind(panic);
         }
         engine.privacy_mode()
     }

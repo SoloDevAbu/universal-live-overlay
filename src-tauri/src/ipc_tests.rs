@@ -954,7 +954,7 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
         "settings_update",
         json!({ "patch": { "restoreLastLayout": true } }),
     );
-    save_work(&app);
+    let saved = save_work(&app).1["id"].clone();
     let opening = |app: &TestApp| {
         let state = app._app.state::<AppState>();
         let storage = state.storage();
@@ -970,7 +970,7 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
         .state::<AppState>()
         .storage()
         .facts()
-        .set(Fact::OpeningLastLayout, "1")
+        .set(Fact::OpeningLastLayout, &saved.to_string())
         .expect("set");
     let app = app.restart(FakeBackend::with_sample_sources);
     assert_eq!(opening(&app), None);
@@ -990,18 +990,26 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
 
     // Opening it goes wrong without ending the app: not again next time,
     // however well the app ends.
-    let app = app.restart(|events| {
+    let broken_backend = |events| {
         let backend = FakeBackend::with_sample_sources(events);
         backend.handle().panic_next(FakeCall::CreateSurface);
         backend
-    });
+    };
+    let app = app.restart(broken_backend);
     let layouts = app._app.state::<Arc<LayoutService>>().inner().clone();
     std::thread::sleep(Duration::from_millis(300));
     layouts.engine_answered();
     layouts.last_layout_is_fine();
-    assert_eq!(opening(&app).as_deref(), Some("1"));
-    let app = app.restart(FakeBackend::with_sample_sources);
+    assert_eq!(opening(&app), Some(saved.to_string()));
+    let app = app.restart(broken_backend);
     assert_eq!(app.ok("layouts_left_closed", json!({})), true);
+
+    // The note is about that layout alone, and only until it opens again.
+    let app = app.restart(broken_backend);
+    wait_until("the layout was not tried", || opening(&app).is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    app.ok("layout_restore", json!({ "id": saved }));
+    assert_eq!(opening(&app), None);
 }
 
 #[test]
@@ -1585,6 +1593,13 @@ fn the_log_folder_and_the_permission_page_are_opened_by_the_system() {
         assert!(outside.calls().opened.is_empty());
     }
 
+    if cfg!(target_os = "macos") {
+        // An app on a Mac looks beside its own folder, as in a bundle, and
+        // that place has to exist.
+        let program = std::env::current_exe().expect("path of the test");
+        let folder = program.parent().expect("its folder").join("../Resources");
+        std::fs::create_dir_all(folder).expect("create the folder");
+    }
     app.ok("licenses_open", json!({}));
     let file = outside.calls().opened.pop().expect("opened");
     assert!(std::path::Path::new(&file).ends_with("THIRD_PARTY_NOTICES.txt"));
