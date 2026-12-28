@@ -57,6 +57,7 @@ describe("Interactive mode", () => {
   it("explains the permission on macOS before the system asks for it", async () => {
     const { user, backend, overlay } = await open({ ...MAC, inputPermission: "denied" });
     expect(await interactive()).toHaveAccessibleDescription(/hold Option and drag/);
+    expect(await interactive()).toHaveAccessibleDescription(/only while they are in front/);
     await user.click(await interactive());
 
     await screen.findByRole("dialog", { name: "Allow the app to pass your clicks on" });

@@ -438,6 +438,10 @@ stays where it is.
  engine ◄─ BackendEvent::InputOutcome { refused } ◄──────────┘
 ```
 
+- **Pro.** `Engine::update_overlay` asks the plan for `Feature::InteractiveMode` when the mode is
+  turned on, before it looks at the permission. Turning it off is never refused, and an overlay
+  that is interactive when a license is removed stays so until then. The capture preview is never
+  interactive.
 - **State, not configuration.** `interactive` is in `OverlayInfo` and `OverlayPatch`, not in
   `OverlayConfig`, so no layout can bring it back: the user has to say it again. It ends with
   another source, a lost source, click-through and emergency recovery. It is held back while the
@@ -460,12 +464,19 @@ stays where it is.
   windows of elevated programs (the system blocks them), windows protected from capture,
   disabled and hung windows, minimized ones, title bars and frames, this app's own windows, and
   store apps, which ignore posted messages.
-- **macOS** posts `CGEvent`s to the process that owns the window (`CGEventPostToPid`), with the
-  window's number in the event. That needs the Accessibility permission, which the app asks for
+- **macOS** posts events to the process that owns the window (`CGEventPostToPid`). They are made
+  as `NSEvent`s: such an event names its window and the place in it, and AppKit drops a mouse
+  event without a window, which is what `CGEventCreateMouseEvent` gives. A scroll event for a
+  window can only be had by turning a mouse event into one. Tried on the CI Mac with a window of
+  our own, Chrome and Safari. Posting needs the Accessibility permission, which the app asks for
   only after the user turned the mode on and read why. Refused: windows that hide their content
   from other apps, password and permission prompts, windows that are not on the screen, the menu
-  bar and the Dock. A drag keeps the place of the window it began with, so an app that moves its
+  bar and the Dock. A drag keeps the place of the source it began with, so an app that moves its
   window along cannot run away from the pointer.
+- **macOS, apps that are not in front.** Every view decides whether it takes a left click while
+  its app is behind another (`acceptsFirstMouse`). Chrome does, Safari's pages do not; right
+  clicks and scrolling always arrive. There is no public way to learn that a click was dropped,
+  so the setting says it beforehand. Bringing the app to the front would cover the user's work.
 - **Only public interfaces.** An app that takes input only from the real mouse, or only while it
   is in front, is told apart where that is possible and otherwise simply does not react.
 

@@ -1879,6 +1879,15 @@ mod macos {
         let got = helper.got(mtm, 2, patience);
         check(&got, &[("down", from, 1), ("up", from, 1)]);
 
+        let button = PointerButton::Middle;
+        rig.pointer(
+            id,
+            PointerAction::Down { button, clicks: 1 },
+            at(from.0, from.1),
+        );
+        rig.pointer(id, PointerAction::Up { button }, at(from.0, from.1));
+        println!("    middle button: {:?}", helper.got(mtm, 2, patience));
+
         // The right half takes no click while its application is not in
         // front, like many views. Nothing brings it there for that.
         rig.click(id, at(350.0, 200.0));
@@ -1888,23 +1897,6 @@ mod macos {
         check(&got, &[("scroll", (350.0, 200.0), 0)]);
         assert_eq!(got[0].scrolled, (0.0, -30.0));
         assert!(got[0].half == "right");
-        for app in ["Google Chrome", "Safari"] {
-            helper::probe::browser(mtm, app, |app| {
-                let list = rig.call(|engine| engine.list_sources()).ok()?;
-                let found = list
-                    .windows
-                    .iter()
-                    .find(|w| w.app_name.reveal() == app && w.bounds.height > 300)?;
-                let b = found.bounds;
-                Some((
-                    found.id as isize,
-                    objc2_core_foundation::CGRect::new(
-                        objc2_core_foundation::CGPoint::new(f64::from(b.x), f64::from(b.y)),
-                        objc2_core_foundation::CGSize::new(f64::from(b.width), f64::from(b.height)),
-                    ),
-                ))
-            });
-        }
         rig.close_all();
         Ok(())
     }

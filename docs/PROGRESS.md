@@ -17,13 +17,18 @@ One short entry per phase, newest first. Details are in the pull requests.
   source did not take the last input and, on macOS, a dialog that explains the Accessibility
   permission before the system asks. An interactive overlay has one more floating control, which
   leaves the mode.
+- It is part of Pro. The engine checks it when the mode is turned on.
+- Windows: an overlay of a source that stands still is now always redrawn when it is resized,
+  frozen or shown. Before, the source often did not answer when asked for its picture (found by
+  tests of Phase 5 that passed only sometimes); now the capture is started anew in that case.
 - Tests: property tests of the mapping and of the press bookkeeping (`ulo_core::forward`),
   engine tests on the fake backend, and on both CI machines a helper window in another process
   that writes down what reaches it.
 
 **Known limits**
 - The keyboard is not forwarded, and the source is not brought to the front. An app that takes
-  clicks only while it is in front, or only from the real mouse, does not react.
+  clicks only while it is in front, or only from the real mouse, does not react. On macOS that
+  is the left button in Safari's pages, for example; Chrome takes everything. The setting says so.
 - A menu that a click opens appears at the source, not at the overlay. It is visible on an
   overlay of the whole monitor only.
 - Windows: title bars and window frames, elevated programs and store apps are refused.
@@ -35,9 +40,11 @@ One short entry per phase, newest first. Details are in the pull requests.
   user first turns the mode on. After an update macOS can ask again when the signature changed.
 - Phase 12: the security audit should look at `WindowInput` and `EventInput` (what is refused)
   and at the input thread's queue under a source that hangs. Add the switch to the end-to-end
-  test if the flow is to be covered there.
+  test if the flow is to be covered there. `BackendStats::captures_restarted` shows how often a
+  motionless source on Windows needs a new capture, at one small system handle each.
 - Phase 13, on real machines: the Accessibility prompt with the signed app, and clicks and
-  scrolling in Chrome, an Electron app, Office, Explorer, Finder, Safari and a video player;
+  scrolling in an Electron app, Office, Explorer, Finder, Safari and a video player (Chrome and
+  Safari were tried on the CI Mac, with a page that writes down what reaches it);
   monitors with different scaling; a program run as administrator; hovering, where the source can
   flicker because the real pointer is elsewhere.
 

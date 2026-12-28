@@ -59,6 +59,9 @@ export function InteractiveSetting({ overlay, change }: InteractiveSettingProps)
         <>
           Clicks and scrolling go to the source, but not typing. To move the overlay, hold{" "}
           {platform === "macos" ? "Option" : "Alt"} and drag it.
+          {platform === "macos"
+            ? " Some apps, such as Safari, take left clicks only while they are in front."
+            : null}
           <span role="status">
             {refused ? (
               <span className="mt-1 flex items-start gap-1.5 text-text">
