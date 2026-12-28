@@ -2,6 +2,47 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 10: Interactive mode (done)
+
+**Delivered**
+- An overlay can be made interactive: clicks, double clicks, drags, scrolling and hovering on
+  its picture go to the matching point of the source. The design, the rules for what is refused
+  and why each system does it its own way are in
+  [ARCHITECTURE.md](ARCHITECTURE.md#interactive-mode-phase-10).
+- `overlay_update` takes `interactive`; `OverlayInfo` has `interactive` and `inputRefused`.
+  `capture_status` has `inputPermission` and the capabilities `canForwardInput` and
+  `inputNeedsPermission`. New command `input_request_permission`, new error code
+  `inputPermissionDenied`.
+- The switch is on the overlay's settings (`InteractiveSetting.tsx`), with the reason when a
+  source did not take the last input and, on macOS, a dialog that explains the Accessibility
+  permission before the system asks. An interactive overlay has one more floating control, which
+  leaves the mode.
+- Tests: property tests of the mapping and of the press bookkeeping (`ulo_core::forward`),
+  engine tests on the fake backend, and on both CI machines a helper window in another process
+  that writes down what reaches it.
+
+**Known limits**
+- The keyboard is not forwarded, and the source is not brought to the front. An app that takes
+  clicks only while it is in front, or only from the real mouse, does not react.
+- A menu that a click opens appears at the source, not at the overlay. It is visible on an
+  overlay of the whole monitor only.
+- Windows: title bars and window frames, elevated programs and store apps are refused.
+- macOS: the menu bar, the Dock, the desktop and password or permission prompts are refused.
+  There is no public way to see that an app does not answer, so that case is not reported.
+
+**Handover**
+- Phase 9 or 10, whichever merged second, checks `Feature::InteractiveMode` where
+  `Engine::update_overlay` turns the mode on.
+- Phase 11: onboarding must not ask for the Accessibility permission. It is asked for when the
+  user first turns the mode on. After an update macOS can ask again when the signature changed.
+- Phase 12: the security audit should look at `WindowInput` and `EventInput` (what is refused)
+  and at the input thread's queue under a source that hangs. Add the switch to the end-to-end
+  test if the flow is to be covered there.
+- Phase 13, on real machines: the Accessibility prompt with the signed app, and clicks and
+  scrolling in Chrome, an Electron app, Office, Explorer, Finder, Safari and a video player;
+  monitors with different scaling; a program run as administrator; hovering, where the source can
+  flicker because the real pointer is elsewhere.
+
 ## Phase 5: Overlay window behaviour (done)
 
 - The user can take hold of an overlay: drag its body to move it, an edge or a corner to
