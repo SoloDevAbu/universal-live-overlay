@@ -1841,6 +1841,7 @@ mod macos {
             return Err("the permission to send input is not granted".to_owned());
         }
         let got = helper.got(mtm, 2, Duration::from_secs(5));
+        helper::probe(mtm, &helper);
         println!("    {got:?}");
         rig.click(id, at(350.0, 200.0));
         println!("    {:?}", helper.got(mtm, 2, Duration::from_secs(2)));
