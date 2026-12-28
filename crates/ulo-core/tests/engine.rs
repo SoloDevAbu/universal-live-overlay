@@ -1825,20 +1825,6 @@ fn a_window_that_goes_back_after_privacy_mode_counts_as_what_it_is() {
 }
 
 #[test]
-fn another_capture_of_the_same_part_that_fails_costs_no_source() {
-    let (mut engine, fake) = setup();
-    let overlay = create(&mut engine, WINDOW);
-    refuse_and_stay_half_changed(&fake);
-    let no_cursor = OverlayPatch {
-        show_cursor: Some(!overlay.config.show_cursor),
-        ..Default::default()
-    };
-    assert!(engine.update_overlay(overlay.id, &no_cursor).is_err());
-    assert_eq!(engine.overlay(overlay.id), Ok(overlay));
-    assert_eq!(fake.stats().live_sessions, 1);
-}
-
-#[test]
 fn a_half_changed_window_is_put_right_with_the_next_call() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);

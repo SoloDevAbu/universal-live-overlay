@@ -918,11 +918,12 @@ impl<B: CaptureBackend> Engine<B> {
             }
             self.leave(id, new);
             self.release(id, new);
-            // Not back to the old source with another part of it to show.
-            let same_part = (spec.crop, spec.view) == (old_spec.crop, old_spec.view);
-            let may_return = self.restore_spec(id, old_spec) || same_part;
+            let restored = self.restore_spec(id, old_spec);
+            // Not back to the old source with a window nobody knows the state
+            // of: it could show what is meant to be hidden. Losing a source
+            // for once is the smaller harm.
             if let Some(old) = old
-                && !(may_return && caught(|| self.connect(id, old)).is_ok())
+                && !(restored && caught(|| self.connect(id, old)).is_ok())
             {
                 self.leave(id, old);
                 self.release(id, old);
