@@ -142,11 +142,16 @@ function PressDefaultButton {
   try {
     foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $windows)) {
       if ($window.Current.Name -notmatch "^$([regex]::Escape($name))") { continue }
-      $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Children, $default)
-      if (-not $button -or -not $button.Current.IsEnabled -or $button.Current.IsOffscreen) { continue }
-      $label = $button.Current.Name
-      $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-      return $label
+      # A question, such as whether to close the app, belongs to the window it
+      # is asked over, and that one waits meanwhile.
+      $questions = @($window.FindAll([System.Windows.Automation.TreeScope]::Children, $windows))
+      foreach ($part in $questions + $window) {
+        $button = $part.FindFirst([System.Windows.Automation.TreeScope]::Children, $default)
+        if (-not $button -or -not $button.Current.IsEnabled -or $button.Current.IsOffscreen) { continue }
+        $label = $button.Current.Name
+        $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        return $label
+      }
     }
   } catch {
     # A page or window went away at that moment. The caller tries again.
@@ -289,7 +294,7 @@ try {
   Set-ItemProperty $uninstallKey DisplayVersion '0.0.1'
   $installer = Start-Process $Setup -PassThru
   $pages = @()
-  $deadline = (Get-Date).AddMinutes(3)
+  $deadline = (Get-Date).AddMinutes(2)
   while (-not $installer.HasExited) {
     if ((Get-Date) -gt $deadline) { throw "The installer does not end. Pages: $($pages -join ' > ')" }
     $page = PressDefaultButton
