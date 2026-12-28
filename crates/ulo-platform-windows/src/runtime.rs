@@ -1767,6 +1767,12 @@ impl Runtime {
         clicks: u8,
     ) -> bool {
         self.settle_interactive(key);
+        // A release that got lost comes first: until then the source counts
+        // in the size it had at the earlier press.
+        let is_held = |state: &SurfaceState| state.interaction.held().contains(&button);
+        if self.surfaces.get(&key).is_some_and(is_held) {
+            self.forward_release(key, at, held, button);
+        }
         let Some((mut target, map)) = self.source_of(key, held) else {
             // The source went away while a button was held.
             self.interrupt(key);
@@ -1940,7 +1946,7 @@ impl Runtime {
             source_size: session.map_or(Size::new(1, 1), |session| session.source_size),
             keys: state.map_or(0, |state| state.given_keys),
             window: None,
-            drift: 0,
+            drift: Size::new(0, 0),
         }
     }
 

@@ -796,7 +796,7 @@ mod tests {
             source_size: Size::new(800, 600),
             keys: 0,
             window: None,
-            drift: 24,
+            drift: Size::new(24, 24),
         }
     }
 
@@ -807,7 +807,7 @@ mod tests {
             source_size: Size::new(3024, 1964),
             keys: 0,
             window: None,
-            drift: 24,
+            drift: Size::new(24, 24),
         }
     }
 

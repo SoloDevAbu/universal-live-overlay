@@ -140,17 +140,18 @@ impl SourceMap {
         })
     }
 
-    /// How far apart two points can be, in source pixels, and still be one
-    /// place to the user. For [`InputTarget::drift`].
-    pub fn drift(&self) -> u32 {
+    /// How far apart two points can be on each axis, in source pixels, and
+    /// still be one place to the user. For [`InputTarget::drift`].
+    pub fn drift(&self) -> Size {
         let (source, dest) = (self.layout.source, self.layout.dest);
         let axis = |source: u32, dest: u32| {
-            (u64::from(HAND_DRIFT) * u64::from(source)).div_ceil(u64::from(dest.max(1)))
+            let drift = (u64::from(HAND_DRIFT) * u64::from(source)).div_ceil(dest.max(1).into());
+            u32::try_from(drift).unwrap_or(u32::MAX)
         };
-        axis(source.width, dest.width)
-            .max(axis(source.height, dest.height))
-            .try_into()
-            .unwrap_or(u32::MAX)
+        Size::new(
+            axis(source.width, dest.width),
+            axis(source.height, dest.height),
+        )
     }
 
     /// The source pixel shown at `local`, a pixel of the overlay from its
@@ -381,7 +382,7 @@ pub struct InputTarget {
     pub window: Option<u64>,
     /// How far apart two scrolls can be, in source pixels, and still be for
     /// the same thing. See [`SourceMap::drift`].
-    pub drift: u32,
+    pub drift: Size,
 }
 
 impl InputTarget {
@@ -598,8 +599,8 @@ fn is_merged(jobs: &mut VecDeque<Job>, target: &InputTarget, input: SourceInput)
 
 /// Adds a scroll to an earlier one near it, which stays where it began.
 fn is_added(earlier: &mut SourceInput, target: &InputTarget, newer: SourceInput) -> bool {
-    let apart = |a: i32, b: i32| a.abs_diff(b) > target.drift;
-    if apart(earlier.at.x, newer.at.x) || apart(earlier.at.y, newer.at.y) {
+    let (from, to, drift) = (earlier.at, newer.at, target.drift);
+    if from.x.abs_diff(to.x) > drift.width || from.y.abs_diff(to.y) > drift.height {
         return false;
     }
     let (PointerInput::Scroll { x, y }, PointerInput::Scroll { x: dx, y: dy }) =
@@ -1012,8 +1013,9 @@ mod tests {
                 .drift()
         };
         let source = Size::new(3840, 2160);
-        assert_eq!(drift(source, None), 144);
-        assert_eq!(drift(source, Some(Rect::new(500, 500, 320, 180))), 12);
+        assert_eq!(drift(source, None), Size::new(144, 144));
+        let crop = Rect::new(500, 500, 320, 180);
+        assert_eq!(drift(source, Some(crop)), Size::new(12, 12));
     }
 
     #[test]
@@ -1086,7 +1088,7 @@ mod tests {
             source_size: Size::new(200, 100),
             keys: 0,
             window: None,
-            drift: 24,
+            drift: Size::new(24, 24),
         };
         assert_eq!(
             target.place(at(10, 20), (50.0, 60.0), (200.0, 100.0)),
@@ -1155,7 +1157,7 @@ mod tests {
         source_size: SOURCE,
         keys: 0,
         window: None,
-        drift: 24,
+        drift: Size::new(24, 24),
     };
     const LEFT: PointerButton = PointerButton::Left;
     const WAIT: Duration = Duration::from_secs(10);

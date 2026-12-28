@@ -907,6 +907,11 @@ fn forward_press(
     button: PointerButton,
     clicks: u8,
 ) -> bool {
+    // A release that got lost comes first: until then the source counts in
+    // the size it had at the earlier press.
+    if hands.interaction.held().contains(&button) {
+        forward_release(hands, at, keys, button);
+    }
     let Some((target, map)) = source_of(hands, keys) else {
         return false;
     };
