@@ -632,6 +632,9 @@ mod tests {
         rig.run(ShortcutAction::Emergency, None);
         rig.assert_nothing_visible_or_click_through();
         assert_eq!(rig.host.overlays().len(), 1);
+        for session in rig.fake.sessions() {
+            assert_eq!(session.tuning.demand, None);
+        }
 
         // The window can neither be hidden nor closed at the first try.
         rig.run(ShortcutAction::ToggleAll, None);
@@ -640,7 +643,8 @@ mod tests {
         rig.fake.panic_next(FakeCall::Disconnect);
         rig.run(ShortcutAction::Emergency, None);
         assert!(rig.host.overlays().is_empty());
-        assert_eq!(rig.fake.stats().live_surfaces, 0);
+        let stats = rig.fake.stats();
+        assert_eq!((stats.live_sessions, stats.live_surfaces), (0, 0));
     }
 
     #[test]

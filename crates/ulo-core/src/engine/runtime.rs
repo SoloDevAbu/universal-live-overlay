@@ -480,6 +480,8 @@ impl<B: CaptureBackend> Engine<B> {
             .ok_or(EngineError::NotFound(id))?;
         entry.config = config;
         entry.interaction = interaction;
+        // The window has just taken in all of it.
+        entry.privacy_unapplied = false;
         let _ = entry.lifecycle.set_visible(spec.visible);
         let _ = entry.lifecycle.set_frozen(frozen);
         let session = entry.session;
@@ -1022,8 +1024,15 @@ impl<B: CaptureBackend> Engine<B> {
         if let (Some(shared), Some(entry)) =
             (self.sessions.get_mut(session), self.overlays.get_mut(&id))
         {
-            self.backend
-                .disconnect(&mut shared.session, &mut entry.surface);
+            // What follows has to happen in any case, or the capture would
+            // go on for an overlay that is gone.
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                self.backend
+                    .disconnect(&mut shared.session, &mut entry.surface);
+            }));
+            if done.is_err() {
+                tracing::error!(overlay = id.0, "leaving a capture session went wrong");
+            }
         }
     }
 
@@ -1056,7 +1065,13 @@ impl<B: CaptureBackend> Engine<B> {
         if shared.tuning == tuning {
             return;
         }
-        match shared.session.tune(&tuning) {
+        // A capture that goes on for a hidden overlay is only waste, but
+        // nothing may ask for this again for a long time: it gets a second try.
+        let mut tune = || {
+            catch_unwind(AssertUnwindSafe(|| shared.session.tune(&tuning)))
+                .unwrap_or_else(|_| Err(BackendError::Failed("the session panicked".into())))
+        };
+        match tune().or_else(|_| tune()) {
             Ok(()) => shared.tuning = tuning,
             // Not recorded, so the next change tries again.
             Err(error) => tracing::warn!(%error, "could not retune a capture session"),
