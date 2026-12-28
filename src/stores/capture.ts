@@ -13,6 +13,7 @@ import {
   getCaptureStatus,
   listSources,
   requestCapturePermission,
+  requestInputPermission,
   type SourceList,
 } from "@/ipc/commands";
 import { describeError, errorCode } from "@/lib/errors";
@@ -35,6 +36,11 @@ interface CaptureStore {
   refreshSources: () => Promise<void>;
   /** Shows the system's permission prompt. Call only from a button the user pressed. */
   requestPermission: () => Promise<void>;
+  /**
+   * Has the system ask for the permission interactive mode needs. Call only
+   * from a button the user pressed. What came of it is in `status`.
+   */
+  requestInputPermission: () => Promise<void>;
 }
 
 const NO_SOURCES: SourceList = { monitors: [], windows: [] };
@@ -82,5 +88,13 @@ export const useCaptureStore = create<CaptureStore>()((set, get) => ({
       set({ permissionRefused: true });
     }
     await get().refreshSources();
+  },
+  requestInputPermission: async () => {
+    try {
+      await requestInputPermission();
+    } catch {
+      // The status read next says that it is still missing.
+    }
+    await get().loadStatus();
   },
 }));

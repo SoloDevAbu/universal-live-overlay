@@ -14,7 +14,7 @@ use crate::engine::backend::{BackendError, CaptureBackend, SessionEndReason};
 use crate::engine::lifecycle::Lifecycle;
 use crate::engine::matching::{Search, SourceCandidate, holds, visible_part};
 use crate::engine::overlay::{OverlayConfig, OverlayId, OverlayInfo, OverlayPatch, OverlaySource};
-use crate::engine::runtime::{Engine, EngineError, Entry};
+use crate::engine::runtime::{Engine, EngineError, Entry, InteractiveMode};
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
 use crate::geometry::Rect;
 use crate::plan::SourceSizes;
@@ -229,6 +229,7 @@ impl<B: CaptureBackend> Engine<B> {
                 session: None,
                 lost: Some(SessionEndReason::NotRestored),
                 privacy_unapplied: false,
+                interaction: InteractiveMode::default(),
                 recovery: Recovery {
                     waiting: true,
                     home,
@@ -567,7 +568,7 @@ impl<B: CaptureBackend> Engine<B> {
             self.plan
                 .check_overlay(Some(&entry.config), &config, sizes)?;
         }
-        self.commit(id, config, frozen, true)
+        self.commit(id, config, frozen, InteractiveMode::default(), true)
     }
 
     fn forget_failures(&mut self, id: OverlayId) {
@@ -658,8 +659,9 @@ impl<B: CaptureBackend> Engine<B> {
             };
             let mut config = entry.config.clone();
             let frozen = entry.lifecycle.is_frozen();
+            let interaction = entry.interaction;
             config.frame = frame;
-            match self.commit(id, config, frozen, false) {
+            match self.commit(id, config, frozen, interaction, false) {
                 Ok(_) => {
                     moved = true;
                     if let Some(entry) = self.overlays.get_mut(&id) {

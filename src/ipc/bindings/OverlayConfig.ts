@@ -12,7 +12,10 @@ import type { ViewSpec } from "./ViewSpec";
  * - it holds configuration and a source description only, never frames;
  * - a new option is a new field with `#[serde(default)]`, never a migration;
  * - whether an overlay is frozen is not part of it, because the frozen
- *   picture itself is not kept.
+ *   picture itself is not kept;
+ * - neither is whether it is interactive, because the user turns that on
+ *   for a source they see: an overlay that comes back never sends clicks
+ *   to a window on its own.
  */
 export type OverlayConfig = { name: string, source: OverlaySource, 
 /**

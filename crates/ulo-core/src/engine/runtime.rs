@@ -4,6 +4,7 @@
 mod recovery;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use crate::controls::OverlayControl;
 use crate::desktop::DesktopLayout;
@@ -21,6 +22,7 @@ use crate::engine::overlay::{
 use crate::engine::runtime::recovery::Recovery;
 use crate::engine::sessions::SessionManager;
 use crate::engine::source::{SourceInfo, SourceList};
+use crate::forward::InputRefusal;
 use crate::geometry::{Rect, Size};
 use crate::plan::{Capabilities, Feature, NeedsPro, SourceSizes, Tier};
 use crate::refresh::RefreshRate;
@@ -58,10 +60,27 @@ struct Entry<S> {
     /// The window refused the last switch of privacy mode: it is not in the
     /// state the mode asks for. Tried again with the next call.
     privacy_unapplied: bool,
+    interaction: InteractiveMode,
     /// What the engine keeps for getting a lost source back.
     recovery: Recovery,
     /// See [`CreateOverlay::preview`].
     preview: bool,
+}
+
+/// Interactive mode of one overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct InteractiveMode {
+    on: bool,
+    /// Why the source did not take the last input. `None` while off.
+    refused: Option<InputRefusal>,
+}
+
+impl InteractiveMode {
+    fn applied_to(self, mut spec: SurfaceSpec) -> SurfaceSpec {
+        spec.interactive = self.on;
+        spec.input_refused = self.refused.is_some();
+        spec
+    }
 }
 
 impl<S> Entry<S> {
@@ -74,7 +93,7 @@ impl<S> Entry<S> {
         // A window without any picture yet would be an invisible thing in
         // the way of the mouse.
         spec.visible &= !self.recovery.waiting;
-        spec
+        self.interaction.applied_to(spec)
     }
 }
 
@@ -154,6 +173,14 @@ impl<B: CaptureBackend> Engine<B> {
 
     pub fn request_permission(&mut self) -> PermissionState {
         self.backend.request_permission()
+    }
+
+    pub fn input_permission(&self) -> PermissionState {
+        self.backend.input_permission()
+    }
+
+    pub fn request_input_permission(&mut self) -> PermissionState {
+        self.backend.request_input_permission()
     }
 
     pub fn list_sources(&mut self) -> Result<SourceList, EngineError> {
@@ -286,6 +313,7 @@ impl<B: CaptureBackend> Engine<B> {
                 session: None,
                 lost: None,
                 privacy_unapplied: false,
+                interaction: InteractiveMode::default(),
                 recovery: Recovery::default(),
                 preview,
             },
@@ -321,6 +349,7 @@ impl<B: CaptureBackend> Engine<B> {
         let old_session = entry.session;
         let old_config = entry.config.clone();
         let old_frozen = entry.lifecycle.is_frozen();
+        let old_interaction = entry.interaction;
         let preview = entry.preview;
 
         // Another source, or the same one again after it was lost.
@@ -341,7 +370,7 @@ impl<B: CaptureBackend> Engine<B> {
             Some(source) => Some(source.size()),
             None => self.source_size(old_session),
         };
-        let config = old_config.patched(patch, new_source.as_ref(), source_size)?;
+        let mut config = old_config.patched(patch, new_source.as_ref(), source_size)?;
         if !preview {
             // Capturing the same source again can lose a crop that no longer
             // fits. The user did not ask for that, so it is no reason to refuse.
@@ -362,8 +391,19 @@ impl<B: CaptureBackend> Engine<B> {
             };
             self.plan.check_overlay(Some(&before), &config, sizes)?;
         }
+        let interaction =
+            self.interaction_after(patch, old_interaction, source_size.is_some(), preview)?;
+        if interaction.on {
+            config.click_through = false;
+        }
+        // The user turned interactive mode on for the source they saw.
+        let interaction = if new_target.is_some() && patch.interactive.is_none() {
+            InteractiveMode::default()
+        } else {
+            interaction
+        };
         let frozen = patch.frozen.unwrap_or(old_frozen);
-        let mut info = self.commit(id, config, frozen, new_source.is_some())?;
+        let mut info = self.commit(id, config, frozen, interaction, new_source.is_some())?;
         if self.overlays.get(&id).and_then(|entry| entry.session) != old_session {
             self.fit_crop_to_source(id);
             info = self.overlay(id)?;
@@ -385,6 +425,7 @@ impl<B: CaptureBackend> Engine<B> {
         id: OverlayId,
         config: OverlayConfig,
         frozen: bool,
+        interaction: InteractiveMode,
         reconnect: bool,
     ) -> Result<OverlayInfo, EngineError> {
         let key = self.session_key(&config);
@@ -400,9 +441,11 @@ impl<B: CaptureBackend> Engine<B> {
         let thawed = entry.lifecycle.is_frozen() && !frozen;
 
         let snapping = self.snapping();
-        let mut spec = config
-            .surface_spec(frozen, self.privacy_mode)
-            .with_snapping(snapping);
+        let mut spec = interaction.applied_to(
+            config
+                .surface_spec(frozen, self.privacy_mode)
+                .with_snapping(snapping),
+        );
         spec.visible &= !waiting;
         let old_spec = entry.spec(self.privacy_mode, snapping);
         let changed = if switch_session {
@@ -425,6 +468,7 @@ impl<B: CaptureBackend> Engine<B> {
             .get_mut(&id)
             .ok_or(EngineError::NotFound(id))?;
         entry.config = config;
+        entry.interaction = interaction;
         let _ = entry.lifecycle.set_visible(spec.visible);
         let _ = entry.lifecycle.set_frozen(frozen);
         let session = entry.session;
@@ -437,6 +481,42 @@ impl<B: CaptureBackend> Engine<B> {
             self.retune(session);
         }
         self.overlay(id)
+    }
+
+    /// Interactive mode after `patch`. Turning it off never fails.
+    fn interaction_after(
+        &self,
+        patch: &OverlayPatch,
+        old: InteractiveMode,
+        has_source: bool,
+        preview: bool,
+    ) -> Result<InteractiveMode, EngineError> {
+        match patch.interactive {
+            Some(false) => Ok(InteractiveMode::default()),
+            None if patch.click_through == Some(true) => Ok(InteractiveMode::default()),
+            Some(true) if patch.click_through == Some(true) => {
+                Err(ConfigError::InteractiveAndClickThrough.into())
+            }
+            Some(true) if !old.on => {
+                self.plan.require(Feature::InteractiveMode)?;
+                // The preview of a capture is only looked at, and the
+                // emergency shortcut leaves it alone.
+                if preview || !self.backend.capabilities().can_forward_input {
+                    return Err(ConfigError::InteractiveUnsupported.into());
+                }
+                if !has_source {
+                    return Err(ConfigError::InteractiveWithoutSource.into());
+                }
+                if self.backend.input_permission() == PermissionState::Denied {
+                    return Err(BackendError::InputPermissionDenied.into());
+                }
+                Ok(InteractiveMode {
+                    on: true,
+                    refused: None,
+                })
+            }
+            Some(true) | None => Ok(old),
+        }
     }
 
     /// Closes an overlay. Its capture session stops when no other overlay
@@ -463,6 +543,13 @@ impl<B: CaptureBackend> Engine<B> {
             let _ = self.close_overlay(*id);
         }
         ids.len()
+    }
+
+    /// Closes every overlay before the process ends, and sees to it that no
+    /// button stays down in a source, unless that takes longer than `timeout`.
+    pub fn shut_down(&mut self, timeout: Duration) {
+        self.close_all();
+        self.backend.finish_input(timeout);
     }
 
     /// Takes in something the backend reported. Returns whether any overlay
@@ -526,6 +613,13 @@ impl<B: CaptureBackend> Engine<B> {
                         };
                         self.update_overlay(overlay, &patch).is_ok()
                     }
+                    OverlayControl::LeaveInteractive => {
+                        let patch = OverlayPatch {
+                            interactive: Some(false),
+                            ..Default::default()
+                        };
+                        self.update_overlay(overlay, &patch).is_ok()
+                    }
                 };
                 if !done {
                     // The overlay was closed while the press was on its way,
@@ -533,6 +627,26 @@ impl<B: CaptureBackend> Engine<B> {
                     tracing::debug!("a press on an overlay control had no effect");
                 }
                 done
+            }
+            BackendEvent::InputOutcome { overlay, refused } => {
+                let snapping = self.snapping();
+                let privacy_mode = self.privacy_mode;
+                let Some(entry) = self.overlays.get_mut(&overlay) else {
+                    return false;
+                };
+                // Interactive mode can have ended while this was on its way.
+                if !entry.interaction.on || entry.interaction.refused == refused {
+                    return false;
+                }
+                if let Some(refusal) = refused {
+                    tracing::debug!(?refusal, overlay = overlay.0, "a source did not take input");
+                }
+                entry.interaction.refused = refused;
+                let spec = entry.spec(privacy_mode, snapping);
+                if let Err(error) = entry.surface.apply(&spec) {
+                    tracing::warn!(%error, overlay = overlay.0, "could not show what became of an input");
+                }
+                true
             }
             BackendEvent::DesktopChanged => {
                 // Looked at in `recover`, once the system has settled: it
@@ -749,6 +863,9 @@ impl<B: CaptureBackend> Engine<B> {
             }
             self.recovering = false;
         }
+        for id in &users {
+            self.end_interaction_without_source(*id);
+        }
         !users.is_empty()
     }
 
@@ -783,6 +900,7 @@ impl<B: CaptureBackend> Engine<B> {
             {
                 self.release(id, old);
                 self.mark_lost(id, SessionEndReason::Failed);
+                self.end_interaction_without_source(id);
             }
             return Err(error);
         }
@@ -944,6 +1062,25 @@ impl<B: CaptureBackend> Engine<B> {
         }
     }
 
+    /// Ends interactive mode of an overlay that has lost its source: what
+    /// the overlay shows when it comes back can be another window, and the
+    /// user has not asked to click into that one.
+    fn end_interaction_without_source(&mut self, id: OverlayId) {
+        let snapping = self.snapping();
+        let Some(entry) = self.overlays.get_mut(&id) else {
+            return;
+        };
+        if entry.session.is_some() || !entry.interaction.on {
+            return;
+        }
+        entry.interaction = InteractiveMode::default();
+        let spec = entry.spec(self.privacy_mode, snapping);
+        // Without a source nothing is forwarded, whatever the window says.
+        if let Err(error) = entry.surface.apply(&spec) {
+            tracing::warn!(%error, overlay = id.0, "could not end interactive mode on an overlay");
+        }
+    }
+
     fn mark_restored(&mut self, id: OverlayId) {
         if let Some(entry) = self.overlays.get_mut(&id) {
             entry.lost = None;
@@ -1011,6 +1148,8 @@ impl<B: CaptureBackend> Engine<B> {
             config: entry.config.clone(),
             state: entry.lifecycle.state(),
             frozen: entry.lifecycle.is_frozen(),
+            interactive: entry.interaction.on,
+            input_refused: entry.interaction.refused,
             source_size: self.source_size(entry.session),
             lost_reason: entry.lost,
             looks_for_source: entry.wants_source(),

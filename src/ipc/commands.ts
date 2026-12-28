@@ -108,6 +108,16 @@ export function requestCapturePermission(): Promise<PermissionState> {
 }
 
 /**
+ * Asks the user for the permission to send input to other applications,
+ * which interactive mode needs on macOS. Call it only from a button the user
+ * pressed. The user grants it in the system's settings, so the answer is
+ * usually still `denied`; ask `getCaptureStatus` again later.
+ */
+export function requestInputPermission(): Promise<PermissionState> {
+  return invoke<PermissionState>("input_request_permission");
+}
+
+/**
  * The monitors and windows that can be captured right now. Titles and
  * application names are for display only and must never be logged. Rejects
  * with `permissionDenied` or `unsupported`.

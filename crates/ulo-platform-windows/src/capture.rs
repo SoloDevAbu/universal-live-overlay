@@ -254,7 +254,9 @@ impl WgcSession {
     /// that was left full holds the oldest frames, not the newest. Giving the
     /// pool new buffers discards those and makes the system fill one with
     /// the current picture. The capture session itself keeps running: a new
-    /// session would cost a system handle that is never returned.
+    /// session would cost a system handle that is never returned. When the
+    /// pool was already empty, a source that stands still sometimes sends
+    /// nothing; the caller then has to start a new capture after all.
     pub(crate) fn request_fresh_frame(&mut self) -> Result<()> {
         self.pool
             .Recreate(
