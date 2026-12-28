@@ -1323,13 +1323,20 @@ impl Runtime {
         });
     }
 
-    fn want_fresh_frame(&mut self, session: Option<SessionId>) {
-        let now = self.now();
+    /// Sees to it that the source sends its present picture soon, unless a
+    /// frame comes by itself. `empty`: an overlay has nothing to show yet.
+    fn want_fresh_frame(&mut self, session: Option<SessionId>, empty: bool) {
+        let due = self.now() + FRESH_FRAME_WAIT;
         if let Some(session) = session.and_then(|id| self.sessions.get_mut(&id))
             && session.capture.is_some()
-            && session.fresh_due.is_none()
         {
-            session.fresh_due = Some(now + FRESH_FRAME_WAIT);
+            if empty {
+                // Not held up by a pause that is meant for overlays which
+                // have a picture, only not the newest.
+                session.restarted_at = None;
+                session.fresh_due = session.fresh_due.map(|earlier| earlier.min(due));
+            }
+            session.fresh_due.get_or_insert(due);
         }
     }
 
@@ -1523,16 +1530,22 @@ impl Runtime {
         let old = state.spec;
         let excluded = self.excluded(spec);
         let state = self.surfaces.get_mut(&key).ok_or_else(released)?;
-        let window = &state.native.window;
-        let mut wants_frame = false;
-
-        // Each field is recorded as soon as the window has it, so that after
-        // a failure the next description is compared with what is really there.
         // The engine answers every report of a move with the reported frame.
         // By then the user may have put the overlay elsewhere or hold it
         // again: an answer moves nothing.
         let answer = state.reported.answers(spec.frame);
         let moved = spec.frame != old.frame && !answer;
+        if moved {
+            // The description wins over a press that goes through to the
+            // source: seen from the new place, the pointer would jump.
+            self.interrupt(key);
+        }
+        let state = self.surfaces.get_mut(&key).ok_or_else(released)?;
+        let window = &state.native.window;
+        let mut wants_frame = false;
+
+        // Each field is recorded as soon as the window has it, so that after
+        // a failure the next description is compared with what is really there.
         if moved {
             // A frame from elsewhere; what is still on its way answers
             // reports that no longer count.
@@ -1676,11 +1689,6 @@ impl Runtime {
             show_forwarding_cursor(spec.input_refused);
         }
         let overlay = state.overlay;
-        if moved {
-            // The description wins over a press that goes through to the
-            // source too: seen from the new place, the pointer would jump.
-            self.interrupt(key);
-        }
         if !forwards {
             self.interrupt(key);
             if old.interactive && !spec.interactive {
@@ -1721,8 +1729,8 @@ impl Runtime {
             // than the freeze.
             return;
         }
-        let session = state.session;
-        self.want_fresh_frame(session);
+        let (session, empty) = (state.session, state.blank);
+        self.want_fresh_frame(session, empty);
     }
 
     /// Puts the windows back where they belong some time after the monitors
@@ -2139,6 +2147,9 @@ impl Runtime {
         }
         if state.interaction.is_holding() {
             state.native.window.release_pointer();
+            // Nothing said so if the pointer left while it was held. This
+            // makes the system say it now.
+            state.native.window.watch_pointer();
         }
         let inputs = state.interaction.interrupted();
         self.forward(target, inputs);
@@ -2381,7 +2392,7 @@ impl Runtime {
         state.pacer.reset();
         let wants_frame = state.spec.visible && (!state.spec.frozen || state.blank);
         if wants_frame {
-            self.want_fresh_frame(Some(session));
+            self.want_fresh_frame(Some(session), true);
         }
         Ok(())
     }

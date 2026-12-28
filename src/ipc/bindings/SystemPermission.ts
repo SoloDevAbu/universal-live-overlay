@@ -3,4 +3,4 @@
 /**
  * A permission the user gives in the system's own settings (macOS).
  */
-export type SystemPermission = "screenRecording";
+export type SystemPermission = "screenRecording" | "accessibility";

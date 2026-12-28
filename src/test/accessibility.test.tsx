@@ -120,6 +120,17 @@ describe("dialogs and menus", () => {
     await expectAccessible();
   });
 
+  it("the explanation of the permission for interactive mode", async () => {
+    fullBackend({ appInfo: { platform: "macos" }, inputPermission: "denied" });
+    const { user } = renderApp("/overlays");
+    await user.click(await screen.findByRole("switch", { name: "Interactive" }));
+    await screen.findByRole("dialog");
+    await expectAccessible();
+    await user.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("button", { name: "Open System Settings" });
+    await expectAccessible();
+  });
+
   it("the menu of a layout", async () => {
     fullBackend();
     const { user } = renderApp("/layouts");

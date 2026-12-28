@@ -68,6 +68,8 @@ describe("Interactive mode", () => {
     expect(backend.callsOf("input_request_permission")).toHaveLength(1);
 
     // The user turns it on in System Settings and comes back.
+    await user.click(screen.getByRole("button", { name: "Open System Settings" }));
+    expect(backend.callsOf("permission_settings_open")).toEqual([{ permission: "accessibility" }]);
     backend.setInputPermission("granted");
     await user.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

@@ -188,6 +188,10 @@ struct Hands {
     dragging: Option<Dragging>,
     /// The control the button went down on.
     pressed: Option<OverlayControl>,
+    /// Buttons the user still holds although their press, which went through
+    /// to the source, was ended. AppKit goes on telling of that pointer
+    /// wherever it is, and it is nobody's until they come up.
+    cut_short: Vec<PointerButton>,
     hover: bool,
     /// What the source knows of the pointer.
     interaction: Interaction,
@@ -285,6 +289,11 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
+            // Sent only while no button is down, so any release that was not
+            // told of, for example while the overlay was hidden, has happened.
+            if let Ok(mut hands) = self.ivars().hands.try_borrow_mut() {
+                hands.cut_short.clear();
+            }
             self.event(PointerAction::Move, event);
         }
 
@@ -415,14 +424,10 @@ impl OverlayView {
                 });
             }
         }
-        if unreachable {
-            hands.hover = false;
-            hands.hot = None;
-        }
         if let Some(placed) = placed {
             // So does a press that goes through to the source: seen from the
             // new place, the pointer would jump there.
-            interrupt(hands);
+            let_go(hands);
             hands.placed = placed;
         }
         let before = std::mem::replace(&mut hands.manner, manner);
@@ -432,6 +437,10 @@ impl OverlayView {
             if before.forwards_input() {
                 withdraw(hands);
             }
+        }
+        if unreachable {
+            hands.hover = false;
+            hands.hot = None;
         }
         if before.interactive
             && !manner.interactive
@@ -579,7 +588,7 @@ impl OverlayView {
             && !desktop_is_settling()
         {
             // A press aimed at the old place would end up somewhere else.
-            interrupt(hands);
+            let_go(hands);
             hands.placed = real;
             if let Some(binding) = &hands.binding {
                 binding.places.set(binding.key, real, hands.manner.visible);
@@ -605,8 +614,10 @@ impl OverlayView {
         }
         match action {
             PointerAction::Down { button, clicks } => {
-                if !forward_press(hands, at, keys, button, clicks) && button == PointerButton::Left
-                {
+                let forwarded = forward_press(hands, at, keys, button, clicks);
+                // This is a press of its own, whatever became of the last.
+                hands.cut_short.retain(|cut| *cut != button);
+                if !forwarded && button == PointerButton::Left {
                     self.down(hands, at);
                 }
             }
@@ -616,8 +627,12 @@ impl OverlayView {
                 }
             }
             PointerAction::Up { button } => {
-                if forward_release(hands, at, keys, button) {
-                    if !hands.interaction.is_holding() {
+                let forwarded = forward_release(hands, at, keys, button);
+                let cut_short = hands.cut_short.contains(&button);
+                hands.cut_short.retain(|cut| *cut != button);
+                if forwarded || cut_short {
+                    let holds_overlay = hands.dragging.is_some() || hands.pressed.is_some();
+                    if !hands.interaction.is_holding() && !holds_overlay {
                         // Nothing says that the pointer left while it was held.
                         hands.hover = hands.placed.contains(at);
                         if !hands.hover {
@@ -679,6 +694,14 @@ impl OverlayView {
     }
 
     fn moved(&self, hands: &mut Hands, at: Point, keys: DragKeys) {
+        let holds_overlay = hands.dragging.is_some() || hands.pressed.is_some();
+        if !hands.cut_short.is_empty() && !holds_overlay {
+            // Wherever this is, it belongs to a press that is over.
+            hands.hover = false;
+            hands.hot = None;
+            self.show_controls(hands);
+            return;
+        }
         hands.hover = true;
         if hands.pressed.is_some() {
             return;
@@ -897,8 +920,12 @@ fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMa
     let same = found.as_ref().map(|(target, _)| target.source)
         == hands.given_to.map(|target| target.source);
     if !same {
-        interrupt(hands);
-        withdraw(hands);
+        if desktop_is_settling() {
+            let_go(hands);
+        } else {
+            interrupt(hands);
+            withdraw(hands);
+        }
     }
     found
 }
@@ -1025,13 +1052,26 @@ fn withdraw(hands: &Hands) {
     }
 }
 
-/// Ends what the source is in the middle of: held buttons come up.
-fn interrupt(hands: &mut Hands) {
+/// Ends what the source is in the middle of: held buttons come up. The
+/// overlay stays with this source, so clicks that are still on their way to
+/// it arrive.
+fn let_go(hands: &mut Hands) {
     hands.on_source = false;
+    if hands.interaction.is_holding() {
+        hands.cut_short.extend_from_slice(hands.interaction.held());
+        hands.hover = false;
+        hands.hot = None;
+    }
     let inputs = hands.interaction.interrupted();
-    if let Some(target) = hands.given_to.take() {
+    if let Some(target) = hands.given_to {
         forward_to(hands, target, inputs);
     }
+}
+
+/// Like [`let_go`], when the overlay no longer forwards to this source.
+fn interrupt(hands: &mut Hands) {
+    let_go(hands);
+    hands.given_to = None;
 }
 
 fn forward(hands: &mut Hands, target: InputTarget, inputs: impl IntoIterator<Item = SourceInput>) {

@@ -137,6 +137,15 @@ struct State {
     running: Option<CancelToken>,
 }
 
+impl State {
+    /// The app is not where it was installed any more. For the rest of this
+    /// run that is all there is to say: no update could be put in place, and
+    /// looking for one would only hide the warning.
+    fn is_displaced(&self) -> bool {
+        self.status.problem == Some(UpdateProblem::AppDisplaced)
+    }
+}
+
 pub struct UpdateService {
     source: Arc<dyn UpdateSource>,
     hooks: UpdateHooks,
@@ -262,6 +271,7 @@ impl UpdateService {
             }
             state.allowed = allowed;
             if allowed
+                || state.is_displaced()
                 || matches!(
                     state.status.stage,
                     UpdateStage::Ready | UpdateStage::Installing
@@ -318,7 +328,7 @@ impl UpdateService {
                     "Checking for updates is switched off in the settings.",
                 ));
             }
-            let started = from.contains(&state.status.stage);
+            let started = from.contains(&state.status.stage) && !state.is_displaced();
             if started {
                 state.status.stage = to;
                 state.status.problem = None;
@@ -426,7 +436,7 @@ impl UpdateService {
             state.status.stage,
             UpdateStage::Idle | UpdateStage::Available
         );
-        if !(state.allowed && state.by_itself && waits) {
+        if !(state.allowed && state.by_itself && waits) || state.is_displaced() {
             return None;
         }
         let seconds = next_check_in(unix_now(), state.status.checked_at, state.failed_at);
@@ -568,6 +578,11 @@ impl UpdateService {
                 self.change(|state| {
                     state.status.problem = Some(problem);
                     state.status.stage = UpdateStage::Ready;
+                    if problem == UpdateProblem::AppDisplaced {
+                        // There is nothing left that could be replaced.
+                        state.status.stage = UpdateStage::Idle;
+                        state.status.update = None;
+                    }
                 });
             }
         }
@@ -1152,6 +1167,33 @@ mod tests {
         // Once.
         let later = Rig::on(rig.source.clone(), rig.storage.clone(), true, false);
         assert!(!later.service.follows_an_update());
+    }
+
+    #[test]
+    fn an_app_that_lost_its_place_is_not_offered_the_installation_again() {
+        let rig = Rig::new(FakeUpdates::default());
+        rig.to_ready();
+        rig.service.may_look_by_itself();
+        rig.source
+            .answer_install(false, Err(UpdateProblem::AppDisplaced));
+        rig.service.install().expect("install");
+        rig.wait_for(UpdateStage::Installing);
+        let status = rig.wait_for(UpdateStage::Idle);
+        assert_eq!(status.problem, Some(UpdateProblem::AppDisplaced));
+        assert_eq!(status.update, None);
+        assert_eq!(rig.restarted.load(Ordering::SeqCst), 0);
+
+        // The warning stays, whatever the user or the clock does.
+        rig.service.state().status.checked_at = None;
+        rig.service.check().expect("check");
+        rig.service.set_allowed(false);
+        rig.service.set_allowed(true);
+        rig.silent();
+        assert_eq!(
+            rig.service.status().problem,
+            Some(UpdateProblem::AppDisplaced)
+        );
+        assert_eq!(rig.source.went_online(), ["check", "download"]);
     }
 
     #[test]

@@ -35,9 +35,9 @@ interface UpdatesStore {
  * and a failure of what the user asked for, which they have to hear about.
  */
 export function bannerKey(status: UpdateStatus): string | undefined {
-  if (!status.update) return undefined;
+  if (!status.update && status.problem !== "appDisplaced") return undefined;
   const ready = status.stage === "ready" || status.stage === "installing";
-  return [status.update.version, ready ? "ready" : "available", status.problem].join(":");
+  return [status.update?.version, ready ? "ready" : "available", status.problem].join(":");
 }
 
 /** Said once, in the first moments after an update. */
