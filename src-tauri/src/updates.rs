@@ -5,8 +5,9 @@
 //!
 //! - With "Check for updates" switched off nothing goes online, also not on
 //!   request, and what is under way is broken off.
-//! - The app looks by itself once a day, and never before the user has seen
-//!   the switch in the introduction. A look that fails is not reported unless
+//! - The app looks by itself once a day, and never before the user has been
+//!   told so on the first page of the introduction. Who skips the rest has
+//!   some time to reach the switch. A look that fails is not reported unless
 //!   the user asked for it: being offline is normal.
 //! - Nothing is downloaded or installed without the user asking for it.
 //! - Before the app is replaced every overlay is closed the way "Quit" does.
@@ -25,7 +26,7 @@ use ulo_storage::Fact;
 use crate::shortcuts::WithStorage;
 
 /// The app does not look for updates in its first moments, when it has
-/// overlays to open.
+/// overlays to open, nor right after the introduction.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
 
 /// Breaks off work that is under way on another thread.
@@ -120,6 +121,8 @@ struct State {
     allowed: bool,
     /// Whether the app may look without being asked.
     by_itself: bool,
+    /// No look by itself before this.
+    earliest: Option<Instant>,
     failed_at: Option<i64>,
     /// The work that is under way, if it can be broken off.
     running: Option<CancelToken>,
@@ -130,7 +133,7 @@ pub struct UpdateService {
     hooks: UpdateHooks,
     state: Mutex<State>,
     wake: Mutex<Sender<Wake>>,
-    earliest: Instant,
+    first_check_delay: Duration,
 }
 
 impl std::fmt::Debug for UpdateService {
@@ -161,6 +164,7 @@ impl UpdateService {
         let mut state = State {
             allowed,
             by_itself,
+            earliest: Some(Instant::now() + first_check_delay),
             ..State::default()
         };
         state.status.supported = source.supported();
@@ -192,7 +196,7 @@ impl UpdateService {
             hooks,
             state: Mutex::new(state),
             wake: Mutex::new(sender),
-            earliest: Instant::now() + first_check_delay,
+            first_check_delay,
         });
         if supported {
             let weak = Arc::downgrade(&service);
@@ -257,7 +261,10 @@ impl UpdateService {
                 return None;
             }
             state.status.stage = UpdateStage::Idle;
-            state.status.update = None;
+            if state.status.update.take().is_some() {
+                // Without it, "nothing newer" would be a wrong answer to keep.
+                state.status.checked_at = None;
+            }
             state.status.progress_percent = None;
             state.status.problem = None;
             // Marked under the lock, so work that ends at this moment sees it
@@ -272,7 +279,11 @@ impl UpdateService {
 
     /// From now on the app may look for updates by itself.
     pub fn may_look_by_itself(&self) {
-        self.state().by_itself = true;
+        {
+            let mut state = self.state();
+            state.by_itself = true;
+            state.earliest = Some(Instant::now() + self.first_check_delay);
+        }
         self.wake(Wake::Look);
     }
 
@@ -378,7 +389,10 @@ impl UpdateService {
         }
         let seconds = next_check_in(unix_now(), state.status.checked_at, state.failed_at);
         let due = Duration::from_secs(u64::try_from(seconds).unwrap_or(0));
-        Some(due.max(self.earliest.saturating_duration_since(Instant::now())))
+        let held_back = state.earliest.map_or(Duration::ZERO, |earliest| {
+            earliest.saturating_duration_since(Instant::now())
+        });
+        Some(due.max(held_back))
     }
 
     /// Allows work to go online, unless the user has switched that off since
@@ -399,7 +413,10 @@ impl UpdateService {
         };
         let answer = self.source.check(&token);
         let now = unix_now();
-        let answered = answer.is_ok();
+        let nothing_newer = match &answer {
+            Ok(update) => Some(update.is_none()),
+            Err(_) => None,
+        };
         let in_time = self.change(|state| {
             if token.is_cancelled() {
                 return false;
@@ -438,8 +455,12 @@ impl UpdateService {
             }
             true
         });
-        if in_time && answered {
-            self.remember(Fact::UpdatesCheckedAt, &now.to_string());
+        match nothing_newer.filter(|_| in_time) {
+            Some(true) => self.remember(Fact::UpdatesCheckedAt, &now.to_string()),
+            // The version that was found is not stored, so the next start has
+            // to look again to offer it.
+            Some(false) => self.forget(Fact::UpdatesCheckedAt),
+            None => {}
         }
     }
 
@@ -500,17 +521,21 @@ impl UpdateService {
                     (self.hooks.restart)();
                     return;
                 }
-                (self.hooks.storage)(&mut |storage| {
-                    if let Err(error) = storage.facts().take(Fact::UpdatingFrom) {
-                        tracing::warn!(error = %error.log_safe(), "could not forget a failed update");
-                    }
-                });
+                self.forget(Fact::UpdatingFrom);
                 self.change(|state| {
                     state.status.problem = Some(problem);
                     state.status.stage = UpdateStage::Ready;
                 });
             }
         }
+    }
+
+    fn forget(&self, fact: Fact) {
+        (self.hooks.storage)(&mut |storage| {
+            if let Err(error) = storage.facts().take(fact) {
+                tracing::warn!(error = %error.log_safe(), "could not forget the state of an update");
+            }
+        });
     }
 
     fn remember(&self, fact: Fact, value: &str) {
@@ -815,6 +840,37 @@ mod tests {
         assert_eq!(again.service.status().checked_at, Some(at));
         again.silent();
         assert_eq!(rig.source.went_online(), ["check"]);
+    }
+
+    #[test]
+    fn a_version_that_was_found_is_offered_again_after_a_restart_or_the_switch() {
+        let rig = Rig::new(FakeUpdates::default());
+        rig.source.answer_check(Ok(None));
+        rig.service.check().expect("check");
+        rig.wait_for(UpdateStage::Idle);
+        rig.source.answer_check(version_two());
+        rig.service.check().expect("check");
+        rig.wait_for(UpdateStage::Available);
+
+        let forgotten = Instant::now();
+        while rig.fact(Fact::UpdatesCheckedAt).is_some() {
+            assert!(forgotten.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        rig.source.answer_check(version_two());
+        let again = Rig::on(rig.source.clone(), rig.storage.clone(), true, true);
+        assert_eq!(
+            again.wait_for(UpdateStage::Available).update,
+            version_two().expect("found")
+        );
+
+        // Off and on again: it does not claim that there is nothing newer.
+        again.service.set_allowed(false);
+        let off = again.wait_for(UpdateStage::Idle);
+        assert_eq!((off.update, off.checked_at), (None, None));
+        rig.source.answer_check(version_two());
+        again.service.set_allowed(true);
+        again.wait_for(UpdateStage::Available);
     }
 
     #[test]

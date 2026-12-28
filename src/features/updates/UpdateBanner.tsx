@@ -22,16 +22,22 @@ function bannerText({ stage, update, progressPercent }: UpdateStatus): string | 
   }
 }
 
-/** Says at the top of every screen that there is a new version, until the user puts it off. */
+/**
+ * Where the banner stays away: the settings say the same in more detail, and
+ * the live preview of the capture screen is a native window over the page. It
+ * would not move along when the banner comes, and would cover its dialog.
+ */
+const WITHOUT_BANNER: string[] = ["/settings", "/capture"];
+
+/** Says at the top of a screen that there is a new version, until the user puts it off. */
 export function UpdateBanner() {
   const status = useUpdatesStore((store) => store.status);
   const putOff = useUpdatesStore((store) => store.putOff);
   const putOffCurrent = useUpdatesStore((store) => store.putOffCurrent);
   const download = useUpdatesStore((store) => store.download);
-  // The settings say the same in more detail.
-  const onSettings = useLocation().pathname === "/settings";
+  const hidden = WITHOUT_BANNER.includes(useLocation().pathname);
 
-  const text = status && !onSettings ? bannerText(status) : undefined;
+  const text = status && !hidden ? bannerText(status) : undefined;
   const shown = status && text && bannerKey(status) !== putOff ? text : undefined;
   // The percentage is seen, but only the start of the download is read out.
   const spoken = status?.stage === "downloading" && shown ? "Downloading the update…" : shown;

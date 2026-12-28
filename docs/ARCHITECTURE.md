@@ -696,7 +696,7 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
     rules are tested with a stand-in and the real plugin against a local server.
   - With "Check for updates" off, a check is refused and one under way is broken off. The app looks
     30 seconds after its start when the last look is a day old, and never before the introduction,
-    which has the switch. It downloads and installs only when the user says so.
+    whose first page says so and whose last has the switch. It downloads and installs only when the user says so.
   - `requireSignedVersion` is on: a package has to be signed for the version the server
     announced, so an old version cannot be offered as a new one.
   - The key and the server address in `tauri.conf.json` (`plugins.updater`) are empty until the

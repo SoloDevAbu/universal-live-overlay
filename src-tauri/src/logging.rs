@@ -122,7 +122,14 @@ impl<W> LogWriter<W> {
     fn new(out: W, home: Option<String>) -> Self {
         let mut spellings = Vec::new();
         // "/" is the home of some system users and stands for nothing.
-        if let Some(home) = home.map(|home| home.trim_end_matches(['/', '\\']).to_lowercase())
+        // Letter by letter, as the lines are compared: a whole word can come
+        // out differently (a Greek one that ends in a sigma does).
+        let lower = |home: &str| {
+            home.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
+        if let Some(home) = home.map(|home| lower(home.trim_end_matches(['/', '\\'])))
             && home.len() > 1
         {
             // A debug text doubles the backslashes of a Windows path.
@@ -347,6 +354,11 @@ mod tests {
         });
         assert!(!text.to_lowercase().contains("jörg"), "{text}");
         assert!(text.contains("ümläuts İİİ stay"), "{text}");
+
+        let text = log_with_home(r"C:\Users\ΓΙΩΡΓΟΣ", || {
+            tracing::warn!(r"in C:\Users\ΓΙΩΡΓΟΣ\AppData");
+        });
+        assert!(text.contains(r"in ~\AppData"), "{text}");
     }
 
     #[test]

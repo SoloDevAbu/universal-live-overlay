@@ -149,8 +149,8 @@ function Welcome() {
           anywhere.
         </Point>
         <Point icon={WifiOff}>
-          No account and no tracking. The app works without the internet and goes online only to
-          look for updates, if you let it.
+          No account and no tracking. The app works without the internet. It goes online only to
+          look for updates once a day, and you can switch that off.
         </Point>
         <Point icon={EyeOff}>
           Windows that protect their content, such as some video players, stay protected and show up

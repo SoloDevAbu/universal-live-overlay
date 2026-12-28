@@ -18,6 +18,10 @@ describe("database status", () => {
     const { user } = renderApp();
 
     const dialog = await screen.findByRole("dialog", { name: "Your settings were reset" });
+    // Who had switched it off has to know, before the app goes online again.
+    await waitFor(() =>
+      expect(dialog).toHaveTextContent("The daily check for updates is on again"),
+    );
     expect(dialog).toHaveTextContent("was damaged and could not be read");
     // Not before the user has answered.
     expect(backend.callsOf("storage_acknowledge_recovery")).toEqual([]);

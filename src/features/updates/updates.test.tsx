@@ -139,6 +139,15 @@ describe("Update banner", () => {
     expect(screen.queryByRole("region", { name: "App update" })).toBeNull();
   });
 
+  it("stays away from the live preview of the capture screen", async () => {
+    mockBackend({ updates: { stage: "ready", update: UPDATE } });
+    const { user } = renderApp("/capture");
+    await screen.findByRole("radio", { name: /Terminal/ });
+    expect(screen.queryByRole("region", { name: "App update" })).toBeNull();
+    await user.click(screen.getByRole("link", { name: "Home" }));
+    expect(await screen.findByRole("region", { name: "App update" })).toBeInTheDocument();
+  });
+
   it("does not repeat what the settings screen says", async () => {
     mockBackend({ updates: { stage: "available", update: UPDATE } });
     renderApp("/settings");
