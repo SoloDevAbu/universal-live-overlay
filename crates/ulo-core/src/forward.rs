@@ -332,6 +332,13 @@ pub struct InputTarget {
     /// system can place the source in other units or, for a moment, at
     /// another size; an injector scales with [`InputTarget::place`].
     pub source_size: Size,
+    /// Shift, Control and the others as the user held them at the time, in
+    /// the system's own bits. The source can be behind, and by the time it
+    /// is given the input they may be up again.
+    pub keys: u64,
+    /// For a source that is a monitor: the window the input is for, where the
+    /// system said so at the time. `None` leaves finding it to the injector.
+    pub window: Option<u64>,
 }
 
 impl InputTarget {
@@ -916,6 +923,8 @@ mod tests {
             overlay: OverlayId(1),
             source: CaptureTarget::window(7),
             source_size: Size::new(200, 100),
+            keys: 0,
+            window: None,
         };
         assert_eq!(
             target.place(at(10, 20), (50.0, 60.0), (200.0, 100.0)),
@@ -982,6 +991,8 @@ mod tests {
         overlay: OverlayId(3),
         source: CaptureTarget::window(7),
         source_size: SOURCE,
+        keys: 0,
+        window: None,
     };
     const LEFT: PointerButton = PointerButton::Left;
     const WAIT: Duration = Duration::from_secs(10);

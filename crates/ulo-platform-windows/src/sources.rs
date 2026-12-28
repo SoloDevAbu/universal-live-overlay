@@ -304,7 +304,7 @@ fn app_window(hwnd: HWND) -> HWND {
         .unwrap_or(hwnd)
 }
 
-fn process_path(hwnd: HWND) -> Option<String> {
+pub(crate) fn process_path(hwnd: HWND) -> Option<String> {
     let mut process_id = 0u32;
     // SAFETY: the out pointer refers to a local.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };

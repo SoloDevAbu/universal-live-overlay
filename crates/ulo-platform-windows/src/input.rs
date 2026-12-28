@@ -37,13 +37,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, IsWindowEnabled, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, GCL_STYLE, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GetClassLongPtrW, GetWindow,
-    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCLIENT,
-    HTTRANSPARENT, IsHungAppWindow, IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED,
-    WS_EX_TRANSPARENT,
+    CS_DBLCLKS, GA_ROOT, GCL_STYLE, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor,
+    GetClassLongPtrW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, IsHungAppWindow, IsIconic, IsWindowVisible,
+    PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
 use crate::sources;
@@ -71,6 +71,17 @@ const REAL_INPUT_ONLY: [&str; 3] = [
     "Microsoft.UI.Content.DesktopChildSiteBridge",
 ];
 
+/// Programs whose windows ask for passwords, permissions and trust. What
+/// they ask is for the user's own hand on the real window. Some of them are
+/// shown on a desktop of their own or with higher rights anyway.
+const SECURITY_PROMPTS: [&str; 5] = [
+    "consent.exe",
+    "CredentialUIBroker.exe",
+    "LogonUI.exe",
+    "smartscreen.exe",
+    "SecurityHealthHost.exe",
+];
+
 /// Gives input to windows of other applications. Lives on the forwarder's
 /// thread.
 #[derive(Debug, Default)]
@@ -80,6 +91,9 @@ pub(crate) struct WindowInput {
     /// Buttons whose press was refused. What belongs to such a press is
     /// dropped until they are up.
     refused: Vec<PointerButton>,
+    /// The window that got the last press. Only a second one on the same
+    /// window makes a double click.
+    last_pressed: Option<HWND>,
     /// The window that was last told of the pointer, to tell it when the
     /// pointer is gone.
     hovered: Option<HWND>,
@@ -132,7 +146,7 @@ impl WindowInput {
         }
         self.hovered = Some(window);
         let client = place.in_client(window);
-        post(window, WM_MOUSEMOVE, held_keys(self.buttons()), client)
+        post(window, WM_MOUSEMOVE, held(target, self.buttons()), client)
     }
 
     fn pressed(
@@ -148,7 +162,10 @@ impl WindowInput {
         };
         let mut buttons = self.buttons().to_vec();
         buttons.push(button);
-        let double = clicks == 2 && takes_double_clicks(window);
+        // The count is that of the overlay's window. On an overlay of a
+        // monitor the first press may have closed what was here before.
+        let double =
+            clicks == 2 && self.last_pressed == Some(window) && takes_double_clicks(window);
         let message = match (button, double) {
             (PointerButton::Left, false) => WM_LBUTTONDOWN,
             (PointerButton::Left, true) => WM_LBUTTONDBLCLK,
@@ -160,10 +177,11 @@ impl WindowInput {
         post(
             window,
             message,
-            held_keys(&buttons),
+            held(target, &buttons),
             place.in_client(window),
         )?;
         self.hovered = Some(window);
+        self.last_pressed = Some(window);
         self.held = Some(Held {
             overlay: target.overlay,
             window,
@@ -195,7 +213,7 @@ impl WindowInput {
             PointerButton::Middle => WM_MBUTTONUP,
         };
         let window = held.window;
-        let keys = held_keys(&held.buttons);
+        let keys = self::held(target, &held.buttons);
         if !held.buttons.is_empty() {
             self.held = Some(held);
         }
@@ -221,7 +239,7 @@ impl WindowInput {
         };
         // Unlike every other mouse message, these carry a place on the screen.
         let screen = place.for_window(window);
-        let keys = held_keys(self.buttons());
+        let keys = held(target, self.buttons());
         for (message, delta) in [(WM_MOUSEWHEEL, y), (WM_MOUSEHWHEEL, x)] {
             if delta == 0 {
                 continue;
@@ -248,7 +266,10 @@ impl InputInjector for WindowInput {
             PointerInput::Move => self.moved(target, input.at),
             PointerInput::Down { button, clicks } => self
                 .pressed(target, input.at, button, clicks)
-                .inspect_err(|_| self.refused.push(button)),
+                .inspect_err(|_| {
+                    self.refused.push(button);
+                    self.last_pressed = None;
+                }),
             PointerInput::Up { button } => self.released(target, input.at, button),
             PointerInput::Scroll { x, y } => self.scrolled(target, input.at, x, y),
             PointerInput::Leave => {
@@ -362,6 +383,9 @@ fn find(target: &InputTarget, at: Point, purpose: Purpose) -> Result<(HWND, Plac
     if is_own(top) {
         return Err(InputRefusal::OwnWindow);
     }
+    if is_security_prompt(top) {
+        return Err(InputRefusal::Protected);
+    }
     let mut affinity = WDA_NONE.0;
     // SAFETY: `affinity` is valid for the call; the others take any handle.
     unsafe {
@@ -387,6 +411,12 @@ fn find(target: &InputTarget, at: Point, purpose: Purpose) -> Result<(HWND, Plac
 /// overlay of the monitor: neither an overlay nor its shadow, nor a window
 /// that is not in the picture.
 fn top_window_at(place: Place) -> Option<HWND> {
+    // A window drawn with transparent parts lets the mouse through there,
+    // which only the system knows. What it answers is of no use where one of
+    // the app's own overlays is on top.
+    // SAFETY: plain queries about a point and a window handle.
+    let hit = unsafe { GetAncestor(WindowFromPoint(place.0), GA_ROOT) };
+    let hit = (!hit.is_invalid() && !is_overlay(hit)).then_some(hit);
     sources::window_handles().into_iter().find(|window| {
         // SAFETY: plain queries about a window handle. A window that
         // vanished meanwhile is not visible.
@@ -397,7 +427,16 @@ fn top_window_at(place: Place) -> Option<HWND> {
             // The mouse passes through windows with both styles. One of them
             // alone is about how a window is painted.
             let passes = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0;
-            if GetWindowLongPtrW(*window, GWL_EXSTYLE) as u32 & passes == passes {
+            let style = GetWindowLongPtrW(*window, GWL_EXSTYLE) as u32;
+            if style & passes == passes {
+                return false;
+            }
+            // The system does not name a disabled window either, but that
+            // one is really in the way.
+            if style & WS_EX_LAYERED.0 != 0
+                && hit.is_some_and(|hit| hit != *window)
+                && IsWindowEnabled(*window).as_bool()
+            {
                 return false;
             }
             let mut cloaked = 0u32;
@@ -417,8 +456,25 @@ fn top_window_at(place: Place) -> Option<HWND> {
                 return false;
             }
         }
-        contains(sources::window_bounds(*window, false), place.0)
-            && !(is_own(*window) && is_overlay_class(&sources::window_class(*window)))
+        contains(sources::window_bounds(*window, false), place.0) && !is_overlay(*window)
+    })
+}
+
+/// Whether a window is one of the app's overlays or their shadows.
+fn is_overlay(window: HWND) -> bool {
+    is_own(window) && is_overlay_class(&sources::window_class(window))
+}
+
+/// Whether a window belongs to a program that asks for passwords,
+/// permissions and trust.
+fn is_security_prompt(window: HWND) -> bool {
+    // The path of a program with higher rights can be read too. What has
+    // none here is left to the system, which lets no message through to it.
+    sources::process_path(window).is_some_and(|path| {
+        let name = path.rsplit('\\').next().unwrap_or_default();
+        SECURITY_PROMPTS
+            .iter()
+            .any(|prompt| prompt.eq_ignore_ascii_case(name))
     })
 }
 
@@ -533,9 +589,9 @@ fn packed(point: POINT) -> LPARAM {
 }
 
 /// What a mouse message says is held: the buttons of this press, and the
-/// keys as the user holds them now.
-fn held_keys(buttons: &[PointerButton]) -> usize {
-    let mut keys = 0u16;
+/// keys the user held with it.
+fn held(target: &InputTarget, buttons: &[PointerButton]) -> usize {
+    let mut keys = target.keys as u16;
     for button in buttons {
         keys |= match button {
             PointerButton::Left => MK_LBUTTON,
@@ -543,15 +599,21 @@ fn held_keys(buttons: &[PointerButton]) -> usize {
             PointerButton::Middle => MK_MBUTTON,
         };
     }
+    usize::from(keys)
+}
+
+/// The keys the user holds now, for [`InputTarget::keys`].
+pub(crate) fn held_keys() -> u64 {
     // SAFETY: the call takes any key code.
     let held = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+    let mut keys = 0;
     if held(VK_SHIFT.0) {
         keys |= MK_SHIFT;
     }
     if held(VK_CONTROL.0) {
         keys |= MK_CONTROL;
     }
-    usize::from(keys)
+    u64::from(keys)
 }
 
 fn contains(rect: Rect, point: POINT) -> bool {
@@ -573,14 +635,24 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_of_a_press_are_named_in_its_messages() {
-        let named = |buttons: &[PointerButton]| {
-            held_keys(buttons) as u16 & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)
+    fn the_buttons_and_keys_of_a_press_are_named_in_its_messages() {
+        let named = |keys: u16, buttons: &[PointerButton]| {
+            let target = InputTarget {
+                overlay: OverlayId(1),
+                source: CaptureTarget::window(1),
+                source_size: ulo_core::Size::new(1, 1),
+                keys: u64::from(keys),
+                window: None,
+            };
+            held(&target, buttons) as u16
         };
-        assert_eq!(named(&[]), 0);
-        assert_eq!(named(&[PointerButton::Left]), MK_LBUTTON);
+        assert_eq!(named(0, &[]), 0);
         assert_eq!(
-            named(&[PointerButton::Right, PointerButton::Middle]),
+            named(MK_CONTROL, &[PointerButton::Left]),
+            MK_LBUTTON | MK_CONTROL
+        );
+        assert_eq!(
+            named(0, &[PointerButton::Right, PointerButton::Middle]),
             MK_RBUTTON | MK_MBUTTON
         );
     }

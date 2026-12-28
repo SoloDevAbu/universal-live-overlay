@@ -1899,6 +1899,54 @@ mod macos {
         assert_eq!(got[0].scrolled, (0.0, -30.0));
         assert!(got[0].half == "right");
         rig.close_all();
+
+        // The same place through an overlay of the whole display, under
+        // another overlay that lies right on the window.
+        let list = rig
+            .call(|engine| engine.list_sources())
+            .expect("list sources");
+        let monitor = list.monitors.first().expect("a display").clone();
+        let bounds = list
+            .windows
+            .iter()
+            .find(|window| window.id == helper.window)
+            .expect("the helper's window")
+            .bounds;
+        let whole = CaptureTarget::monitor(monitor.id);
+        let frame = Rect::new(
+            bounds.right() as i32 + 20,
+            monitor.bounds.y + 40,
+            monitor.bounds.width / 3,
+            monitor.bounds.height / 3,
+        );
+        let id = rig.create(CreateOverlay {
+            frame: Some(frame),
+            ..CreateOverlay::of(whole)
+        });
+        set_interactive(&mut rig, id, true);
+        rig.create(CreateOverlay {
+            frame: Some(Rect::new(bounds.x + 10, bounds.y + 60, 160, 160)),
+            ..CreateOverlay::of(whole)
+        });
+        let on_display = (
+            f64::from(bounds.x) + from.0 * scale,
+            f64::from(bounds.y) + (from.1 + title_bar) * scale,
+        );
+        let spot = (
+            frame.x + ((on_display.0 - f64::from(monitor.bounds.x)) / 3.0) as i32,
+            frame.y + ((on_display.1 - f64::from(monitor.bounds.y)) / 3.0) as i32,
+        );
+        rig.click(id, spot);
+        let got = helper.got(mtm, 2, patience);
+        assert!(
+            got.len() == 2
+                && got.iter().all(|got| {
+                    // One pixel of the overlay is three of the display.
+                    (got.at.0 - from.0).abs() <= 4.0 && (got.at.1 - from.1).abs() <= 4.0
+                }),
+            "{got:?} through the display"
+        );
+        rig.close_all();
         Ok(())
     }
 }

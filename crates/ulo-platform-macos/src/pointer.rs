@@ -40,6 +40,7 @@ use ulo_core::{Point, Rect};
 use crate::backend::HubLink;
 use crate::desktop::{Desktop, PointRect};
 use crate::hub::{SharedView, lock};
+use crate::input::{held_keys, window_hit};
 use crate::overlay::place_window;
 
 /// How long the arrangement of the displays is trusted while the pointer
@@ -358,6 +359,7 @@ impl OverlayView {
         };
         interrupt(&mut hands);
         if let Some(binding) = &hands.binding {
+            lock(&binding.forwarder).forget(binding.overlay);
             binding.places.remove(binding.key);
         }
         *hands = Hands::default();
@@ -420,10 +422,8 @@ impl OverlayView {
         hands.scale_percent = scale_percent;
         if !manner.forwards_input() {
             interrupt(hands);
-            if before.forwards_input()
-                && let Some(binding) = &hands.binding
-            {
-                lock(&binding.forwarder).withdraw(binding.overlay);
+            if before.forwards_input() {
+                withdraw(hands);
             }
         }
         if before.interactive
@@ -848,6 +848,8 @@ fn source_of(hands: &mut Hands) -> Option<(InputTarget, SourceMap)> {
             overlay: binding.overlay,
             source,
             source_size,
+            keys: held_keys(),
+            window: None,
         };
         Some((target, map))
     });
@@ -857,6 +859,7 @@ fn source_of(hands: &mut Hands) -> Option<(InputTarget, SourceMap)> {
         == hands.given_to.map(|target| target.source);
     if !same {
         interrupt(hands);
+        withdraw(hands);
     }
     found
 }
@@ -879,6 +882,16 @@ fn is_for_source(hands: &Hands, map: &SourceMap, at: Point, keys: DragKeys) -> b
         && hands.interaction.takes(map, local)
 }
 
+/// Names the window a press or a scroll on an overlay of a display is for.
+/// Only asked for those: a pointer that hovers does it too often.
+fn with_window_hit(target: InputTarget, inputs: &[SourceInput]) -> InputTarget {
+    let window = inputs
+        .last()
+        .zip(MainThreadMarker::new())
+        .and_then(|(input, mtm)| window_hit(&target, input.at, mtm));
+    InputTarget { window, ..target }
+}
+
 /// Gives a press to the source. Returns whether it was for the source;
 /// otherwise it is the overlay's.
 fn forward_press(
@@ -896,7 +909,7 @@ fn forward_press(
     }
     let local = local_point(hands.placed, at);
     let inputs = hands.interaction.pressed(&map, local, button, clicks);
-    forward(hands, target, inputs);
+    forward(hands, with_window_hit(target, &inputs), inputs);
     true
 }
 
@@ -935,7 +948,7 @@ fn forward_scroll(hands: &mut Hands, at: Point, keys: DragKeys, x: i32, y: i32) 
     if is_for_source(hands, &map, at, keys) {
         let local = local_point(hands.placed, at);
         let input = hands.interaction.scrolled(&map, local, x, y);
-        forward(hands, target, input);
+        forward(hands, with_window_hit(target, input.as_slice()), input);
     }
 }
 
@@ -958,6 +971,13 @@ fn pointer_left(hands: &mut Hands) {
     let input = hands.interaction.left();
     if let Some(target) = hands.given_to {
         forward(hands, target, input);
+    }
+}
+
+/// Takes back what the source has not been given yet.
+fn withdraw(hands: &Hands) {
+    if let Some(binding) = &hands.binding {
+        lock(&binding.forwarder).withdraw(binding.overlay);
     }
 }
 

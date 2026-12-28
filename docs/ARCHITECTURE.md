@@ -456,7 +456,8 @@ stays where it is.
 - **Never in the way.** Injection runs on a thread of its own, which starts with the first input.
   Moves are at most one in 8 ms and replace each other in the queue; an app that hangs delays
   no overlay. When an overlay stops forwarding, what a slow source has not been given yet is
-  taken back, except the releases of presses it did get. Nothing runs while no overlay is interactive.
+  taken back, except the releases of presses it did get. The keys held with an input are noted
+  when it happens, and presses only count as a double click when one window got both. Nothing runs while no overlay is interactive.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.
@@ -464,7 +465,9 @@ stays where it is.
   system finds it. `SendInput` is not used: it moves the user's own pointer. Refused:
   windows of elevated programs (the system blocks them), windows protected from capture,
   disabled and hung windows, minimized ones, title bars and frames, this app's own windows, and
-  store apps, which ignore posted messages.
+  store apps, which ignore posted messages, and the system's programs that ask for passwords and
+  permissions. A password dialog that an app opens in its own process cannot be told from its
+  other windows.
 - **macOS** posts events to the process that owns the window (`CGEventPostToPid`). They are made
   as `NSEvent`s: such an event names its window and the place in it, and AppKit drops a mouse
   event without a window, which is what `CGEventCreateMouseEvent` gives. A scroll event for a

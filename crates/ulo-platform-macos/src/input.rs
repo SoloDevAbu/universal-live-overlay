@@ -25,8 +25,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
@@ -47,6 +48,9 @@ const HOVER_MAX_AGE: Duration = Duration::from_millis(200);
 
 /// The layer of the menus applications open.
 const MENU_LAYER: i64 = 101;
+
+/// How many of the app's own windows may lie over each other at a point.
+const MAX_OWN_WINDOWS: usize = 64;
 
 /// How many pixels of scrolling the system takes for one line.
 const PIXELS_PER_LINE: i64 = 10;
@@ -86,6 +90,46 @@ pub(crate) fn has_permission() -> bool {
 /// finds the app in the list in System Settings.
 pub(crate) fn request_permission() {
     CGRequestPostEventAccess();
+}
+
+/// The keys the user holds now, for [`InputTarget::keys`]. Option is the
+/// overlay's own key and does not count.
+pub(crate) fn held_keys() -> u64 {
+    let held = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+    (held & !CGEventFlags::MaskAlternate).0
+}
+
+/// The window a real click at a point of a display would reach if none of
+/// the app's own were there, which are not in the picture. Only the system
+/// knows which windows let the mouse through.
+pub(crate) fn window_hit(
+    target: &InputTarget,
+    at: ulo_core::Point,
+    mtm: MainThreadMarker,
+) -> Option<u64> {
+    let CaptureTarget::Monitor { id } = target.source else {
+        return None;
+    };
+    let display = CGDisplayBounds(u32::try_from(id).ok()?);
+    if display.size.width <= 0.0 {
+        return None;
+    }
+    let (x, y) = target.place(
+        at,
+        (display.origin.x, display.origin.y),
+        (display.size.width, display.size.height),
+    );
+    // AppKit counts from the bottom of the main display.
+    let place = CGPoint::new(x, CGDisplayBounds(CGMainDisplayID()).size.height - y);
+    let mut below = 0;
+    for _ in 0..MAX_OWN_WINDOWS {
+        below = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(place, below, mtm);
+        let window = u32::try_from(below).ok().filter(|window| *window != 0)?;
+        if desktop::window_record(window)?.process != std::process::id() as i32 {
+            return Some(u64::from(window));
+        }
+    }
+    None
 }
 
 /// The system as the injector needs it, so that tests can stand in for it.
@@ -191,6 +235,9 @@ pub(crate) struct EventInput<S> {
     hovered: Option<Hovered>,
     next_number: isize,
     last_position: Option<(f64, f64)>,
+    /// The window that got the last press, and how many presses in a row had
+    /// gone elsewhere before it: only those on one window belong together.
+    in_a_row: Option<(u32, u8)>,
 }
 
 impl EventInput<WindowServer> {
@@ -208,6 +255,7 @@ impl<S: InputSystem> EventInput<S> {
             hovered: None,
             next_number: 1,
             last_position: None,
+            in_a_row: None,
         }
     }
 
@@ -232,8 +280,19 @@ impl<S: InputSystem> EventInput<S> {
                     .ok()
                     .and_then(|id| self.system.display(id))
                     .ok_or(InputRefusal::Failed)?;
-                let at = place(target, input, display);
-                (self.window_at(at, display)?, display)
+                let window = match target.window {
+                    Some(window) => u32::try_from(window)
+                        .ok()
+                        .and_then(|window| self.system.window(window))
+                        // It closed meanwhile. What was behind it is not
+                        // what the user clicked.
+                        .ok_or(InputRefusal::Failed)?,
+                    None => self.window_at(place(target, input, display), display)?,
+                };
+                if !takes_input(&window) {
+                    return Err(InputRefusal::NotAccepted);
+                }
+                (window, display)
             }
         };
         if !window.shared || self.system.is_security_prompt(window.process) {
@@ -265,18 +324,14 @@ impl<S: InputSystem> EventInput<S> {
             {
                 continue;
             }
-            if window.layer < 0 {
-                // The desktop and its icons.
-                break;
-            }
-            if window.layer >= SYSTEM_LAYERS && window.layer != MENU_LAYER {
-                // The Dock keeps a clear window over the whole display. Any
-                // other one here is really in the way, such as a screen
-                // that an application shows a presentation on.
-                if covers(window.bounds, display) && self.system.is_dock(window.process) {
-                    continue;
-                }
-                break;
+            // The Dock keeps a clear window over the whole display. Any other
+            // one up there is really in the way, such as a screen that an
+            // application shows a presentation on.
+            if window.layer >= SYSTEM_LAYERS
+                && covers(window.bounds, display)
+                && self.system.is_dock(window.process)
+            {
+                continue;
             }
             return Ok(window);
         }
@@ -327,9 +382,17 @@ impl<S: InputSystem> EventInput<S> {
                 found.receiver
             }),
         };
+        let clicks = clicks.max(1);
+        let earlier = match (receiver, self.in_a_row) {
+            (Ok(receiver), Some((window, earlier))) if window == receiver.window => {
+                earlier.min(clicks - 1)
+            }
+            _ => clicks - 1,
+        };
+        self.in_a_row = receiver.ok().map(|receiver| (receiver.window, earlier));
         let press = Press {
             button,
-            clicks: clicks.max(1),
+            clicks: clicks - earlier,
             number: self.next_number,
             receiver: receiver.ok(),
         };
@@ -429,7 +492,7 @@ impl<S: InputSystem> EventInput<S> {
             set(&event, CGEventField::MouseEventDeltaY, y as i64);
         }
         self.last_position = Some(at);
-        self.post(&event, receiver);
+        self.post(target, &event, receiver);
         Ok(())
     }
 
@@ -485,11 +548,11 @@ impl<S: InputSystem> EventInput<S> {
             set(&event, fixed, distance * 65536 / PIXELS_PER_LINE);
             set(&event, points, distance);
         }
-        self.post(&event, receiver);
+        self.post(target, &event, receiver);
         Ok(())
     }
 
-    fn post(&mut self, event: &CGEvent, receiver: Receiver) {
+    fn post(&mut self, target: &InputTarget, event: &CGEvent, receiver: Receiver) {
         for field in [
             CGEventField::MouseEventWindowUnderMousePointer,
             CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
@@ -497,9 +560,7 @@ impl<S: InputSystem> EventInput<S> {
             set(event, field, i64::from(receiver.window));
         }
         // Shift, Command and the others count as they do on a real click.
-        // Option is the overlay's own key.
-        let held = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
-        CGEvent::set_flags(Some(event), held & !CGEventFlags::MaskAlternate);
+        CGEvent::set_flags(Some(event), CGEventFlags(target.keys));
         // Events that do not come through the window server carry no time.
         CGEvent::set_timestamp(Some(event), (host_time_now().max(0.0) * 1e9) as u64);
         self.system.post(receiver.process, event);
@@ -570,6 +631,12 @@ fn place(target: &InputTarget, input: SourceInput, source: PointRect) -> (f64, f
         (source.x, source.y),
         (source.width, source.height),
     )
+}
+
+/// Whether a window of a display is one of an application: neither the
+/// desktop with its icons nor one of the system's own, such as the menu bar.
+fn takes_input(window: &WindowRecord) -> bool {
+    window.layer >= 0 && (window.layer < SYSTEM_LAYERS || window.layer == MENU_LAYER)
 }
 
 fn covers(window: PointRect, display: PointRect) -> bool {
@@ -714,6 +781,8 @@ mod tests {
             overlay: OverlayId(1),
             source: CaptureTarget::window(7),
             source_size: Size::new(800, 600),
+            keys: 0,
+            window: None,
         }
     }
 
@@ -722,6 +791,8 @@ mod tests {
             overlay: OverlayId(1),
             source: CaptureTarget::monitor(1),
             source_size: Size::new(3024, 1964),
+            keys: 0,
+            window: None,
         }
     }
 
@@ -928,6 +999,56 @@ mod tests {
             injector.inject(&target, input(20, 60, down(PointerButton::Left, 1))),
             Err(InputRefusal::NotAccepted)
         );
+    }
+
+    #[test]
+    fn the_window_the_system_names_gets_the_input() {
+        let everything = DISPLAY;
+        let mut injector = injector(vec![
+            // Lets the mouse through, which its record does not say.
+            window(3, OTHER, 0, everything),
+            window(4, OTHER, 24, rect(0.0, 0.0, 1512.0, 24.0)),
+            window(5, PROCESS, 0, everything),
+        ]);
+        let mut hit = |window| {
+            let target = InputTarget {
+                window: Some(window),
+                ..on_display()
+            };
+            let result = injector.inject(&target, input(20, 60, down(PointerButton::Left, 1)));
+            injector
+                .inject(&target, input(20, 60, up(PointerButton::Left)))
+                .expect("a release is never refused");
+            result.map(|()| posted(&injector).last().expect("an event").window)
+        };
+        assert_eq!(hit(5), Ok(5));
+        assert_eq!(hit(4), Err(InputRefusal::NotAccepted));
+        assert_eq!(hit(6), Err(InputRefusal::Failed), "it closed meanwhile");
+    }
+
+    #[test]
+    fn only_presses_on_one_window_make_a_double_click() {
+        let mut injector = injector(vec![
+            window(4, OTHER, 0, rect(0.0, 0.0, 300.0, 300.0)),
+            window(5, PROCESS, 0, rect(0.0, 0.0, 300.0, 300.0)),
+        ]);
+        let target = on_display();
+        let mut click = |clicks| {
+            for step in [down(PointerButton::Left, clicks), up(PointerButton::Left)] {
+                injector
+                    .inject(&target, input(9, 9, step))
+                    .expect("accepted");
+            }
+            let last = *posted(&injector).last().expect("an event");
+            // The first click closes the window in front.
+            injector.system.windows.retain(|window| window.id != 4);
+            (last.window, last.clicks)
+        };
+        assert_eq!(click(1), (4, 1));
+        assert_eq!(click(2), (5, 1));
+        assert_eq!(click(3), (5, 2));
+        assert_eq!(click(1), (5, 1));
+        assert_eq!(click(2), (5, 2));
     }
 
     #[test]

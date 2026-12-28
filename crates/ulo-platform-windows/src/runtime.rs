@@ -55,7 +55,7 @@ use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
-use crate::input::WindowInput;
+use crate::input::{WindowInput, held_keys};
 use crate::overlay::pump_messages;
 use crate::sources;
 use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
@@ -775,7 +775,7 @@ impl Runtime {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
-                    session.fresh_due = Some(now + FRESH_FRAME_ANSWER);
+                    session.fresh_due = Some(now + fresh_frame_answer(session.demand));
                     session.fresh_asked = true;
                     forget_textures(surfaces, *id);
                 }
@@ -1112,7 +1112,7 @@ impl Runtime {
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
-                    session.fresh_due = Some(now + FRESH_FRAME_ANSWER);
+                    session.fresh_due = Some(now + fresh_frame_answer(session.demand));
                     session.fresh_asked = true;
                     session.renew_failing = false;
                     session.stale = false;
@@ -1671,6 +1671,8 @@ impl Runtime {
             overlay: state.overlay,
             source: session.target,
             source_size: session.source_size,
+            keys: held_keys(),
+            window: None,
         };
         Some((target, map))
     }
@@ -1878,6 +1880,8 @@ impl Runtime {
             overlay: state.map_or(OverlayId(0), |state| state.overlay),
             source: session.map_or(SourceTarget::window(0), |session| session.target),
             source_size: session.map_or(Size::new(1, 1), |session| session.source_size),
+            keys: held_keys(),
+            window: None,
         }
     }
 
@@ -2353,6 +2357,12 @@ fn forget_textures(surfaces: &mut BTreeMap<u32, SurfaceState>, session: SessionI
             swap.forget_source_textures();
         }
     }
+}
+
+/// How long to wait for the frame a source was asked for. Where the system
+/// limits the rate of a capture, it holds this frame back like any other.
+fn fresh_frame_answer(demand: Option<RefreshRate>) -> Duration {
+    FRESH_FRAME_ANSWER + update_interval(demand).unwrap_or_default()
 }
 
 /// What the system is asked to capture for a source.
