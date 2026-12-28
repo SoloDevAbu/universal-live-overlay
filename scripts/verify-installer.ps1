@@ -131,6 +131,14 @@ function WaitForElement([string] $pattern, $can) {
   WaitFor "the window shows '$pattern'" { Find $pattern $can }
 }
 
+function Click([int] $x, [int] $y) {
+  [Ulo.Mouse]::SetCursorPos($x, $y) | Out-Null
+  Start-Sleep -Milliseconds 100
+  [Ulo.Mouse]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 50
+  [Ulo.Mouse]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+}
+
 # Presses the default button (Next, Install, Uninstall, Finish) of the installer
 # or of the uninstaller it has opened, if one waits. Gives back its name.
 function PressDefaultButton {
@@ -149,7 +157,11 @@ function PressDefaultButton {
         $button = $part.FindFirst([System.Windows.Automation.TreeScope]::Children, $default)
         if (-not $button -or -not $button.Current.IsEnabled -or $button.Current.IsOffscreen) { continue }
         $label = $button.Current.Name
-        $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+        # With the mouse, as a person does. These old dialogs can ignore a press
+        # from outside while another window is the active one.
+        try { $part.SetFocus() } catch { }
+        $place = $button.Current.BoundingRectangle
+        Click ([int] ($place.X + $place.Width / 2)) ([int] ($place.Y + $place.Height / 2))
         return $label
       }
     }
@@ -298,6 +310,7 @@ try {
   while (-not $installer.HasExited) {
     if ((Get-Date) -gt $deadline) { throw "The installer does not end. Pages: $($pages -join ' > ')" }
     $page = PressDefaultButton
+    if ($page -and $page -ne ($pages | Select-Object -Last 1)) { Screenshot "7-upgrade-$($pages.Count + 1)" }
     if ($page) { $pages += $page }
     Start-Sleep -Milliseconds 700
   }
