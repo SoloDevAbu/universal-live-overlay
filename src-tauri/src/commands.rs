@@ -496,7 +496,7 @@ pub fn onboarding_needed(state: State<'_, AppState>) -> bool {
 
 /// Call when the user has finished the introduction or skipped it. The app
 /// may look for updates by itself from now on, if the setting is on.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn onboarding_finish(state: State<'_, AppState>, updates: Updates<'_>) {
     finish_introduction(&state);
     if state.storage_status().health != StorageHealth::Ok {
@@ -504,6 +504,8 @@ pub fn onboarding_finish(state: State<'_, AppState>, updates: Updates<'_>) {
     }
     // What the start found can have been a stand-in for settings it could not
     // read. Then the user's switch is not known, and nothing goes online.
+    // In order with a change of the switch that is just being saved.
+    let _in_order = state.settings_order();
     let settings = state.storage().settings().load();
     if let Ok(settings) = settings {
         updates.set_allowed(settings.check_for_updates);

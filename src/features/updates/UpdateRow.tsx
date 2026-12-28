@@ -67,7 +67,7 @@ export function UpdateRow() {
           </Button>
         ) : stage === "ready" ? (
           <InstallUpdateButton size="sm" />
-        ) : allowed && (stage === "idle" || stage === "checking") ? (
+        ) : allowed && problem !== "appDisplaced" && (stage === "idle" || stage === "checking") ? (
           <Button size="sm" disabled={busy} onClick={() => void check()}>
             Check now
           </Button>
