@@ -20,16 +20,20 @@
 //! (`ulo_core::desktop::DesktopLayout::from_logical`). Every position in
 //! desktop pixels then belongs to exactly one display.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayIsOnline, CGDisplayMode,
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayVendorNumber, CGGetActiveDisplayList,
     CGMainDisplayID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
     CGWindowListOption, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
-    kCGWindowNumber, kCGWindowOwnerPID, kCGWindowSharingState,
+    kCGWindowName, kCGWindowNumber, kCGWindowOwnerPID, kCGWindowSharingState,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 use ulo_core::desktop::{DesktopLayout, LogicalDisplay, LogicalRect};
+use ulo_core::engine::SensitiveText;
 use ulo_core::{Rect, Size};
 
 /// More displays than any Mac drives.
@@ -180,6 +184,7 @@ impl Desktop {
             display.primary = display.id == primary;
         }
         displays.sort_by_key(|display| !display.primary);
+        note_shared_keys(&mut lock_shared_keys(), &displays);
         let layout = layout_of(&displays, &[]);
         Self { displays, layout }
     }
@@ -259,6 +264,20 @@ impl Desktop {
         })
     }
 
+    /// The display's own key, or nothing once a second display has had the
+    /// same one: two of a model without serial numbers cannot be told apart,
+    /// and the one that comes back first must not pass for the other.
+    pub(crate) fn identifying_key(&self, display: &Display) -> String {
+        let key = display.stable_key();
+        let mut shared = lock_shared_keys().clone();
+        note_shared_keys(&mut shared, &self.displays);
+        if shared.contains(&key) {
+            String::new()
+        } else {
+            key
+        }
+    }
+
     pub(crate) fn displays(&self) -> &[Display] {
         &self.displays
     }
@@ -324,6 +343,27 @@ impl Desktop {
     }
 }
 
+/// Keys that two displays had at the same time since the app started. They
+/// stay here when one of the two is unplugged: the other could be either.
+static SHARED_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn lock_shared_keys() -> MutexGuard<'static, BTreeSet<String>> {
+    SHARED_KEYS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Adds the keys that more than one of `displays` has.
+fn note_shared_keys(shared: &mut BTreeSet<String>, displays: &[Display]) {
+    for (index, display) in displays.iter().enumerate() {
+        let key = display.stable_key();
+        let double = displays[index + 1..]
+            .iter()
+            .any(|other| other.stable_key() == key);
+        if double && !key.is_empty() {
+            shared.insert(key);
+        }
+    }
+}
+
 fn read_display(id: u32) -> Option<Display> {
     let points = PointRect::from(CGDisplayBounds(id));
     if !(points.width >= 1.0 && points.height >= 1.0) {
@@ -381,7 +421,7 @@ pub(crate) fn display_is_connected(id: u32) -> bool {
 }
 
 /// Where a window is right now, in global points. `None` when the window no
-/// longer exists. Reads only the geometry, which needs no permission.
+/// longer exists. Needs no permission.
 pub(crate) fn window_bounds(id: u32) -> Option<PointRect> {
     window_record(id).map(|window| window.bounds)
 }
@@ -407,17 +447,38 @@ pub(crate) struct WindowRecord {
 
 /// The window `id` right now. `None` when it no longer exists.
 pub(crate) fn window_record(id: u32) -> Option<WindowRecord> {
-    read_windows(CGWindowListOption::OptionIncludingWindow, id)
+    read_windows(CGWindowListOption::OptionIncludingWindow, id, read_window)
         .into_iter()
         .find(|window| window.id == id)
 }
 
 /// The windows on the screen, front to back.
 pub(crate) fn windows_on_screen() -> Vec<WindowRecord> {
-    read_windows(CGWindowListOption::OptionOnScreenOnly, 0)
+    read_windows(CGWindowListOption::OptionOnScreenOnly, 0, read_window)
 }
 
-fn read_windows(option: CGWindowListOption, relative_to: u32) -> Vec<WindowRecord> {
+/// Where a window is right now, and its title. The title is missing when the
+/// window has none or the screen may not be recorded.
+pub(crate) fn window_now(id: u32) -> Option<(PointRect, Option<SensitiveText>)> {
+    read_windows(CGWindowListOption::OptionIncludingWindow, id, |window| {
+        let record = read_window(window).filter(|window| window.id == id)?;
+        // SAFETY: an immutable CFString constant exported by CoreGraphics.
+        let title = window
+            .objectForKey(bridged(unsafe { kCGWindowName }))
+            .and_then(|name| name.downcast::<NSString>().ok())
+            .map(|name| name.to_string())
+            .filter(|name| !name.is_empty())
+            .map(SensitiveText::from);
+        Some((record.bounds, title))
+    })
+    .pop()
+}
+
+fn read_windows<T>(
+    option: CGWindowListOption,
+    relative_to: u32,
+    read: impl Fn(&NSDictionary) -> Option<T>,
+) -> Vec<T> {
     let Some(list) = CGWindowListCopyWindowInfo(option, relative_to) else {
         return Vec::new();
     };
@@ -426,7 +487,7 @@ fn read_windows(option: CGWindowListOption, relative_to: u32) -> Vec<WindowRecor
     let list: &NSArray = unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
     list.iter()
         .filter_map(|window| window.downcast::<NSDictionary>().ok())
-        .filter_map(|window| read_window(&window))
+        .filter_map(|window| read(&window))
         .collect()
 }
 
@@ -647,6 +708,43 @@ mod tests {
     fn a_display_without_hardware_numbers_has_no_stable_key() {
         let desktop = Desktop::from_point_rects(&[(1, points(0.0, 0.0, 100.0, 100.0), 1.0)]);
         assert_eq!(desktop.display(1).expect("display").stable_key(), "");
+    }
+
+    #[test]
+    fn a_key_two_displays_had_once_stays_worthless() {
+        let twins = Desktop::from_point_rects(&[
+            (1, points(0.0, 0.0, 100.0, 100.0), 1.0),
+            (2, points(100.0, 0.0, 100.0, 100.0), 1.0),
+        ]);
+        let mut displays = twins.displays;
+        for display in &mut displays {
+            (display.vendor, display.model) = (5, 6);
+        }
+        let mut shared = BTreeSet::new();
+        note_shared_keys(&mut shared, &displays[..1]);
+        assert!(shared.is_empty());
+        note_shared_keys(&mut shared, &displays);
+        // One of them is unplugged.
+        note_shared_keys(&mut shared, &displays[..1]);
+        assert!(shared.contains(&displays[0].stable_key()));
+    }
+
+    #[test]
+    fn displays_that_cannot_be_told_apart_have_no_identifying_key() {
+        let mut desktop = Desktop::from_point_rects(&[
+            (1, points(0.0, 0.0, 100.0, 100.0), 1.0),
+            (2, points(100.0, 0.0, 100.0, 100.0), 1.0),
+            (3, points(200.0, 0.0, 100.0, 100.0), 1.0),
+        ]);
+        for display in &mut desktop.displays {
+            (display.vendor, display.model) = (7, if display.id == 3 { 9 } else { 8 });
+        }
+        let keys: Vec<String> = desktop
+            .displays()
+            .iter()
+            .map(|display| desktop.identifying_key(display))
+            .collect();
+        assert_eq!(keys, ["", "", "7-9-0"]);
     }
 
     #[test]

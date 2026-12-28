@@ -42,9 +42,13 @@ costs one swap chain rather than a browser process.
   frontend to match on. `message` is for people and never contains window titles or screen content.
 - Commands: `app_info`; `storage_status`, `storage_acknowledge_recovery`; `settings_get`,
   `settings_update`, `settings_reset`; `capture_status`, `capture_request_permission`,
-  `input_request_permission`, `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`,
-  `overlay_close`; `license_status`, `license_activate`, `license_remove`.
-- Events: `overlays:changed` carries every overlay after any of them changed.
+  `input_request_permission`, `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`;
+  `license_status`, `license_activate`, `license_remove`; `overlay_recovery_candidates`,
+  `overlay_reconnect`; `layouts_list`, `layout_save`, `layout_update`, `layout_rename`,
+  `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`.
+  The shortcut and privacy commands are in their phases' sections.
+- Events: `overlays:changed` carries every overlay after any of them changed, and
+  `layouts:changed` every layout.
 
 ## Frontend
 
@@ -92,7 +96,6 @@ src/
 - **Without the native side.** `dev/fakeBackend.ts` answers every command from memory and
   emits the same events. Tests use it through `mockBackend()` in `test/render.tsx`, and the
   dev server uses it when opened with `?demo`. It is not part of a release build.
-  `ipc/models.ts` now only holds the draft of a saved layout, which Phase 8 replaces.
 - **Focus.** After navigation, focus moves to the screen's heading. A dialog returns focus to
   the control that opened it. `Ctrl` / `Cmd` + `1` to `6` opens the screens.
 
@@ -319,8 +322,8 @@ Engine                    overlay list, lifecycle, validation, rollback
   until the new one is connected, so a failure puts the overlay back exactly as it was.
 - **Losing a source.** A backend reports `SessionEnded` once. The overlays on that session keep
   their window and last frame and become "source lost" with the reason. After a lost graphics
-  device the engine restarts the captures by itself; anything else waits for the user or for
-  Phase 8's matching. `overlay_update` with a `target` reconnects, and keeps the crop when
+  device the engine restarts the captures by itself; anything else is found again as described
+  under [Saved layouts and source recovery](#saved-layouts-and-source-recovery-phase-8). `overlay_update` with a `target` reconnects, and keeps the crop when
   the target is the same source. A session that has ended but whose event is still queued is
   never joined: the engine asks `CaptureSession::ended` first. Systems reuse ids, so a
   reconnect to the saved id is refused with "not found" when the source now behind that id has
@@ -670,3 +673,65 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   emergency keys, so recording only lasts while the main window has focus (the window event
   and the editor both end it), and ends by itself after a minute unless the editor renews it.
   The tray is not affected.
+
+## Saved layouts and source recovery (Phase 8)
+
+- **What a layout is.** Per overlay a `SavedOverlay`: its `OverlayConfig`, with the source
+  described by title, application and key, and its own shortcut. The system's ids are left out,
+  because they mean nothing later. Titles reach the disk only when the user saves a layout;
+  the open overlays are not mirrored to the database on their own.
+- **The rule for matching** (`engine/matching.rs`): a wrong match shows the wrong window, a
+  missed one costs a click. So a source is taken without asking only when there is no doubt.
+  - A window needs the same application key and the same title, apart from marks that
+    applications add and drop on their own (a count of up to three digits in front, a sign
+    for unsaved changes). Two different counts are not the same title, for they can be names. A
+    similar title is never enough. A sensitive overlay needs the title letter for letter. What counts is the title the window had last: a backend looks at it
+    about once a second (`CaptureSession::source_title`), and the engine takes it over when the
+    window is lost.
+  - A monitor needs the same hardware key.
+  - A second source that fits as well is a reason not to match, also when it is out of sight
+    on another virtual desktop (`SourceList::out_of_sight`), and also when it was there while
+    the source was saved or lost (`OverlaySource::ambiguous`). The windows that were open when
+    a window closed are remembered, so none of them is taken for it later. On macOS two displays
+    with the same vendor, model and serial number get no key at all, also after one of them was
+    unplugged.
+  - An overlay of a part of a source needs the source in about the size it had
+    (`OverlaySource::size`). In another size the same rectangle shows something else, perhaps
+    what it was chosen to leave out. So a screen region waits for its resolution, unless the
+    user reconnects it. A few pixels less may cut off some of a part at the edge: up to half of
+    it, or little more than was cut off when it was last seen. The crop stays as the user chose it.
+- **Everything else is the user's.** The overlay opens as `sourceLost` with the reason
+  `notRestored`, and its window stays off the screen: there is no picture to show.
+  `overlay_recovery_candidates` ranks the sources, and `overlay_reconnect` with a target takes
+  the user's word. Other lost overlays of exactly the same source follow that choice.
+- **Looking for lost sources.** The engine never looks by itself. `Engine::recovery_wanted`
+  says whether looking can lead anywhere, and `RecoverySchedule` when: soon after something
+  happened, then every 2, 10 and 30 seconds. The thread that takes the backend's events waits
+  with that as its timeout, so an app without a lost overlay has no timer. A frozen overlay is
+  left alone, for its last picture would be lost, and so is a capture that the user or the
+  system ended on purpose. After three captures that failed or did not last, the engine stops
+  trying, because Windows keeps a small handle for every capture ever started. Whether an
+  overlay is still looked for is `OverlayInfo::looks_for_source`, so no screen has to guess.
+- **When the monitors change or the computer wakes** a backend waits half a second for the
+  system to settle, puts its windows back where the engine has them, and reports
+  `DesktopChanged`. Until then the place of a window is the system's doing, so it is not
+  reported as the user's. The engine then moves what can no longer be reached onto a monitor
+  and remembers where it was (`Recovery::home`). It goes back when the monitor does, unless the
+  user has moved it, and a layout saved in between keeps the remembered place. An overlay the
+  user had put over the taskbar or mostly off an edge stays there as long as some of it can be
+  seen (`Home::tucked`, saved as `OverlayConfig::tucked`); only "bring everything on screen"
+  moves it. When a window refuses to be moved, the engine tries again with the next look.
+  Windows sends `WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE` (the taskbar moved) and
+  `WM_POWERBROADCAST` to every overlay window, so nothing while there is none; macOS has
+  notifications for both (`watch.rs`).
+- **Free and Pro.** The commands that save, change or open a layout ask
+  `Licensing::require(Feature::SavedLayouts)`, the start asks `Feature::LayoutRestore`. The
+  engine checks each saved overlay as if it were new. A lost overlay always gets its own source
+  back, whatever the license says; another monitor in its place is checked like a new choice.
+  The capture preview is never part of a layout and never closed by one.
+- **Restoring** opens the saved overlays first and closes the old ones after, so a layout that
+  cannot be opened at all leaves everything as it was. A shortcut that is taken by now is left
+  out and counted. With "restore the last layout" on, the layout with the latest `last_used_at`
+  is opened in the background at startup.
+- **Locks.** The database is never locked while the engine or the shortcuts are asked:
+  `LayoutService` reads, lets go, works, and writes.

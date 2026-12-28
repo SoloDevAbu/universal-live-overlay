@@ -136,6 +136,7 @@ const overlay: OverlayInfo = {
       label: "Sample video",
       appName: "Player",
       stableKey: "sample.player",
+      ambiguous: false,
     },
     crop: null,
     frame: { x: 48, y: 48, width: 480, height: 270 },
@@ -165,6 +166,7 @@ const overlay: OverlayInfo = {
   inputRefused: null,
   sourceSize: { width: 1280, height: 720 },
   lostReason: null,
+  looksForSource: false,
   hiddenByPrivacyMode: false,
   preview: false,
 };

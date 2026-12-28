@@ -3,14 +3,15 @@
 //! when the overlays changed. No overlay logic lives here; that is
 //! `ulo_core::engine`.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ulo_core::Settings;
 use ulo_core::engine::{
-    BackendError, BackendEvent, CaptureBackend, CreateOverlay, Engine, EngineError, EngineSettings,
-    EventSink, OverlayId, OverlayInfo, OverlayPatch, PermissionState, SourceList,
+    BackendError, BackendEvent, CaptureBackend, CaptureTarget, CreateOverlay, Engine, EngineError,
+    EngineSettings, EventSink, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
+    PermissionState, RecoverySchedule, SourceCandidate, SourceList,
 };
 use ulo_core::ipc::{CaptureStatus, CommandError, ErrorCode};
 use ulo_core::plan::Capabilities;
@@ -58,6 +59,27 @@ pub trait OverlayService: Send + Sync {
     /// Shows or hides the named overlays and announces the result once.
     /// Overlays that no longer exist are skipped.
     fn set_visible(&self, ids: &[OverlayId], visible: bool);
+    /// The overlays as a layout keeps them, in the order of `ids`.
+    fn describe_for_saving(&self, ids: &[OverlayId]) -> Result<Vec<OverlayConfig>, CommandError>;
+    /// Opens saved overlays and, with `replace`, closes the ones that were
+    /// open. The results are in the order of `configs`, `None` for one that
+    /// could not be opened. Fails, and leaves what was open as it is, when
+    /// none could.
+    fn restore(
+        &self,
+        configs: Vec<OverlayConfig>,
+        replace: bool,
+    ) -> Result<Vec<Option<OverlayInfo>>, CommandError>;
+    /// The sources the user can pick for an overlay that lost its own, the
+    /// likeliest first.
+    fn recovery_candidates(&self, id: OverlayId) -> Result<Vec<SourceCandidate>, CommandError>;
+    /// Gives a lost overlay the source the user picked, or with `None` its
+    /// own one, if that is there beyond doubt.
+    fn reconnect(
+        &self,
+        id: OverlayId,
+        target: Option<CaptureTarget>,
+    ) -> Result<OverlayInfo, CommandError>;
     /// Closes every overlay and stops every capture, without announcing it.
     /// Called before the process exits, so that captures end cleanly.
     fn shutdown(&self);
@@ -67,10 +89,18 @@ pub trait OverlayService: Send + Sync {
 /// click on an interactive overlay.
 const INPUT_GRACE: Duration = Duration::from_secs(2);
 
+/// What wakes the engine's thread.
+enum Wake {
+    Backend(BackendEvent),
+    /// A command changed what there is to look for.
+    Look,
+}
+
 /// The engine and what connects it to the rest of the app.
 pub struct EngineHost<B: CaptureBackend> {
     engine: Mutex<Engine<B>>,
     notify: Notifier,
+    wake: Sender<Wake>,
 }
 
 impl<B: CaptureBackend> std::fmt::Debug for EngineHost<B> {
@@ -81,21 +111,24 @@ impl<B: CaptureBackend> std::fmt::Debug for EngineHost<B> {
 
 impl<B: CaptureBackend + 'static> EngineHost<B> {
     /// Builds the backend with `create_backend`, wraps it in an engine and
-    /// starts the thread that handles the backend's events. The thread sleeps
-    /// until an event arrives and ends when the host is dropped.
+    /// starts the thread that handles the backend's events and looks for lost
+    /// sources. The thread sleeps until an event arrives or a look is due,
+    /// and ends when the host is dropped.
     pub fn start(
         create_backend: impl FnOnce(EventSink) -> B,
         settings: &Settings,
         notify: Notifier,
     ) -> std::io::Result<Arc<Self>> {
         let (sender, receiver) = mpsc::channel();
+        let events = sender.clone();
         let sink = EventSink::new(move |event| {
             // The receiver is only gone while the app shuts down.
-            let _ = sender.send(event);
+            let _ = events.send(Wake::Backend(event));
         });
         let host = Arc::new(Self {
             engine: Mutex::new(Engine::new(create_backend(sink), settings.into())),
             notify,
+            wake: sender,
         });
         let weak = Arc::downgrade(&host);
         std::thread::Builder::new()
@@ -104,16 +137,35 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         Ok(host)
     }
 
-    fn pump_events(receiver: &Receiver<BackendEvent>, host: &Weak<Self>) {
-        // Ends when the backend, which holds the only sender, is dropped.
-        while let Ok(event) = receiver.recv() {
+    fn pump_events(receiver: &Receiver<Wake>, host: &Weak<Self>) {
+        let started = Instant::now();
+        let mut schedule = RecoverySchedule::new();
+        loop {
+            let wake = match schedule.wait(started.elapsed()) {
+                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                // A look that is due is not put off by a row of events.
+                Some(Duration::ZERO) => Err(RecvTimeoutError::Timeout),
+                Some(wait) => receiver.recv_timeout(wait),
+            };
+            // The senders belong to the host and its backend.
             let Some(host) = host.upgrade() else {
                 return;
             };
             let mut engine = host.engine();
-            if engine.handle_event(event) {
+            let changed = match wake {
+                Ok(Wake::Backend(event)) => engine.handle_event(event),
+                Ok(Wake::Look) => false,
+                Err(RecvTimeoutError::Timeout) => {
+                    let changed = engine.recover();
+                    schedule.looked(started.elapsed());
+                    changed
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            if changed {
                 (host.notify)(&engine.overlays());
             }
+            schedule.update(engine.recovery_wanted(), started.elapsed());
         }
     }
 
@@ -134,12 +186,22 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
     ) -> Result<T, CommandError> {
         let mut engine = self.engine();
         let before = engine.overlays();
+        let wanted = engine.recovery_wanted();
         let result = change(&mut engine);
         let after = engine.overlays();
+        self.look_if_changed(&engine, wanted);
         if result.is_ok() || after != before {
             (self.notify)(&after);
         }
         result.map_err(engine_error)
+    }
+
+    /// Tells the engine's thread when there is something new to look for, or
+    /// nothing any more.
+    fn look_if_changed(&self, engine: &Engine<B>, before: Option<u64>) {
+        if engine.recovery_wanted() != before {
+            let _ = self.wake.send(Wake::Look);
+        }
     }
 
     /// Runs several changes as one and tells the frontend the new list once,
@@ -147,8 +209,10 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
     fn batch(&self, work: impl FnOnce(&mut Engine<B>)) {
         let mut engine = self.engine();
         let before = engine.overlays();
+        let wanted = engine.recovery_wanted();
         work(&mut engine);
         let after = engine.overlays();
+        self.look_if_changed(&engine, wanted);
         if after != before {
             (self.notify)(&after);
         }
@@ -296,6 +360,54 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
                 }
             }
         });
+    }
+
+    fn describe_for_saving(&self, ids: &[OverlayId]) -> Result<Vec<OverlayConfig>, CommandError> {
+        self.engine().describe_for_saving(ids).map_err(engine_error)
+    }
+
+    fn restore(
+        &self,
+        configs: Vec<OverlayConfig>,
+        replace: bool,
+    ) -> Result<Vec<Option<OverlayInfo>>, CommandError> {
+        self.change(|engine| {
+            // The capture screen's preview is not the user's and stays.
+            let old: Vec<OverlayId> = engine
+                .overlays()
+                .iter()
+                .filter(|info| replace && !info.preview)
+                .map(|info| info.id)
+                .collect();
+            let results = engine.restore_overlays(configs, &old);
+            if !results.is_empty() && results.iter().all(Result::is_err) {
+                return results.into_iter().map(|result| result.map(Some)).collect();
+            }
+            for id in old {
+                let _ = engine.close_overlay(id);
+            }
+            let opened = results.into_iter().map(|result| {
+                result
+                    .inspect_err(|error| tracing::warn!(%error, "could not open a saved overlay"))
+                    .ok()
+            });
+            Ok(opened.collect())
+        })
+    }
+
+    fn recovery_candidates(&self, id: OverlayId) -> Result<Vec<SourceCandidate>, CommandError> {
+        self.engine().recovery_candidates(id).map_err(engine_error)
+    }
+
+    fn reconnect(
+        &self,
+        id: OverlayId,
+        target: Option<CaptureTarget>,
+    ) -> Result<OverlayInfo, CommandError> {
+        self.change(|engine| match target {
+            Some(target) => engine.reconnect_overlay_to(id, target),
+            None => engine.reconnect_overlay(id),
+        })
     }
 
     fn shutdown(&self) {
@@ -489,6 +601,32 @@ mod tests {
             host.sources().expect_err("denied").code,
             ErrorCode::PermissionDenied
         );
+    }
+
+    #[test]
+    fn a_restore_that_opens_nothing_leaves_the_open_overlays_alone() {
+        let (host, fake, changes) = host();
+        let old = host.create(&CreateOverlay::of(WINDOW)).expect("create");
+        changes.try_recv().expect("creation announced");
+        let saved = host.describe_for_saving(&[old.id]).expect("describe");
+
+        fake.fail_next(FakeCall::CreateSurface, BackendError::DeviceLost);
+        let error = host.restore(saved.clone(), true).expect_err("fails");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(host.overlays(), vec![old.clone()]);
+        assert!(changes.try_recv().is_err());
+
+        // One that opens is enough to take the place of the old ones.
+        fake.fail_next(FakeCall::CreateSurface, BackendError::DeviceLost);
+        let two = vec![saved[0].clone(), saved[0].clone()];
+        let opened = host.restore(two, true).expect("restore");
+        assert!(opened[0].is_none());
+        let now = host.overlays();
+        assert_eq!(opened[1].as_ref(), Some(&now[0]));
+        assert_eq!(now.len(), 1);
+        assert_ne!(now[0].id, old.id);
+        assert_eq!(changes.try_recv().expect("announced once"), now);
+        assert!(changes.try_recv().is_err());
     }
 
     #[test]

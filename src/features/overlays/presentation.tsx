@@ -9,7 +9,9 @@ import type { OverlayInfo } from "@/ipc/commands";
 /** What the user chose to capture. A screen region is a monitor with a crop. */
 export type SourceKind = "window" | "region" | "monitor";
 
-export function sourceKindOf(config: OverlayConfig): SourceKind {
+type SourceAndCrop = Pick<OverlayConfig, "source" | "crop">;
+
+export function sourceKindOf(config: SourceAndCrop): SourceKind {
   if (config.source.target.kind === "window") return "window";
   return config.crop === null ? "monitor" : "region";
 }
@@ -33,7 +35,7 @@ export const REFRESH_RATE_OPTIONS: ReadonlyArray<{ value: RefreshRate; label: st
 ];
 
 /** "Window: Project notes (Text editor)", "Screen region: Display 2, 960 × 320". */
-export function sourceText(config: OverlayConfig): string {
+export function sourceText(config: SourceAndCrop): string {
   const { label, appName } = config.source;
   const name = appName && appName !== label ? `${label} (${appName})` : label;
   return config.crop ? `${name}, ${config.crop.width} × ${config.crop.height}` : name;
@@ -68,6 +70,7 @@ const LOST_TEXT: Record<SessionEndReason, string> = {
   stoppedBySystem: "The system stopped the capture.",
   deviceLost: "The graphics device was reset and the capture could not be restarted.",
   failed: "The capture stopped because of an error.",
+  notRestored: "Its window or display is not there, or it is not certain which one it is.",
 };
 
 /** Why an overlay has no source any more, in a sentence. */

@@ -2,10 +2,17 @@ import { mockIPC } from "@tauri-apps/api/mocks";
 import { waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { latestOnly } from "@/lib/latestOnly";
-import { APP_INFO, makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
+import {
+  APP_INFO,
+  makeLayout,
+  makeOverlayInfo,
+  makeSavedLayout,
+  mockBackend,
+  renderApp,
+} from "@/test/render";
 import { useAppInfoStore } from "./appInfo";
 import { useCaptureStore } from "./capture";
-import { useLayoutsStore } from "./layouts";
+import { restoreNotes, useLayoutsStore } from "./layouts";
 import { OVERLAY_NAME_MAX_LENGTH, useOverlaysStore } from "./overlays";
 import {
   APPEARANCE_HINT_KEY,
@@ -129,20 +136,71 @@ describe("overlays store", () => {
 });
 
 describe("layouts store", () => {
-  it("puts a new layout first, renames and removes it", () => {
-    const store = useLayoutsStore.getState();
-    store.save("Old", 1);
-    const id = store.save("New", 3);
-    expect(useLayoutsStore.getState().layouts.map((layout) => layout.name)).toEqual(["New", "Old"]);
-
-    store.rename(id, "Renamed");
-    expect(useLayoutsStore.getState().layouts[0]).toMatchObject({
-      name: "Renamed",
-      overlayCount: 3,
+  it("shows the layouts the native side has and follows its changes", async () => {
+    const backend = mockBackend({
+      overlays: [makeOverlayInfo("One", 1), makeOverlayInfo("Two", 2)],
+      layouts: [makeSavedLayout({ id: 7, name: "Old" })],
     });
+    renderApp();
+    const names = () => useLayoutsStore.getState().layouts.map((layout) => layout.name);
+    await waitFor(() => expect(names()).toEqual(["Old"]));
 
-    store.remove(id);
-    expect(useLayoutsStore.getState().layouts.map((layout) => layout.name)).toEqual(["Old"]);
+    const store = useLayoutsStore.getState();
+    await store.save("New", [1, 2]);
+    expect(names()).toEqual(["Old", "New"]);
+    const id = useLayoutsStore.getState().layouts[1]?.id ?? 0;
+    expect(useLayoutsStore.getState().layouts[1]?.overlayCount).toBe(2);
+
+    await store.rename(id, "Renamed");
+    expect(names()).toEqual(["Old", "Renamed"]);
+    expect(await store.update(id, [2])).toBe(true);
+    expect(backend.layouts()[1]?.items.map((item) => item.config.name)).toEqual(["Two"]);
+
+    expect(await store.move(id, -1)).toBe(true);
+    expect(names()).toEqual(["Renamed", "Old"]);
+    // Nowhere to go: nothing is asked of the native side.
+    expect(await store.move(id, -1)).toBe(false);
+    expect(backend.callsOf("layouts_reorder")).toEqual([{ ids: [id, 7] }]);
+
+    expect(await store.remove(id)).toBe(true);
+    expect(names()).toEqual(["Old"]);
+  });
+
+  it("tells the user when a change fails", async () => {
+    mockBackend();
+    const store = useLayoutsStore.getState();
+
+    expect(await store.remove(5)).toBe(false);
+    expect(await store.update(5, [])).toBe(false);
+    expect(await store.restore(makeLayout({ id: 5 }), false)).toBe(false);
+
+    expect(useToastsStore.getState().toasts.map((toast) => toast.description)).toEqual([
+      "That layout no longer exists.",
+      "That layout no longer exists.",
+      "That layout no longer exists.",
+    ]);
+  });
+
+  it("says so when the saved layouts cannot be read", async () => {
+    const backend = mockBackend();
+    backend.failNext("layouts_list", { code: "storage", message: "Could not access." });
+    const stop = useLayoutsStore.getState().follow();
+
+    await waitFor(() =>
+      expect(useToastsStore.getState().toasts[0]?.title).toBe(
+        "The saved layouts could not be read",
+      ),
+    );
+    stop();
+  });
+
+  it("words what came of a restored layout", () => {
+    const fine = { connected: 2, waiting: 0, failed: 0, shortcutsLost: 0 };
+    expect(restoreNotes(fine)).toBe("");
+    expect(restoreNotes({ ...fine, waiting: 1, failed: 2, shortcutsLost: 1 })).toBe(
+      "1 overlay waits for its window or display. You can choose it under Overlays. " +
+        "2 overlays could not be opened. 1 overlay lost a shortcut that is in use now.",
+    );
   });
 });
 

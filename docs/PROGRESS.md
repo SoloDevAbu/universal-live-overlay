@@ -48,6 +48,54 @@ One short entry per phase, newest first. Details are in the pull requests.
   monitors with different scaling; a program run as administrator; hovering, where the source can
   flicker because the real pointer is elsewhere.
 
+## Phase 8: Saved layouts and source recovery (done)
+
+- Layouts can be saved, restored (in place of the open overlays or beside them), renamed,
+  ordered, deleted, replaced with what is open, and looked into to take single overlays out.
+  Each overlay's own shortcut is saved with it. "Restore the last layout" opens the one used last
+  at startup. The design is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#saved-layouts-and-source-recovery-phase-8).
+- A lost overlay gets its source back by itself when that is there beyond doubt: a window that
+  is opened again, a monitor that is plugged in again, a capture that died. Anything uncertain
+  is left to the user, who picks from a list ("Reconnect" on the Overlays screen).
+- Both systems report changed monitors and waking up, and put overlays back in their place. An
+  overlay whose monitor is gone moves within reach and returns with the monitor.
+- Tests: matching with adversarial titles, doubles, twins and crops; simulated losses against
+  the fake backend; commands across a restart; on the CI machines a window of another process
+  closed and opened again, saved overlays, and a reported monitor change. The end-to-end test
+  saves, removes and restores a layout.
+- Saving, changing and opening layouts is part of Pro, and so is opening the last one at startup.
+  Looking at layouts, renaming, ordering and deleting them is not limited. The engine applies the
+  rules for a new overlay to a saved one, too.
+- Performance: nothing runs while no overlay is lost, except a look at the title of each captured
+  window once a second (every 5 seconds while hidden). The frame path is unchanged.
+
+**Known limits:**
+- A source without an identity is never matched by itself: on macOS a program without a bundle
+  identifier or a display without hardware numbers, on Windows a monitor without a device path.
+- An application that changes its title all the time (a browser with other tabs) is matched
+  only while the title is the saved one. The user picks the window otherwise. A title that
+  changed in the last second before the window closed is not noticed.
+- macOS: that two displays are equal and have no serial numbers shows only once both have been
+  connected at the same time since the app started. Before that, one can pass for the other.
+- A window reopened with exactly the title of the closed one counts as the same window, though
+  its content can differ. That is the match the plan asks for; a user who does not want it
+  removes the overlay or freezes it.
+- macOS: after the scaling of a display changes, the pixel size the engine has recorded for an
+  overlay can differ from the window's until the overlay is moved or resized next.
+- Real sleep, a pulled cable and mixed scaling cannot be produced on CI. They are simulated.
+
+**For later phases:**
+- Phase 11: onboarding can say that layouts keep names of windows on this computer. The
+  row menu (`components/ui/Menu.tsx`) and the reconnect dialog are new for the accessibility
+  audit. An update that restarts the app gets the overlays back only from a saved layout.
+- Phase 12: a layout that crashes the app at startup would do so at every start. Think about a
+  marker that skips the automatic restore after a start that did not finish. Also measure the
+  30-second look for lost sources with many windows open, and the memory of overlays that wait.
+- Phase 13, on real machines: unplug and replug a monitor with overlays on it, a dock with
+  two identical monitors, change scaling and resolution, sleep and wake, windows on
+  another virtual desktop or Space, store apps, a remote desktop session.
+
 ## Phase 9: Licensing and Free / Pro (done)
 
 - **License keys** are signed with Ed25519 and checked on the computer, with public keys built
@@ -91,9 +139,6 @@ emergency shortcut can always be changed. The one free overlay counts while hidd
 - The license terms (2 devices, refunds, updates). A key cannot be taken back once sent.
 
 **For later phases:**
-- Phase 8: saving and restoring a layout asks `Licensing::require(Feature::SavedLayouts)`,
-  restoring at startup `Feature::LayoutRestore`; listing, renaming and deleting stay free. Leave
-  overlays with `info.preview` out of a saved layout. `ProScreen` already wraps the screen.
 - Phase 11: onboarding can mention the license screen (`LICENSE_ROUTE`), never as a condition.
 - Phase 13: a release build must fail when `trusted-keys.txt` holds no key.
 

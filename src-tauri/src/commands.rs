@@ -6,15 +6,18 @@ use std::sync::Arc;
 
 use tauri::State;
 use ulo_core::engine::{
-    CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState, SourceList,
+    CaptureTarget, CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState,
+    SourceCandidate, SourceList,
 };
 use ulo_core::ipc::{AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, StorageStatus};
-use ulo_core::plan::LicenseStatus;
+use ulo_core::layout::{LayoutDetails, LayoutInfo, LayoutRestoreResult};
+use ulo_core::plan::{Feature, LicenseStatus};
 use ulo_core::shortcuts::{Accelerator, ShortcutAction, ShortcutInfo};
 use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Storage, StorageError};
 
 use crate::actions::{ActionQueue, Job};
+use crate::layouts::LayoutService;
 use crate::licensing::{Licensing, needs_pro};
 use crate::overlays::OverlayService;
 use crate::shortcuts::ShortcutService;
@@ -228,6 +231,28 @@ pub fn overlay_close(host: Host<'_>, id: OverlayId) -> CommandResult<()> {
     host.close(id)
 }
 
+/// The sources the user can pick for an overlay that lost its own, the
+/// likeliest first.
+#[tauri::command(async)]
+pub fn overlay_recovery_candidates(
+    host: Host<'_>,
+    id: OverlayId,
+) -> CommandResult<Vec<SourceCandidate>> {
+    host.recovery_candidates(id)
+}
+
+/// Gives an overlay that lost its source the one named by `target`. Without
+/// a target it gets its own source back, and fails with `sourceUnavailable`
+/// unless that is there beyond doubt; the user then picks one.
+#[tauri::command(async)]
+pub fn overlay_reconnect(
+    host: Host<'_>,
+    id: OverlayId,
+    target: Option<CaptureTarget>,
+) -> CommandResult<OverlayInfo> {
+    host.reconnect(id, target)
+}
+
 /// Moves every overlay that is on no monitor any more back onto one, for
 /// after a monitor was disconnected. Returns whether any had to be moved.
 #[tauri::command(async)]
@@ -370,6 +395,89 @@ pub fn shortcut_reset(
 #[tauri::command(async)]
 pub fn shortcuts_reset_all(shortcuts: Shortcuts<'_>) -> CommandResult<Vec<ShortcutInfo>> {
     shortcuts.reset_all()
+}
+
+// Saving and restoring layouts asks the engine, and restoring one also
+// registers shortcuts, so all of these are `async`.
+
+type Layouts<'a> = State<'a, Arc<LayoutService>>;
+
+/// Every saved layout, in the user's order.
+#[tauri::command(async)]
+pub fn layouts_list(layouts: Layouts<'_>) -> CommandResult<Vec<LayoutInfo>> {
+    layouts.list()
+}
+
+/// Saves the named overlays as a new layout. Saving, changing and opening
+/// layouts fail with `needsPro` where the user's version does not include
+/// them; looking at them, renaming, ordering and deleting never do.
+#[tauri::command(async)]
+pub fn layout_save(
+    layouts: Layouts<'_>,
+    licensing: State<'_, Arc<Licensing>>,
+    name: String,
+    overlays: Vec<OverlayId>,
+) -> CommandResult<LayoutInfo> {
+    licensing.require(Feature::SavedLayouts)?;
+    layouts.save(&name, &overlays)
+}
+
+/// Replaces what a layout holds with the named overlays.
+#[tauri::command(async)]
+pub fn layout_update(
+    layouts: Layouts<'_>,
+    licensing: State<'_, Arc<Licensing>>,
+    id: i64,
+    overlays: Vec<OverlayId>,
+) -> CommandResult<LayoutInfo> {
+    licensing.require(Feature::SavedLayouts)?;
+    layouts.update(id, &overlays)
+}
+
+#[tauri::command(async)]
+pub fn layout_rename(layouts: Layouts<'_>, id: i64, name: String) -> CommandResult<LayoutInfo> {
+    layouts.rename(id, &name)
+}
+
+/// Puts the layouts in the order of `ids`, which must name every one.
+#[tauri::command(async)]
+pub fn layouts_reorder(layouts: Layouts<'_>, ids: Vec<i64>) -> CommandResult<Vec<LayoutInfo>> {
+    layouts.reorder(&ids)
+}
+
+#[tauri::command(async)]
+pub fn layout_delete(layouts: Layouts<'_>, id: i64) -> CommandResult<()> {
+    layouts.delete(id)
+}
+
+/// What is saved in a layout.
+#[tauri::command(async)]
+pub fn layout_details(layouts: Layouts<'_>, id: i64) -> CommandResult<LayoutDetails> {
+    layouts.details(id)
+}
+
+/// Takes one overlay out of a layout and returns what is left.
+#[tauri::command(async)]
+pub fn layout_item_remove(
+    layouts: Layouts<'_>,
+    id: i64,
+    item: i64,
+) -> CommandResult<LayoutDetails> {
+    layouts.remove_item(id, item)
+}
+
+/// Opens the overlays of a layout in place of the ones that are open, or
+/// beside them with `keepOpen`. An overlay whose source is not found beyond
+/// doubt opens as lost and is not on the screen.
+#[tauri::command(async)]
+pub fn layout_restore(
+    layouts: Layouts<'_>,
+    licensing: State<'_, Arc<Licensing>>,
+    id: i64,
+    keep_open: Option<bool>,
+) -> CommandResult<LayoutRestoreResult> {
+    licensing.require(Feature::SavedLayouts)?;
+    layouts.restore(id, keep_open.unwrap_or(false))
 }
 
 #[cfg(test)]

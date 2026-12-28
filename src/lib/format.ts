@@ -1,8 +1,8 @@
 const DATE_FORMAT = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
-/** A date for people, in the system's language. Empty when the value is not a date. */
-export function formatDate(iso: string): string {
-  const date = new Date(iso);
+/** A date for people, in the system's language, from a Unix time in seconds. Empty for no date. */
+export function formatDate(seconds: number): string {
+  const date = new Date(seconds * 1000);
   return Number.isNaN(date.getTime()) ? "" : DATE_FORMAT.format(date);
 }
 

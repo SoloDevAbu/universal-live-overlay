@@ -9,6 +9,8 @@ const TEXT: Record<ErrorCode, string | undefined> = {
   sourceRefused: "The system does not allow this window or display to be captured.",
   unsupported: "Screen capture is not available on this system.",
   notFound: "That overlay no longer exists.",
+  layoutNotFound: "That layout no longer exists.",
+  layoutNameTaken: "Another layout already has this name.",
   storage: "The change could not be saved to disk.",
   // The native side words these itself (which value was wrong, who holds a
   // shortcut, what is part of Pro, or a general failure).

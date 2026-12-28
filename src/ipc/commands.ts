@@ -9,8 +9,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { AppInfo } from "./bindings/AppInfo";
 import type { CaptureStatus } from "./bindings/CaptureStatus";
+import type { CaptureTarget } from "./bindings/CaptureTarget";
 import type { CommandError } from "./bindings/CommandError";
 import type { CreateOverlay } from "./bindings/CreateOverlay";
+import type { LayoutDetails } from "./bindings/LayoutDetails";
+import type { LayoutInfo } from "./bindings/LayoutInfo";
+import type { LayoutItemInfo } from "./bindings/LayoutItemInfo";
+import type { LayoutRestoreResult } from "./bindings/LayoutRestoreResult";
 import type { LicenseStatus } from "./bindings/LicenseStatus";
 import type { OverlayId } from "./bindings/OverlayId";
 import type { OverlayInfo } from "./bindings/OverlayInfo";
@@ -20,6 +25,7 @@ import type { Settings } from "./bindings/Settings";
 import type { SettingsPatch } from "./bindings/SettingsPatch";
 import type { ShortcutInfo } from "./bindings/ShortcutInfo";
 import type { ShortcutStatus } from "./bindings/ShortcutStatus";
+import type { SourceCandidate } from "./bindings/SourceCandidate";
 import type { SourceList } from "./bindings/SourceList";
 import type { StorageStatus } from "./bindings/StorageStatus";
 
@@ -256,4 +262,81 @@ export function emergencyRecover(): Promise<void> {
  */
 export function setShortcutRecording(active: boolean): Promise<void> {
   return invoke<void>("shortcuts_set_recording", { active });
+}
+
+// Overlays that lost their source, and saved layouts (Phase 8).
+
+export type {
+  CaptureTarget,
+  LayoutDetails,
+  LayoutInfo,
+  LayoutItemInfo,
+  LayoutRestoreResult,
+  SourceCandidate,
+};
+
+/** The sources the user can give an overlay that lost its own, the likeliest first. */
+export function listRecoveryCandidates(id: OverlayId): Promise<SourceCandidate[]> {
+  return invoke<SourceCandidate[]>("overlay_recovery_candidates", { id });
+}
+
+/**
+ * Gives a lost overlay the source the user picked. Without `target` it gets
+ * its own source back, and the call rejects with `sourceUnavailable` unless
+ * that is there beyond doubt: then let the user pick one.
+ */
+export function reconnectOverlay(id: OverlayId, target?: CaptureTarget): Promise<OverlayInfo> {
+  return invoke<OverlayInfo>("overlay_reconnect", { id, target: target ?? null });
+}
+
+/** Every saved layout in the user's order. Later changes arrive as "layouts:changed". */
+export function listLayouts(): Promise<LayoutInfo[]> {
+  return invoke<LayoutInfo[]>("layouts_list");
+}
+
+/**
+ * Saves the named overlays as a new layout. Rejects with `layoutNameTaken`
+ * when another layout has the name, and with `invalidInput` for an empty or
+ * too long one.
+ */
+export function saveLayout(name: string, overlays: OverlayId[]): Promise<LayoutInfo> {
+  return invoke<LayoutInfo>("layout_save", { name, overlays });
+}
+
+/** Replaces what a layout holds with the named overlays. */
+export function updateLayout(id: number, overlays: OverlayId[]): Promise<LayoutInfo> {
+  return invoke<LayoutInfo>("layout_update", { id, overlays });
+}
+
+/** Rejects like `saveLayout`. */
+export function renameLayout(id: number, name: string): Promise<LayoutInfo> {
+  return invoke<LayoutInfo>("layout_rename", { id, name });
+}
+
+/** Puts the layouts in this order. `ids` has to name every one of them. */
+export function reorderLayouts(ids: number[]): Promise<LayoutInfo[]> {
+  return invoke<LayoutInfo[]>("layouts_reorder", { ids });
+}
+
+export function deleteLayout(id: number): Promise<void> {
+  return invoke<void>("layout_delete", { id });
+}
+
+/** What is saved in a layout. */
+export function getLayoutDetails(id: number): Promise<LayoutDetails> {
+  return invoke<LayoutDetails>("layout_details", { id });
+}
+
+/** Takes one overlay out of a layout and resolves with what is left. */
+export function removeLayoutItem(id: number, item: number): Promise<LayoutDetails> {
+  return invoke<LayoutDetails>("layout_item_remove", { id, item });
+}
+
+/**
+ * Opens the overlays of a layout in place of the ones that are open, or
+ * beside them with `keepOpen`. An overlay whose source is not found beyond
+ * doubt opens as lost and is not on the screen until its source is there.
+ */
+export function restoreLayout(id: number, keepOpen: boolean): Promise<LayoutRestoreResult> {
+  return invoke<LayoutRestoreResult>("layout_restore", { id, keepOpen });
 }

@@ -139,8 +139,8 @@ pub enum ConfigError {
 /// What an overlay shows, described well enough to find it again later.
 ///
 /// `target` only means something while the source exists. The texts are what
-/// a saved layout uses to find the same window or monitor after a restart
-/// (Phase 8); they are personal data and are never logged.
+/// a saved layout uses to find the same window or monitor after a restart;
+/// they are personal data and are never logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +155,16 @@ pub struct OverlaySource {
     /// [`crate::engine::MonitorInfo::stable_key`].
     #[serde(default)]
     pub stable_key: SensitiveText,
+    /// Another source fitted this description as well when it was written or
+    /// when the source went away. Such a source is never found again without
+    /// asking the user.
+    #[serde(default)]
+    pub ambiguous: bool,
+    /// Size of the source in pixels when it was last seen. A crop means the
+    /// same area only in a source of about this size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub size: Option<Size>,
 }
 
 impl OverlaySource {
@@ -162,7 +172,7 @@ impl OverlaySource {
     /// its ids, so after a source was lost the same id can name a window of
     /// another application. Where both descriptions carry a stable key, the
     /// keys must agree. Telling two windows of one application apart is the
-    /// matching of Phase 8.
+    /// work of [`crate::engine::Engine::recover`].
     pub fn may_be(&self, source: &SourceInfo) -> bool {
         if source.target() != self.target {
             // Another source altogether: the user is choosing it now.
@@ -182,12 +192,16 @@ impl From<&SourceInfo> for OverlaySource {
                 label: monitor.name.as_str().into(),
                 app_name: SensitiveText::default(),
                 stable_key: monitor.stable_key.as_str().into(),
+                ambiguous: false,
+                size: Some(source.size()),
             },
             SourceInfo::Window(window) => Self {
                 target: source.target(),
                 label: window.title.clone(),
                 app_name: window.app_name.clone(),
                 stable_key: window.app_key.clone(),
+                ambiguous: false,
+                size: Some(source.size()),
             },
         }
     }
@@ -247,6 +261,12 @@ pub struct OverlayConfig {
     /// is hidden while privacy mode is on.
     #[serde(default)]
     pub sensitive: bool,
+    /// Only in a saved overlay: it could hardly be reached at `frame` when
+    /// it was saved, so the user had put it there, over the taskbar or
+    /// mostly off an edge. It opens there again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(skip)]
+    pub tucked: bool,
 }
 
 fn yes() -> bool {
@@ -339,6 +359,7 @@ impl OverlayConfig {
             snap: request.snap.unwrap_or(true),
             show_controls: request.show_controls.unwrap_or(true),
             sensitive: request.sensitive.unwrap_or(false),
+            tucked: false,
         };
         config.validate()?;
         Ok(config)
@@ -690,6 +711,9 @@ pub struct OverlayInfo {
     pub source_size: Option<Size>,
     /// Why the source was lost. Present exactly when `state` is `sourceLost`.
     pub lost_reason: Option<SessionEndReason>,
+    /// The overlay lost its source and gets it back by itself once it is
+    /// there again. Otherwise the user has to reconnect it.
+    pub looks_for_source: bool,
     /// The overlay is off the screen because privacy mode is on, not
     /// because the user hid it. It comes back when privacy mode ends.
     pub hidden_by_privacy_mode: bool,

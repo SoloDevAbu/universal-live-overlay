@@ -229,9 +229,7 @@ describe("error boundary", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     // A layout whose name is not a string makes the Home screen throw while rendering.
     useLayoutsStore.setState({
-      layouts: [
-        { id: "bad", name: Symbol("bad") as unknown as string, overlayCount: 1, updatedAt: "" },
-      ],
+      layouts: [makeLayout({ name: Symbol("bad") as unknown as string })],
     });
     const { user } = renderApp();
 
@@ -247,9 +245,7 @@ describe("error boundary", () => {
     mockAppInfo();
     vi.spyOn(console, "error").mockImplementation(() => {});
     useLayoutsStore.setState({
-      layouts: [
-        { id: "bad", name: Symbol("bad") as unknown as string, overlayCount: 1, updatedAt: "" },
-      ],
+      layouts: [makeLayout({ name: Symbol("bad") as unknown as string })],
     });
     const { user } = renderApp();
     expect(screen.getByRole("alert")).toBeInTheDocument();

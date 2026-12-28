@@ -33,6 +33,11 @@ sourceSize: Size | null,
  */
 lostReason: SessionEndReason | null, 
 /**
+ * The overlay lost its source and gets it back by itself once it is
+ * there again. Otherwise the user has to reconnect it.
+ */
+looksForSource: boolean, 
+/**
  * The overlay is off the screen because privacy mode is on, not
  * because the user hid it. It comes back when privacy mode ends.
  */
