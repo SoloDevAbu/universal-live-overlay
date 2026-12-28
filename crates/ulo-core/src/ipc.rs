@@ -93,6 +93,17 @@ pub enum ErrorCode {
     /// The license key was not accepted. The message says why and is made
     /// for the user.
     LicenseInvalid,
+    /// The user has switched the update check off, so the app does not go
+    /// online.
+    UpdatesOff,
+}
+
+/// A permission the user gives in the system's own settings (macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub enum SystemPermission {
+    ScreenRecording,
 }
 
 /// Result of the `capture_status` command: what the system can do and

@@ -18,6 +18,7 @@ use ulo_core::ipc::NAVIGATE_EVENT;
 use ulo_core::shortcuts::{Accelerator, Key, NamedKey, SHORTCUT_RECORDED_EVENT, ShortcutAction};
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::overlays::OverlayService;
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
 use crate::startup::{AUTOSTART_ARGUMENT, AutoLaunch, AutoLaunchFailed};
 use crate::state::AppState;
@@ -359,6 +360,12 @@ impl<R: Runtime> Shell for DesktopShell<R> {
     fn exit(&self) {
         self.0.exit(0);
     }
+
+    fn restart(&self) {
+        // The new process starts after this one has let go of everything,
+        // so it is not taken for a second start of a running app.
+        self.0.request_restart();
+    }
 }
 
 /// Brings the main window to the front, on the screen at `path` if given.
@@ -464,16 +471,56 @@ fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
 /// long, for example because the capture engine hangs.
 pub fn quit<R: Runtime>(app: &AppHandle<R>) {
     send(app, Job::Quit);
+    end_after_grace(|| std::process::exit(0));
+}
+
+/// Like [`quit`], and starts the app again. An app that hangs is started
+/// again, too.
+pub fn restart<R: Runtime>(app: &AppHandle<R>) {
+    send(app, Job::Restart);
+    let app = app.clone();
+    end_after_grace(move || {
+        // Or the new process would hand over to this one and end.
+        tauri_plugin_single_instance::destroy(&app);
+        tauri::process::restart(&app.env())
+    });
+}
+
+/// Ends the process with `end` if it still runs after [`QUIT_GRACE`].
+fn end_after_grace(end: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name("ulo-quit-watchdog".into())
         .spawn(|| {
             std::thread::sleep(QUIT_GRACE);
             tracing::warn!("quitting took too long; ending the process");
-            std::process::exit(0);
+            end();
         });
     if spawned.is_err() {
         std::process::exit(0);
     }
+}
+
+/// Closes every overlay, but does not wait for one that hangs: used where
+/// the process ends right after this returns.
+pub fn close_overlays(host: &Arc<dyn OverlayService>) {
+    let (sender, closed) = std::sync::mpsc::channel();
+    let host = host.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ulo-close".into())
+        .spawn(move || {
+            host.shutdown();
+            let _ = sender.send(());
+        });
+    if spawned.is_ok() && closed.recv_timeout(QUIT_GRACE).is_err() {
+        tracing::warn!("closing the overlays took too long");
+    }
+}
+
+/// Opens folders and pages of the system settings with the program the
+/// system has for them.
+pub fn open_with_system(what: &std::ffi::OsStr) -> bool {
+    // The error text names the path.
+    open::that_detached(what).is_ok()
 }
 
 /// Closing the main window hides it and leaves the overlays running when

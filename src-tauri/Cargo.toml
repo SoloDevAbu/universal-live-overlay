@@ -22,16 +22,22 @@ tauri.workspace = true
 tauri-plugin-global-shortcut.workspace = true
 auto-launch.workspace = true
 tauri-plugin-single-instance.workspace = true
+tauri-plugin-updater.workspace = true
+open.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 ulo-core.workspace = true
 ulo-license.workspace = true
 ulo-storage.workspace = true
 
 [dev-dependencies]
+data-encoding.workspace = true
 getrandom = "0.4"
 rusqlite.workspace = true
+# Signs made-up updates the way the Tauri CLI does.
+minisign = "0.11"
 # The mock runtime, to drive the real commands in tests without a window system.
 tauri = { workspace = true, features = ["test"] }
 
