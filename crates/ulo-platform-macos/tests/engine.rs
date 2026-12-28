@@ -1989,8 +1989,11 @@ mod macos {
             );
         }
         assert_eq!(forwarded(&rig, 2), let_go, "moved during a press");
-        rig.pointer(id, UP, at);
+        let outside = (HALF.right() as i32 + 500, at.1);
+        rig.pointer(id, PointerAction::Move, outside);
+        rig.pointer(id, UP, outside);
         assert!(forwarded(&rig, 1).is_empty());
+        assert!(!rig.probe(id).controls_shown, "the pointer is elsewhere");
 
         // While the displays change, the window can be anywhere.
         rig.pointer(id, DOWN, at);

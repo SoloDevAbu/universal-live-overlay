@@ -2072,6 +2072,9 @@ impl Runtime {
         }
         if state.interaction.is_holding() {
             state.native.window.release_pointer();
+            // Nothing said so if the pointer left while it was held. This
+            // makes the system say it now.
+            state.native.window.watch_pointer();
         }
         let inputs = state.interaction.interrupted();
         self.forward(target, inputs);

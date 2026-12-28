@@ -422,7 +422,7 @@ impl OverlayView {
         if let Some(placed) = placed {
             // So does a press that goes through to the source: seen from the
             // new place, the pointer would jump there.
-            interrupt(hands);
+            let_go(hands);
             hands.placed = placed;
         }
         let before = std::mem::replace(&mut hands.manner, manner);
@@ -579,7 +579,7 @@ impl OverlayView {
             && !desktop_is_settling()
         {
             // A press aimed at the old place would end up somewhere else.
-            interrupt(hands);
+            let_go(hands);
             hands.placed = real;
             if let Some(binding) = &hands.binding {
                 binding.places.set(binding.key, real, hands.manner.visible);
@@ -616,18 +616,17 @@ impl OverlayView {
                 }
             }
             PointerAction::Up { button } => {
-                if forward_release(hands, at, keys, button) {
-                    if !hands.interaction.is_holding() {
-                        // Nothing says that the pointer left while it was held.
-                        hands.hover = hands.placed.contains(at);
-                        if !hands.hover {
-                            hands.hot = None;
-                            pointer_left(hands);
-                        }
-                        self.show_controls(hands);
-                    }
-                } else if button == PointerButton::Left {
+                if !forward_release(hands, at, keys, button) && button == PointerButton::Left {
                     self.up(hands, at);
+                }
+                if !hands.interaction.is_holding() && hands.dragging.is_none() {
+                    // Nothing says that the pointer left while it was held.
+                    hands.hover = hands.placed.contains(at);
+                    if !hands.hover {
+                        hands.hot = None;
+                        pointer_left(hands);
+                    }
+                    self.show_controls(hands);
                 }
             }
             PointerAction::Scroll { x, y } => forward_scroll(hands, at, keys, x, y),
@@ -897,8 +896,12 @@ fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMa
     let same = found.as_ref().map(|(target, _)| target.source)
         == hands.given_to.map(|target| target.source);
     if !same {
-        interrupt(hands);
-        withdraw(hands);
+        if desktop_is_settling() {
+            let_go(hands);
+        } else {
+            interrupt(hands);
+            withdraw(hands);
+        }
     }
     found
 }
@@ -1025,13 +1028,21 @@ fn withdraw(hands: &Hands) {
     }
 }
 
-/// Ends what the source is in the middle of: held buttons come up.
-fn interrupt(hands: &mut Hands) {
+/// Ends what the source is in the middle of: held buttons come up. The
+/// overlay stays with this source, so clicks that are still on their way to
+/// it arrive.
+fn let_go(hands: &mut Hands) {
     hands.on_source = false;
     let inputs = hands.interaction.interrupted();
-    if let Some(target) = hands.given_to.take() {
+    if let Some(target) = hands.given_to {
         forward_to(hands, target, inputs);
     }
+}
+
+/// Like [`let_go`], when the overlay no longer forwards to this source.
+fn interrupt(hands: &mut Hands) {
+    let_go(hands);
+    hands.given_to = None;
 }
 
 fn forward(hands: &mut Hands, target: InputTarget, inputs: impl IntoIterator<Item = SourceInput>) {
