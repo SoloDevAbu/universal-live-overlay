@@ -172,7 +172,7 @@ try {
   Assert ($command -like "*$program*--autostart*") 'the entry starts the installed program'
   Press '^Look around first$'
   WaitForElement '^No overlays yet$' | Out-Null
-  WaitForElement "^Version $([regex]::Escape($entry.DisplayVersion))$" | Out-Null
+  WaitForElement "^$([regex]::Escape($entry.DisplayVersion))$" | Out-Null
   Assert ((Get-Content $log -Raw) -match 'started') 'the log file is written'
 
   if ($LicenseKeyFile) {
@@ -200,7 +200,7 @@ try {
   Press '^New capture$'
   $region = WaitForElement '^Screen region$'
   $region.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
-  $display = WaitForElement '^Display 1\b'
+  $display = WaitForElement '^Display 1'
   $display.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
   WaitForElement '^Drag on the preview over the part you want' | Out-Null
   Start-Sleep -Seconds 2

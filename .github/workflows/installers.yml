@@ -66,6 +66,8 @@ jobs:
         with:
           # Its own cache: these are optimized builds, ci.yml has debug ones.
           shared-key: installers
+          # The check after the build can fail; what was compiled is still good.
+          cache-on-failure: true
       - run: pnpm install --frozen-lockfile
       - name: Make this a test build
         if: env.KIND == 'test'
