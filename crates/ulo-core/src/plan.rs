@@ -197,10 +197,11 @@ impl Capabilities {
         let covers =
             |seen: Rect, size: Size| seen.width >= size.width && seen.height >= size.height;
         // Only the same monitor is something the overlay already had, and not
-        // another one that has got its id.
+        // another one that has got its id. A key that is missing says nothing.
         let same_source = before.filter(|config| {
+            let (was, now) = (&config.source.stable_key, &after.source.stable_key);
             config.source.target == after.source.target
-                && config.source.stable_key == after.source.stable_key
+                && (was == now || was.reveal().is_empty() || now.reveal().is_empty())
         });
 
         // It had what it shows if it covered the monitor, or if its region is
@@ -582,6 +583,12 @@ mod tests {
         moved.frame.x += 10;
         assert_eq!(FREE.check_overlay(Some(&beyond), &moved, SIZE), Ok(()));
         let mut another = region.clone();
+        let mut known = overlay(CaptureTarget::monitor(1));
+        known.source.stable_key = "a-monitor".into();
+        let mut nameless = known.clone();
+        nameless.source.stable_key = "".into();
+        assert_eq!(FREE.check_overlay(Some(&known), &nameless, SIZE), Ok(()));
+        region.source.stable_key = "a-monitor".into();
         another.source.stable_key = "another-monitor".into();
         assert_eq!(
             FREE.check_overlay(Some(&region), &another, SIZE),

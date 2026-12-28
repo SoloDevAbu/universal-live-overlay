@@ -124,10 +124,10 @@ impl OverlaySource {
             return false;
         };
         let last = visible_part(crop, then);
-        // Some of it may be cut off: about as much as when it was last seen,
-        // or up to half of what the user chose.
+        // Some of it may be cut off: up to half of what the user chose, or
+        // little of what was last seen.
         let enough = |rest: u32, all: u32, last: Option<u32>| {
-            rest >= all.div_ceil(2) || last.is_some_and(|last| rest + SIZE_TOLERANCE >= last)
+            rest >= all.div_ceil(2) || last.is_some_and(|last| rest >= last - last / 4)
         };
         about(then.width, now.width)
             && about(then.height, now.height)
@@ -543,7 +543,7 @@ mod tests {
         // What was cut off when it was last seen is no reason, more is.
         assert_eq!(fits(1200, Rect::new(1000, 0, 900, 100)), Some(9));
         assert_eq!(fits(1198, Rect::new(1000, 0, 900, 100)), Some(9));
-        assert_eq!(fits(1160, Rect::new(1000, 0, 900, 100)), None);
+        assert_eq!(fits(1170, Rect::new(1100, 0, 900, 100)), None);
         // So little may be a border that the picture lacks.
         assert_eq!(fits(1200, Rect::new(1168, 0, 64, 100)), None);
         assert_eq!(fits(1200, Rect::new(5000, 0, 10, 10)), None);
