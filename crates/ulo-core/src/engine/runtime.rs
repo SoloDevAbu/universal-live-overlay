@@ -461,12 +461,9 @@ impl<B: CaptureBackend> Engine<B> {
             let demand = (spec.visible && !frozen).then_some(config.refresh_rate);
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
         } else {
-            let applied = caught(|| self.apply_spec(id, &spec));
-            if applied.is_err() && !self.restore_spec(id, &old_spec) {
-                // Half changed, it could show what the user wants hidden.
-                self.lose_source(id, old_session);
-            }
-            applied
+            caught(|| self.apply_spec(id, &spec)).inspect_err(|_| {
+                self.restore_spec(id, &old_spec);
+            })
         };
         if let Err(error) = changed {
             if let Some(session) = old_session {
@@ -641,7 +638,7 @@ impl<B: CaptureBackend> Engine<B> {
                     // or the backend refused.
                     tracing::debug!("a press on an overlay control had no effect");
                 }
-                // A refusal can cost an overlay its source.
+                // On the way another window may have been put right.
                 done || self.overlays() != before
             }
             BackendEvent::InputOutcome { overlay, refused } => {
@@ -844,12 +841,19 @@ impl<B: CaptureBackend> Engine<B> {
             return false;
         };
         let users: Vec<OverlayId> = shared.users().collect();
-        let title = shared.session.source_title();
+        // What the window was called last, not when it was chosen: that is
+        // the one to look for.
+        let title = shared
+            .session
+            .source_title()
+            .filter(|title| !shared.key.target.is_monitor() && !title.reveal().is_empty());
         for id in &users {
             if let Some(entry) = self.overlays.get_mut(id) {
                 let source = &mut entry.config.source;
-                source.note_last_state(shared.source_size, title.clone());
-                entry.recovery.ended(reason);
+                if let Some(title) = &title {
+                    source.label = title.clone();
+                }
+                source.size = Some(shared.source_size);
                 self.backend
                     .disconnect(&mut shared.session, &mut entry.surface);
                 entry.session = None;
@@ -857,7 +861,7 @@ impl<B: CaptureBackend> Engine<B> {
             self.mark_lost(*id, reason);
         }
         self.backend.stop_session(shared.session);
-        self.remember_loss(&users, shared.key.target);
+        self.remember_loss(&users, shared.key.target, reason);
 
         // The source is still there; only the capture died with the device.
         // One round of restarts: when the device is lost again right away,
@@ -916,10 +920,13 @@ impl<B: CaptureBackend> Engine<B> {
             self.release(id, new);
             let restored = self.restore_spec(id, old_spec);
             // Not back to the old source with the new description either.
-            if let Some(session) = old
-                && !(restored && caught(|| self.connect(id, session)).is_ok())
+            if let Some(old) = old
+                && !(restored && caught(|| self.connect(id, old)).is_ok())
             {
-                self.lose_source(id, old);
+                self.leave(id, old);
+                self.release(id, old);
+                self.mark_lost(id, SessionEndReason::Failed);
+                self.end_interaction_without_source(id);
             }
             return Err(error);
         }
@@ -931,33 +938,6 @@ impl<B: CaptureBackend> Engine<B> {
         }
         self.mark_restored(id);
         Ok(())
-    }
-
-    /// Takes an overlay off its session because it cannot be shown as it
-    /// should be. It counts as one that lost its source.
-    fn lose_source(&mut self, id: OverlayId, session: Option<SessionId>) {
-        let Some(session) = session else {
-            return;
-        };
-        let known = self.sessions.get(session).map(|shared| {
-            // It may have ended already, with the news still on its way.
-            let reason = shared.session.ended();
-            let title = shared.session.source_title();
-            (shared.key.target, shared.source_size, title, reason)
-        });
-        self.leave(id, session);
-        self.release(id, session);
-        let reason = known.as_ref().and_then(|known| known.3);
-        self.mark_lost(id, reason.unwrap_or(SessionEndReason::Failed));
-        if let (Some((target, size, title, _)), Some(entry)) = (known, self.overlays.get_mut(&id)) {
-            entry.config.source.note_last_state(size, title);
-            // The picture that is left may show too much. Until there is a
-            // new one the window is hidden, as soon as it answers.
-            entry.recovery.waiting |= entry.unapplied;
-            self.remember_loss(&[id], target);
-        }
-        self.end_interaction_without_source(id);
-        self.settle_windows();
     }
 
     /// Gives the overlay a session for its current configuration and

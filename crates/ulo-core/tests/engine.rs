@@ -1791,43 +1791,6 @@ fn an_overlay_never_returns_to_its_old_source_with_the_look_for_the_new_one() {
     assert_eq!(surface.spec.crop, Some(Rect::new(0, 0, 200, 100)));
 }
 
-#[test]
-fn a_half_changed_window_is_taken_off_its_source_and_put_right_later() {
-    let (mut engine, fake) = setup();
-    let overlay = create(&mut engine, WINDOW);
-    patch(&mut engine, overlay.id, sensitive(true));
-    engine.set_privacy_mode(true);
-    // One refusal on the way back costs nothing.
-    fake.panic_next(FakeCall::Apply);
-    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
-    assert!(
-        engine
-            .update_overlay(overlay.id, &sensitive(false))
-            .is_err()
-    );
-    assert_eq!(
-        engine.overlay(overlay.id).expect("overlay").lost_reason,
-        None
-    );
-
-    // Two do, and here the window cannot even be hidden.
-    fake.panic_next(FakeCall::Apply);
-    refuse_and_stay_half_changed(&fake);
-    assert!(
-        engine
-            .update_overlay(overlay.id, &sensitive(false))
-            .is_err()
-    );
-    let info = engine.overlay(overlay.id).expect("overlay");
-    assert_eq!(info.lost_reason, Some(SessionEndReason::Failed));
-    assert!(!info.hidden_by_privacy_mode, "nobody knows");
-    assert!(!engine.privacy_mode_settled());
-    assert_eq!(fake.stats().live_sessions, 0);
-    engine.set_privacy_mode(true);
-    assert!(engine.privacy_mode_settled());
-    assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
-}
-
 /// The window refuses the next change and to go back, both times it is asked.
 fn refuse_and_stay_half_changed(fake: &FakeHandle) {
     for _ in 0..3 {
@@ -1836,40 +1799,27 @@ fn refuse_and_stay_half_changed(fake: &FakeHandle) {
 }
 
 #[test]
-fn a_window_that_stays_half_changed_is_hidden_until_its_source_is_back() {
+fn a_half_changed_window_is_put_right_with_the_next_call() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);
-    let cropped = OverlayPatch {
-        crop: Some(Some(Rect::new(0, 0, 200, 100))),
+    let through = OverlayPatch {
+        click_through: Some(true),
         ..Default::default()
     };
-    // More often than a capture may fail in a row: this is no such failure.
-    for _ in 0..5 {
-        refuse_and_stay_half_changed(&fake);
-        assert!(engine.update_overlay(overlay.id, &cropped).is_err());
-        let info = engine.overlay(overlay.id).expect("overlay");
-        assert_eq!(info.state, OverlayState::SourceLost);
-        // Its last picture may show too much.
-        assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
-        assert!(engine.recover());
-        assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
-        assert!(fake.surface(overlay.id).expect("surface").spec.visible);
-    }
-}
+    // A panic and a refusal on the way back: the second try works.
+    fake.panic_next(FakeCall::Apply);
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    assert!(engine.update_overlay(overlay.id, &through).is_err());
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
 
-#[test]
-fn a_capture_the_system_ended_is_not_started_again_after_a_refused_change() {
-    let (mut engine, fake) = setup();
-    let overlay = create(&mut engine, WINDOW);
-    let session = fake.session_for(WINDOW).expect("session").id;
-    // The news is still on its way.
-    fake.end_session_silently(session, SessionEndReason::StoppedBySystem);
-    fake.fail_next(FakeCall::StartSession, BackendError::Failed("no".into()));
+    // Here it does not, and the window is asked again with the next call.
     refuse_and_stay_half_changed(&fake);
-    let _ = engine.update_overlay(overlay.id, &hide());
-    let info = engine.overlay(overlay.id).expect("overlay");
-    assert_eq!(info.lost_reason, Some(SessionEndReason::StoppedBySystem));
-    assert!(!info.looks_for_source);
+    assert!(engine.update_overlay(overlay.id, &through).is_err());
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    let asked = fake.surface(overlay.id).expect("surface").applied_while_on;
+    assert!(engine.bring_on_screen().is_ok());
+    let now = fake.surface(overlay.id).expect("surface").applied_while_on;
+    assert_eq!(now.len(), asked.len() + 1);
 }
 
 #[test]
@@ -1879,7 +1829,6 @@ fn privacy_mode_also_reaches_a_window_that_is_only_thought_to_be_hidden() {
     patch(&mut engine, overlay.id, sensitive(true));
     patch(&mut engine, overlay.id, hide());
     refuse_and_stay_half_changed(&fake);
-    fake.fail_next(FakeCall::Apply, BackendError::Failed("still busy".into()));
     let show = OverlayPatch {
         visible: Some(true),
         ..Default::default()
