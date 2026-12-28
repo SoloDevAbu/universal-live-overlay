@@ -1,5 +1,5 @@
 import { TriangleAlert } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, Dialog, Switch } from "@/components/ui";
 import { ProSettingRow } from "@/features/license/ProSettingRow";
 import type { InputRefusal } from "@/ipc/bindings/InputRefusal";
@@ -111,13 +111,23 @@ function PermissionDialog({ open, onOpenChange, onGranted }: PermissionDialogPro
   const loadStatus = useCaptureStore((store) => store.loadStatus);
   const [asked, setAsked] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Whether the user still wants it when an answer arrives.
+  const wanted = useRef(false);
+  useEffect(() => {
+    wanted.current = open;
+    return () => {
+      wanted.current = false;
+    };
+  }, [open]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
     await action();
     setBusy(false);
     setAsked(true);
-    if (useCaptureStore.getState().status?.inputPermission === "granted") onGranted();
+    if (wanted.current && useCaptureStore.getState().status?.inputPermission === "granted") {
+      onGranted();
+    }
   }
 
   return (

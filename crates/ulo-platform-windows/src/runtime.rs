@@ -55,7 +55,7 @@ use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
-use crate::input::{WindowInput, held_keys};
+use crate::input::{WindowInput, held_keys, window_hit};
 use crate::overlay::pump_messages;
 use crate::sources;
 use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
@@ -1726,7 +1726,7 @@ impl Runtime {
     /// otherwise it is the overlay's.
     fn forward_press(&mut self, key: u32, at: Point, button: PointerButton, clicks: u8) -> bool {
         self.settle_interactive(key);
-        let Some((target, map)) = self.source_of(key) else {
+        let Some((mut target, map)) = self.source_of(key) else {
             // The source went away while a button was held.
             self.interrupt(key);
             return false;
@@ -1738,6 +1738,9 @@ impl Runtime {
             return false;
         };
         let local = local_point(state.placed, at);
+        if !state.interaction.is_holding() {
+            target.window = window_hit(&target, map.nearest_source_point(local));
+        }
         let inputs = state.interaction.pressed(&map, local, button, clicks);
         // The rest of the press comes to this window wherever the pointer is.
         state.native.window.capture_pointer();
@@ -1805,7 +1808,7 @@ impl Runtime {
     }
 
     fn forward_wheel(&mut self, key: u32, at: Point, x: i32, y: i32) {
-        let Some((target, map)) = self.source_of(key) else {
+        let Some((mut target, map)) = self.source_of(key) else {
             return;
         };
         if !self.is_for_source(key, &map, at) {
@@ -1815,6 +1818,9 @@ impl Runtime {
             return;
         };
         let local = local_point(state.placed, at);
+        if !state.interaction.is_holding() {
+            target.window = window_hit(&target, map.nearest_source_point(local));
+        }
         let input = state.interaction.scrolled(&map, local, x, y);
         self.forward(target, input);
     }

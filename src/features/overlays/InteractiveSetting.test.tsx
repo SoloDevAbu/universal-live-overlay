@@ -1,5 +1,6 @@
 import { screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { useCaptureStore } from "@/stores/capture";
 import { makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 
 async function open(options: Parameters<typeof mockBackend>[0] = {}) {
@@ -72,6 +73,25 @@ describe("Interactive mode", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(overlay()?.interactive).toBe(true));
     expect(backend.callsOf("input_request_permission")).toHaveLength(1);
+  });
+
+  it("stays off when the user cancels while the permission is being checked", async () => {
+    const { user, backend, overlay } = await open({ ...MAC, inputPermission: "denied" });
+    await user.click(await interactive());
+    await user.click(await screen.findByRole("button", { name: "Continue" }));
+    await screen.findByText(/Not allowed yet/);
+
+    backend.setInputPermission("granted");
+    const answer = backend.hold("capture_status");
+    const checks = backend.callsOf("capture_status").length;
+    await user.click(screen.getByRole("button", { name: "Check again" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    answer();
+    await waitFor(() => expect(backend.callsOf("capture_status").length).toBeGreaterThan(checks));
+    await waitFor(() => expect(useCaptureStore.getState().status?.inputPermission).toBe("granted"));
+    expect(overlay()?.interactive).toBe(false);
+    expect(backend.callsOf("overlay_update")).toEqual([]);
   });
 
   it("does nothing when the user would rather not allow it", async () => {

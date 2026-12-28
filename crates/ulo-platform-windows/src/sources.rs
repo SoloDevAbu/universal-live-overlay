@@ -54,7 +54,7 @@ pub(crate) fn monitor_handle(id: u64) -> HMONITOR {
     HMONITOR(id as usize as *mut c_void)
 }
 
-fn window_id(hwnd: HWND) -> u64 {
+pub(crate) fn window_id(hwnd: HWND) -> u64 {
     hwnd.0 as usize as u64
 }
 

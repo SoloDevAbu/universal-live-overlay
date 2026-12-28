@@ -436,22 +436,8 @@ impl Forwarder {
         let mut queue = self.shared.lock();
         // A source that is behind gets the newest move, and all the
         // scrolling at once, instead of every step of the way.
-        if let Some(Job::Input(last_target, last)) = queue.jobs.back_mut()
-            && *last_target == target
-        {
-            match (&mut last.input, input.input) {
-                (PointerInput::Move, PointerInput::Move) => {
-                    *last = input;
-                    return;
-                }
-                (PointerInput::Scroll { x, y }, PointerInput::Scroll { x: dx, y: dy }) => {
-                    *x = x.saturating_add(dx);
-                    *y = y.saturating_add(dy);
-                    last.at = input.at;
-                    return;
-                }
-                _ => {}
-            }
+        if is_merged(&mut queue.jobs, &target, input) {
+            return;
         }
         queue.jobs.push_back(Job::Input(target, input));
         drop(queue);
@@ -523,6 +509,51 @@ impl Drop for Forwarder {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Makes an input part of what is queued last, if that is possible.
+fn is_merged(jobs: &mut VecDeque<Job>, target: &InputTarget, input: SourceInput) -> bool {
+    let mut latest = jobs.iter_mut().rev();
+    let Some(Job::Input(last_target, last)) = latest.next() else {
+        return false;
+    };
+    match (&mut last.input, input.input) {
+        (PointerInput::Move, PointerInput::Move) if last_target == target => {
+            *last = input;
+            true
+        }
+        (PointerInput::Scroll { .. }, PointerInput::Scroll { .. }) if last_target == target => {
+            add_scroll(last, input);
+            true
+        }
+        // The hand moves a little between two steps of the wheel. Only
+        // scrolls name a window, so the target of the move can differ.
+        (PointerInput::Move, PointerInput::Scroll { .. })
+            if last_target.overlay == target.overlay =>
+        {
+            let Some(Job::Input(scroll_target, scroll)) = latest.next() else {
+                return false;
+            };
+            if scroll_target != target || !matches!(scroll.input, PointerInput::Scroll { .. }) {
+                return false;
+            }
+            add_scroll(scroll, input);
+            last.at = input.at;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Adds a scroll to an earlier one. It happens where the newer one does.
+fn add_scroll(scroll: &mut SourceInput, newer: SourceInput) {
+    if let (PointerInput::Scroll { x, y }, PointerInput::Scroll { x: dx, y: dy }) =
+        (&mut scroll.input, newer.input)
+    {
+        *x = x.saturating_add(dx);
+        *y = y.saturating_add(dy);
+        scroll.at = newer.at;
     }
 }
 
@@ -1153,6 +1184,44 @@ mod tests {
         );
         drop(bench.forwarder);
         assert!(bench.outcomes.try_recv().is_err());
+    }
+
+    #[test]
+    fn small_moves_between_scrolls_do_not_pile_up() {
+        let (open, gate) = mpsc::channel();
+        let mut bench = bench(Some(gate));
+        bench.forwarder.send(TARGET, input(0, DOWN));
+        bench
+            .forwarder
+            .send(TARGET, input(0, PointerInput::Up { button: LEFT }));
+        std::thread::sleep(Duration::from_millis(50));
+        let scrolled = InputTarget {
+            window: Some(9),
+            ..TARGET
+        };
+        for x in 1..=20 {
+            bench
+                .forwarder
+                .send(scrolled, input(x, PointerInput::Scroll { x: 0, y: 120 }));
+            bench
+                .forwarder
+                .send(TARGET, input(x + 1, PointerInput::Move));
+        }
+        // Another window gets its own.
+        bench
+            .forwarder
+            .send(TARGET, input(30, PointerInput::Scroll { x: 0, y: 120 }));
+        drop(open);
+        bench.forwarder.finish(WAIT);
+        let got: Vec<SourceInput> = bench.got.try_iter().skip(2).collect();
+        assert_eq!(
+            got,
+            [
+                input(20, PointerInput::Scroll { x: 0, y: 2400 }),
+                input(21, PointerInput::Move),
+                input(30, PointerInput::Scroll { x: 0, y: 120 }),
+            ]
+        );
     }
 
     #[test]

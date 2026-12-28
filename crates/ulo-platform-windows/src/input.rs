@@ -371,15 +371,20 @@ fn place_in(bounds: Rect, target: &InputTarget, at: Point) -> Place {
 }
 
 /// The window that a real pointer at this pixel of the source would reach,
-/// if nothing covered the source.
-/// Says also where the source is.
+/// if nothing covered the source. Says also where the source is.
 fn find(
     target: &InputTarget,
     at: Point,
     purpose: Purpose,
 ) -> Result<(HWND, Rect, Place), InputRefusal> {
-    let top = match target.source {
-        CaptureTarget::Window { id } => {
+    let named = match target.source {
+        CaptureTarget::Window { id } => Some(id),
+        CaptureTarget::Monitor { .. } => target.window,
+    };
+    let top = match named {
+        Some(id) => {
+            // What was behind a window that closed meanwhile is not what the
+            // user clicked.
             let window = sources::window_handle(id);
             if !sources::window_exists(window) {
                 return Err(InputRefusal::Failed);
@@ -390,7 +395,7 @@ fn find(
             }
             Some(window)
         }
-        CaptureTarget::Monitor { .. } => None,
+        None => None,
     };
     let source = bounds_of(target)?;
     let place = place_in(source, target, at);
@@ -423,6 +428,17 @@ fn find(
         return Err(InputRefusal::NotAccepted);
     }
     Ok((window, source, place))
+}
+
+/// The window a press or a scroll on an overlay of a monitor is for, looked
+/// up while the user does it: by the time the input is handed over, an
+/// earlier one may have closed that window. Asks no other application.
+pub(crate) fn window_hit(target: &InputTarget, at: Point) -> Option<u64> {
+    let CaptureTarget::Monitor { .. } = target.source else {
+        return None;
+    };
+    let bounds = bounds_of(target).ok()?;
+    top_window_at(place_in(bounds, target, at)).map(sources::window_id)
 }
 
 /// The topmost window at a place of the desktop that the user sees in an
@@ -650,6 +666,25 @@ mod tests {
         assert_eq!(packed(POINT { x: 3, y: 5 }).0, 0x0005_0003);
         assert_eq!(packed(POINT { x: -1, y: 2 }).0, 0x0002_FFFF);
         assert_eq!(packed(POINT { x: 1, y: -2 }).0 as u32, 0xFFFE_0001);
+    }
+
+    #[test]
+    fn a_click_for_a_window_that_closed_goes_to_no_other() {
+        let monitor = sources::list().monitors[0].clone();
+        let mut target = InputTarget {
+            overlay: OverlayId(1),
+            source: CaptureTarget::monitor(monitor.id),
+            source_size: monitor.bounds.size(),
+            keys: 0,
+            // Never a window: handles are even.
+            window: Some(1),
+        };
+        let at = Point { x: 5, y: 5 };
+        let gone = find(&target, at, Purpose::Point).err();
+        assert_eq!(gone, Some(InputRefusal::Failed));
+        // The desktop itself is always there.
+        target.window = window_hit(&target, at);
+        assert!(target.window.is_some());
     }
 
     #[test]
