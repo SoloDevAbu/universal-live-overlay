@@ -8,6 +8,7 @@
 
 mod support;
 
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use support::rig::{PATIENCE, Rig, capture_available, window_request};
@@ -134,6 +135,52 @@ fn a_reused_window_shows_nothing_of_the_overlay_before_it() {
             "the reused window is empty at {x}, {y}"
         );
     }
+}
+
+#[test]
+fn every_new_size_is_drawn_while_the_source_stands_still() {
+    if !capture_available() {
+        return;
+    }
+    let window = SourceWindow::show();
+    let mut rig = Rig::new();
+    let id = rig.overlay_of(&window, FRAME).id;
+    assert!(rig.wait_until(
+        PATIENCE,
+        || window.repaint(),
+        |rig| rig.shows(id, SOURCE_COLOR)
+    ));
+    for step in 1..=6 {
+        // Long enough for no frame to be on its way any more: the source
+        // has to be made to send one, whatever that takes.
+        rig.run_for(Duration::from_millis(300), || {});
+        let width = FRAME.width + step * 20;
+        rig.update(
+            id,
+            OverlayPatch {
+                frame: Some(Rect::new(FRAME.x, FRAME.y, width, FRAME.height)),
+                ..Default::default()
+            },
+        );
+        let drawn = rig.wait_until(
+            PATIENCE,
+            || {},
+            |rig| {
+                rig.picture(id)
+                    .is_some_and(|image| image.size().width == width)
+                    && rig.shows(id, SOURCE_COLOR)
+            },
+        );
+        assert!(drawn, "size {step} is drawn: {:?}", rig.stats());
+    }
+    let stats = rig.stats();
+    let _ = writeln!(
+        std::io::stdout(),
+        "still source: asked {} times, capture started anew {} times",
+        stats.fresh_frames_asked,
+        stats.captures_restarted
+    );
+    assert_eq!(stats.sessions_started, 1, "the session stays the same");
 }
 
 #[test]

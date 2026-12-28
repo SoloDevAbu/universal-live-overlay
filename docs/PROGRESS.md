@@ -202,9 +202,9 @@ emergency shortcut can always be changed. The one free overlay counts while hidd
 - macOS: at most two frozen overlays of one source keep their frame for a later change of
   size or look. A third keeps its picture as it was until it runs again. Each kept frame is
   one of the six buffers the capture cycles through.
-- Windows: an overlay frozen while its source stands still keeps no copy of its picture,
-  because such a source sends no frame to copy. It stays on what it shows, and a later change
-  of its size or look is not drawn until it runs again.
+- Windows: an overlay frozen while its source stands still gets the frame it keeps from a new
+  capture of the source (Phase 10). If that takes over 300 ms it keeps no copy, and a later
+  change of its size or look is not drawn until it runs again.
 - From macOS 15 on, a sensitive overlay cannot be kept out of recordings
   (`can_exclude_from_capture` is false). Privacy mode, which hides it, works everywhere.
 - Mixed-DPI behaviour, the shadows and the cursors are tested with simulated monitor layouts
