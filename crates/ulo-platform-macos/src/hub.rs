@@ -19,8 +19,8 @@ use dispatch2::{
     DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
 };
 use ulo_core::engine::{
-    AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, OverlayStyle, SessionEndReason,
-    SessionId, SessionTuning,
+    AdaptiveRate, BackendEvent, CaptureTarget, EventSink, FramePacer, IDLE_STEPS, OverlayStyle,
+    SessionEndReason, SessionId, SessionTuning,
 };
 use ulo_core::view::ViewSpec;
 use ulo_core::{Rect, RefreshRate, Size};
@@ -71,6 +71,8 @@ pub(crate) enum SourceRef {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SourceSpec {
     pub source: SourceRef,
+    /// The same as the engine names it.
+    pub target: CaptureTarget,
     /// In pixels.
     pub size: Size,
     /// Pixels per point of a window source. A window dragged to a display
@@ -438,6 +440,7 @@ impl State {
 pub(crate) struct Hub {
     id: SessionId,
     source: SourceRef,
+    target: CaptureTarget,
     events: EventSink,
     gauge: Arc<ActivityGauge>,
     /// The hub itself, for the watch timer.
@@ -480,6 +483,7 @@ impl Hub {
     ) -> Arc<Self> {
         let SourceSpec {
             source,
+            target,
             size: source_size,
             window_scale,
             show_cursor,
@@ -508,6 +512,7 @@ impl Hub {
         let hub = Arc::new_cyclic(|me| Self {
             id,
             source,
+            target,
             events,
             gauge,
             me: me.clone(),
@@ -548,6 +553,16 @@ impl Hub {
             3 => Some(SessionEndReason::DeviceLost),
             _ => Some(SessionEndReason::Failed),
         }
+    }
+
+    /// What the session captures and its size in pixels, while it runs: the
+    /// source an interactive overlay gives its input to.
+    pub(crate) fn input_source(&self) -> Option<(CaptureTarget, Size)> {
+        if self.ended().is_some() {
+            return None;
+        }
+        let state = lock(&self.state);
+        (!state.closed).then_some((self.target, state.source_size))
     }
 
     fn set_active(&self, state: &mut State, active: bool) {
@@ -869,6 +884,7 @@ mod tests {
             SessionId(7),
             SourceSpec {
                 source: SourceRef::Synthetic,
+                target: CaptureTarget::monitor(1),
                 size: Size::new(1920, 1080),
                 window_scale: 1.0,
                 show_cursor: true,

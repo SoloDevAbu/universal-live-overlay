@@ -8,6 +8,9 @@
 //! ScreenCaptureKit capture is tested where the machine already permits it.
 //! AppKit needs the main thread, so this file is its own small harness.
 
+#[cfg(target_os = "macos")]
+mod helper;
+
 fn main() {
     #[cfg(target_os = "macos")]
     macos::run();
@@ -28,13 +31,16 @@ mod macos {
     use ulo_core::engine::{
         BackendError, BackendEvent, CaptureTarget, Color, CreateOverlay, Engine, EngineError,
         EngineSettings, EventSink, OverlayId, OverlayPatch, OverlayState, OverlayStyle,
-        SessionEndReason,
+        PermissionState, SessionEndReason,
     };
+    use ulo_core::forward::{InputRefusal, PointerButton, PointerInput, SourceInput};
     use ulo_core::{Point, Rect, RefreshRate, Size};
     use ulo_platform_macos::{
         BackendDiagnostics, DragKeys, MacBackend, MacBackendOptions, MainThreadMarker,
         PointerAction, SurfaceProbe, capture, standalone,
     };
+
+    use crate::helper::{self, HELPER_VARIABLE, Helper};
 
     /// `Err` carries the reason a test could not run on this machine.
     type Outcome = Result<(), String>;
@@ -98,6 +104,18 @@ mod macos {
             an_overlay_the_mouse_passes_through_shows_no_controls,
         ),
         (
+            "an_interactive_overlay_gives_the_pointer_to_its_source",
+            an_interactive_overlay_gives_the_pointer_to_its_source,
+        ),
+        (
+            "what_is_the_overlays_own_stays_with_an_interactive_overlay",
+            what_is_the_overlays_own_stays_with_an_interactive_overlay,
+        ),
+        (
+            "no_button_stays_down_when_interactive_mode_ends",
+            no_button_stays_down_when_interactive_mode_ends,
+        ),
+        (
             "closed_windows_are_reused_up_to_the_pool_size",
             closed_windows_are_reused_up_to_the_pool_size,
         ),
@@ -121,9 +139,16 @@ mod macos {
             "a_window_is_captured_resized_and_lost",
             a_window_is_captured_resized_and_lost,
         ),
+        (
+            "another_application_gets_the_clicks_on_an_overlay",
+            another_application_gets_the_clicks_on_an_overlay,
+        ),
     ];
 
     pub fn run() {
+        if std::env::var_os(HELPER_VARIABLE).is_some() {
+            helper::run();
+        }
         let mtm = standalone::init().expect("the test binary starts on the main thread");
         println!(
             "Screen Recording permission: {}",
@@ -163,6 +188,15 @@ mod macos {
             std::process::exit(1);
         }
     }
+
+    /// The left button, pressed once and let go.
+    const DOWN: PointerAction = PointerAction::Down {
+        button: PointerButton::Left,
+        clicks: 1,
+    };
+    const UP: PointerAction = PointerAction::Up {
+        button: PointerButton::Left,
+    };
 
     const SETTINGS: EngineSettings = EngineSettings {
         default_refresh_rate: RefreshRate::Fps30,
@@ -305,8 +339,8 @@ mod macos {
 
         /// Presses and lets go at one place.
         fn click(&self, id: OverlayId, at: (i32, i32)) {
-            self.pointer(id, PointerAction::Down, at);
-            self.pointer(id, PointerAction::Up, at);
+            self.pointer(id, DOWN, at);
+            self.pointer(id, UP, at);
         }
 
         fn recorded_frame(&self, id: OverlayId) -> Rect {
@@ -1005,7 +1039,7 @@ mod macos {
         // The pointer rests on it, the controls show, and it is held.
         rig.pointer(first, PointerAction::Move, (START.x + 60, START.y + 120));
         assert!(rig.probe(first).controls_shown);
-        rig.pointer(first, PointerAction::Down, (START.x + 60, START.y + 120));
+        rig.pointer(first, DOWN, (START.x + 60, START.y + 120));
         assert!(rig.probe(first).dragging);
         rig.close(first);
         assert_eq!(rig.diagnostics().panels_pooled, 1);
@@ -1024,7 +1058,7 @@ mod macos {
         assert!(!probe.controls_shown && !probe.dragging);
         // The hand that held the first overlay holds nothing now.
         rig.pointer(second, PointerAction::Move, (900, 700));
-        rig.pointer(second, PointerAction::Up, (900, 700));
+        rig.pointer(second, UP, (900, 700));
         assert_eq!(rig.probe(second).frame, Rect::new(360, 240, 400, 300));
         assert!(rig.deliver_events().is_empty());
         rig.close_all();
@@ -1144,7 +1178,7 @@ mod macos {
         let scale = f64::from(before.scale_percent) / 100.0;
 
         // Held by its body, the overlay goes where the pointer goes.
-        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, DOWN, (460, 290));
         assert!(rig.probe(id).dragging, "the overlay is held");
         rig.pointer(id, PointerAction::Move, (360, 390));
         assert_eq!(rig.probe(id).frame, Rect::new(200, 300, 320, 180));
@@ -1176,7 +1210,7 @@ mod macos {
         let probe = rig.probe(id);
         assert!(probe.dragging && probe.frame == landed && probe.opacity_percent == 60);
 
-        rig.pointer(id, PointerAction::Up, (540, 250));
+        rig.pointer(id, UP, (540, 250));
         assert!(!rig.probe(id).dragging);
         let events = rig.deliver_events();
         assert_eq!(
@@ -1200,7 +1234,7 @@ mod macos {
         assert_eq!(rig.probe(id).frame, landed);
 
         // The description wins over the hand: a frame given mid-drag ends it.
-        rig.pointer(id, PointerAction::Down, (540, 250));
+        rig.pointer(id, DOWN, (540, 250));
         rig.pointer(id, PointerAction::Move, (560, 270));
         assert_eq!(rig.probe(id).frame, Rect::new(400, 180, 320, 180));
         rig.update(
@@ -1217,7 +1251,7 @@ mod macos {
                 && (probe.points.1 - before.points.1).abs() < 1.0,
             "the window is back where it began"
         );
-        rig.pointer(id, PointerAction::Up, (560, 270));
+        rig.pointer(id, UP, (560, 270));
         assert!(
             rig.deliver_events().is_empty(),
             "a drag that was ended reports nothing"
@@ -1225,12 +1259,12 @@ mod macos {
 
         // Let go twice before the engine hears of the first time: its
         // answer to the first report does not take the overlay back.
-        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, DOWN, (460, 290));
         rig.pointer(id, PointerAction::Move, (480, 310));
-        rig.pointer(id, PointerAction::Up, (480, 310));
-        rig.pointer(id, PointerAction::Down, (480, 310));
+        rig.pointer(id, UP, (480, 310));
+        rig.pointer(id, DOWN, (480, 310));
         rig.pointer(id, PointerAction::Move, (520, 350));
-        rig.pointer(id, PointerAction::Up, (520, 350));
+        rig.pointer(id, UP, (520, 350));
         let second = Rect::new(360, 260, 320, 180);
         let at_second = rig.probe(id);
         assert_eq!(at_second.frame, second);
@@ -1250,7 +1284,7 @@ mod macos {
 
         // A drag that ends because the overlay stops taking the pointer
         // ends where the window is, and the engine learns it.
-        rig.pointer(id, PointerAction::Down, (460, 290));
+        rig.pointer(id, DOWN, (460, 290));
         rig.pointer(id, PointerAction::Move, (480, 310));
         let left_at = Rect::new(320, 220, 320, 180);
         assert_eq!(rig.probe(id).frame, left_at);
@@ -1288,7 +1322,7 @@ mod macos {
         assert!(rig.wait_until(Duration::from_secs(5), |rig| rig.presented(id) >= 3));
 
         // The right edge, in the middle of its height: only the width follows.
-        rig.pointer(id, PointerAction::Down, (START.x + 319, START.y + 90));
+        rig.pointer(id, DOWN, (START.x + 319, START.y + 90));
         rig.pointer(id, PointerAction::Move, (START.x + 379, START.y + 120));
         let wide = Rect::new(300, 200, 380, 180);
         let probe = rig.probe(id);
@@ -1298,7 +1332,7 @@ mod macos {
             wide.size(),
             "the picture has the new size while the edge is still held"
         );
-        rig.pointer(id, PointerAction::Up, (START.x + 379, START.y + 120));
+        rig.pointer(id, UP, (START.x + 379, START.y + 120));
         assert_eq!(
             rig.deliver_events(),
             [BackendEvent::SurfaceMoved {
@@ -1323,9 +1357,9 @@ mod macos {
                 ..OverlayPatch::default()
             },
         );
-        rig.pointer(id, PointerAction::Down, (300, 200));
+        rig.pointer(id, DOWN, (300, 200));
         rig.pointer(id, PointerAction::Move, (200, 190));
-        rig.pointer(id, PointerAction::Up, (200, 190));
+        rig.pointer(id, UP, (200, 190));
         let frame = rig.probe(id).frame;
         assert_eq!(
             (frame.x + frame.width as i32, frame.y + frame.height as i32),
@@ -1344,9 +1378,9 @@ mod macos {
             flip_aspect_lock: true,
             ..DragKeys::default()
         };
-        rig.pointer(id, PointerAction::Down, right);
+        rig.pointer(id, DOWN, right);
         rig.pointer_with(id, PointerAction::Move, (right.0 - 50, right.1), free);
-        rig.pointer(id, PointerAction::Up, (right.0 - 50, right.1));
+        rig.pointer(id, UP, (right.0 - 50, right.1));
         let narrow = rig.probe(id).frame;
         assert_eq!(
             (narrow.width, narrow.height),
@@ -1372,7 +1406,7 @@ mod macos {
         });
 
         let hold = (start.x + 120, start.y + 90);
-        rig.pointer(id, PointerAction::Down, hold);
+        rig.pointer(id, DOWN, hold);
         // Its right edge 5 pixels from the other overlay's left: they touch.
         rig.pointer(id, PointerAction::Move, (hold.0 + 75, hold.1));
         let touching = Rect::new(other.x - 240, start.y, 240, 180);
@@ -1388,7 +1422,7 @@ mod macos {
         rig.pointer(id, PointerAction::Move, (hold.0 - 60, hold.1 + 150));
         assert_eq!(rig.probe(id).frame, Rect::new(240, 350, 240, 180));
         rig.pointer(id, PointerAction::Move, (hold.0 + 75, hold.1));
-        rig.pointer(id, PointerAction::Up, (hold.0 + 75, hold.1));
+        rig.pointer(id, UP, (hold.0 + 75, hold.1));
         rig.deliver_events();
         assert_eq!(rig.recorded_frame(id), touching);
         rig.close_all();
@@ -1435,12 +1469,12 @@ mod macos {
 
         // A press that is let go somewhere else does nothing.
         let freeze = middle_of(&rig, id, OverlayControl::ToggleFrozen);
-        rig.pointer(id, PointerAction::Down, freeze);
+        rig.pointer(id, DOWN, freeze);
         assert!(
             !rig.probe(id).dragging,
             "a control does not move the overlay"
         );
-        rig.pointer(id, PointerAction::Up, body);
+        rig.pointer(id, UP, body);
         assert!(rig.deliver_events().is_empty());
 
         // Freeze.
@@ -1458,10 +1492,10 @@ mod macos {
         assert!(rig.probe(id).controls_shown, "the controls stay, repainted");
 
         // The controls go while the overlay is dragged and come back after.
-        rig.pointer(id, PointerAction::Down, body);
+        rig.pointer(id, DOWN, body);
         let probe = rig.probe(id);
         assert!(probe.dragging && !probe.controls_shown);
-        rig.pointer(id, PointerAction::Up, body);
+        rig.pointer(id, UP, body);
         assert!(rig.probe(id).controls_shown);
         assert!(rig.deliver_events().is_empty(), "it was not moved");
 
@@ -1510,9 +1544,9 @@ mod macos {
         );
         // Nothing the pointer does reaches it now.
         rig.pointer(id, PointerAction::Move, body);
-        rig.pointer(id, PointerAction::Down, body);
+        rig.pointer(id, DOWN, body);
         rig.pointer(id, PointerAction::Move, (body.0 + 50, body.1));
-        rig.pointer(id, PointerAction::Up, (body.0 + 50, body.1));
+        rig.pointer(id, UP, (body.0 + 50, body.1));
         let probe = rig.probe(id);
         assert!(!probe.controls_shown && !probe.dragging && probe.frame == START);
         assert!(rig.deliver_events().is_empty());
@@ -1528,6 +1562,291 @@ mod macos {
         );
         rig.pointer(id, PointerAction::Move, body);
         assert!(!rig.probe(id).controls_shown);
+        rig.close_all();
+        Ok(())
+    }
+
+    // ---- Interactive mode -----------------------------------------------
+
+    /// An interactive overlay at half the size of the generated source, so
+    /// the overlay's pixel (x, y) shows the source's pixel (2x + 1, 2y + 1).
+    const HALF: Rect = Rect::new(300, 200, 320, 180);
+
+    fn interactive(rig: &mut Rig) -> OverlayId {
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(HALF),
+            ..CreateOverlay::of(monitor)
+        });
+        set_interactive(rig, id, true);
+        id
+    }
+
+    fn set_interactive(rig: &mut Rig, id: OverlayId, on: bool) {
+        rig.update(
+            id,
+            OverlayPatch {
+                interactive: Some(on),
+                ..OverlayPatch::default()
+            },
+        );
+    }
+
+    /// A place on the picture, clear of the edges and the controls.
+    const fn on_picture(x: i32, y: i32) -> (i32, i32) {
+        (HALF.x + x, HALF.y + y)
+    }
+
+    /// What the source got: `count` inputs, or fewer when no more come.
+    fn forwarded(rig: &Rig, count: usize) -> Vec<(PointerInput, (i32, i32))> {
+        let mut got: Vec<SourceInput> = Vec::new();
+        rig.wait_until(Duration::from_secs(3), |rig| {
+            got.extend(rig.engine.backend().take_forwarded_input());
+            got.len() >= count
+        });
+        // Anything that was not expected would come right behind.
+        rig.pump(Duration::from_millis(50));
+        got.extend(rig.engine.backend().take_forwarded_input());
+        got.iter()
+            .map(|input| (input.input, (input.at.x, input.at.y)))
+            .collect()
+    }
+
+    fn an_interactive_overlay_gives_the_pointer_to_its_source(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let id = interactive(&mut rig);
+        let (press, release) = (
+            |button, clicks| PointerAction::Down { button, clicks },
+            |button| PointerAction::Up { button },
+        );
+        let at = on_picture(60, 120);
+        rig.pointer(id, PointerAction::Move, at);
+        rig.pointer(id, press(PointerButton::Left, 1), at);
+        rig.pointer(id, release(PointerButton::Left), at);
+        rig.pointer(id, press(PointerButton::Left, 2), at);
+        rig.pointer(id, release(PointerButton::Left), at);
+        rig.pointer(id, press(PointerButton::Right, 1), at);
+        rig.pointer(id, release(PointerButton::Right), at);
+        rig.pointer(id, PointerAction::Scroll { x: 0, y: -40 }, at);
+        rig.pointer(id, PointerAction::Leave, (0, 0));
+        let down = |button, clicks| PointerInput::Down { button, clicks };
+        let up = |button| PointerInput::Up { button };
+        let expected = [
+            PointerInput::Move,
+            down(PointerButton::Left, 1),
+            up(PointerButton::Left),
+            down(PointerButton::Left, 2),
+            up(PointerButton::Left),
+            down(PointerButton::Right, 1),
+            up(PointerButton::Right),
+            PointerInput::Scroll { x: 0, y: -40 },
+            PointerInput::Leave,
+        ]
+        .map(|input| (input, (121, 241)));
+        assert_eq!(forwarded(&rig, expected.len()), expected);
+
+        // A drag goes on beside the overlay, along the picture's edge.
+        rig.pointer(id, DOWN, at);
+        rig.pointer(id, PointerAction::Move, (HALF.right() as i32 + 500, at.1));
+        assert_eq!(
+            forwarded(&rig, 2),
+            [
+                (down(PointerButton::Left, 1), (121, 241)),
+                (PointerInput::Move, (639, 241))
+            ]
+        );
+        let probe = rig.probe(id);
+        assert!(!probe.dragging && probe.frame == HALF, "the overlay stays");
+        rig.pointer(id, UP, (HALF.right() as i32 + 500, at.1));
+        assert_eq!(
+            forwarded(&rig, 2),
+            [
+                (up(PointerButton::Left), (639, 241)),
+                (PointerInput::Leave, (639, 241))
+            ]
+        );
+        assert!(!rig.probe(id).controls_shown, "the pointer is elsewhere");
+
+        // Through a crop the point is another one.
+        rig.update(
+            id,
+            OverlayPatch {
+                crop: Some(Some(Rect::new(320, 180, 320, 180))),
+                ..OverlayPatch::default()
+            },
+        );
+        rig.click(id, at);
+        assert_eq!(
+            forwarded(&rig, 2),
+            [
+                (down(PointerButton::Left, 1), (380, 300)),
+                (up(PointerButton::Left), (380, 300))
+            ]
+        );
+        rig.close_all();
+        Ok(())
+    }
+
+    fn what_is_the_overlays_own_stays_with_an_interactive_overlay(
+        mtm: MainThreadMarker,
+    ) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let id = interactive(&mut rig);
+        let at = on_picture(60, 120);
+        rig.pointer(id, PointerAction::Move, at);
+        assert!(rig.probe(id).controls_shown);
+        forwarded(&rig, 1);
+
+        // The edge resizes.
+        let edge = (HALF.right() as i32 - 1, at.1);
+        rig.pointer(id, PointerAction::Move, edge);
+        rig.pointer(id, DOWN, edge);
+        rig.pointer(id, PointerAction::Move, (edge.0 + 40, edge.1));
+        assert!(rig.probe(id).dragging);
+        rig.pointer(id, UP, (edge.0 + 40, edge.1));
+        rig.deliver_events();
+        assert_eq!(rig.recorded_frame(id).width, HALF.width + 40);
+        assert_eq!(
+            forwarded(&rig, 1),
+            [(PointerInput::Leave, (121, 241))],
+            "the source only learns that the pointer is gone"
+        );
+
+        // Option gives the picture back to the overlay.
+        let option = DragKeys {
+            no_snap: true,
+            ..DragKeys::default()
+        };
+        let before = rig.recorded_frame(id);
+        rig.pointer_with(id, DOWN, at, option);
+        rig.pointer_with(id, PointerAction::Move, (at.0 + 30, at.1 + 20), option);
+        rig.pointer_with(id, UP, (at.0 + 30, at.1 + 20), option);
+        rig.deliver_events();
+        let after = rig.recorded_frame(id);
+        assert_eq!((after.x, after.y), (before.x + 30, before.y + 20));
+        assert!(forwarded(&rig, 1).is_empty());
+
+        // A frozen picture is not what the source shows, so it takes no click.
+        rig.update(
+            id,
+            OverlayPatch {
+                frozen: Some(true),
+                ..OverlayPatch::default()
+            },
+        );
+        rig.click(id, (after.x + 60, after.y + 120));
+        assert!(forwarded(&rig, 1).is_empty());
+        rig.close_all();
+        Ok(())
+    }
+
+    fn no_button_stays_down_when_interactive_mode_ends(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let id = interactive(&mut rig);
+        let at = on_picture(60, 120);
+        let down = (
+            PointerInput::Down {
+                button: PointerButton::Left,
+                clicks: 1,
+            },
+            (121, 241),
+        );
+        let let_go = [
+            down,
+            (
+                PointerInput::Up {
+                    button: PointerButton::Left,
+                },
+                (121, 241),
+            ),
+            (PointerInput::Leave, (121, 241)),
+        ];
+        rig.pointer(id, DOWN, at);
+        set_interactive(&mut rig, id, false);
+        assert_eq!(forwarded(&rig, 3), let_go, "turned off during a press");
+        rig.pointer(id, UP, at);
+        assert!(forwarded(&rig, 1).is_empty());
+        assert!(!rig.probe(id).dragging);
+
+        set_interactive(&mut rig, id, true);
+        rig.pointer(id, DOWN, at);
+        rig.close(id);
+        assert_eq!(forwarded(&rig, 3), let_go, "closed during a press");
+        Ok(())
+    }
+
+    fn another_application_gets_the_clicks_on_an_overlay(mtm: MainThreadMarker) -> Outcome {
+        if !capture::has_permission() {
+            return Err("Screen Recording permission is not granted".to_owned());
+        }
+        let helper = Helper::start();
+        let mut rig = Rig::new(mtm, MacBackendOptions::default());
+        let target = CaptureTarget::window(helper.window);
+        // The window server can take a moment to tell of a new window.
+        let listed = (0..50).any(|_| {
+            rig.pump(Duration::from_millis(200));
+            rig.call(|engine| engine.list_sources())
+                .expect("list sources")
+                .windows
+                .iter()
+                .any(|window| window.id == helper.window)
+        });
+        assert!(listed, "the helper's window is there");
+        let id = rig.create(CreateOverlay {
+            frame: Some(HALF),
+            ..CreateOverlay::of(target)
+        });
+        let size = rig
+            .engine
+            .overlay(id)
+            .expect("overlay")
+            .source_size
+            .expect("a size");
+        // As large as the source: a pixel of one is a pixel of the other.
+        let frame = Rect::new(500, 60, size.width, size.height);
+        rig.update(
+            id,
+            OverlayPatch {
+                frame: Some(frame),
+                interactive: Some(true),
+                ..OverlayPatch::default()
+            },
+        );
+        let scale = f64::from(size.width) / helper::CONTENT.0;
+        let title_bar = f64::from(size.height) / scale - helper::CONTENT.1;
+        let at = |x: f64, y: f64| {
+            (
+                frame.x + (x * scale) as i32,
+                frame.y + ((y + title_bar) * scale) as i32,
+            )
+        };
+
+        let permitted = rig.call(|engine| engine.input_permission()) == PermissionState::Granted;
+        println!("    permission to send input: {permitted}, scale {scale}, title bar {title_bar}");
+        rig.click(id, at(50.0, 200.0));
+        if !permitted {
+            let mut refused = false;
+            rig.wait_until(Duration::from_secs(5), |rig| {
+                refused |= rig.events.try_iter().any(|event| {
+                    event
+                        == BackendEvent::InputOutcome {
+                            overlay: id,
+                            refused: Some(InputRefusal::PermissionMissing),
+                        }
+                });
+                refused
+            });
+            assert!(refused, "the user learns which permission is missing");
+            assert!(helper.got(mtm, 1, Duration::from_millis(500)).is_empty());
+            return Err("the permission to send input is not granted".to_owned());
+        }
+        let got = helper.got(mtm, 2, Duration::from_secs(5));
+        println!("    {got:?}");
+        rig.click(id, at(350.0, 200.0));
+        println!("    {:?}", helper.got(mtm, 2, Duration::from_secs(2)));
+        rig.pointer(id, PointerAction::Scroll { x: 0, y: -30 }, at(50.0, 200.0));
+        println!("    {:?}", helper.got(mtm, 1, Duration::from_secs(2)));
+        assert_eq!(got.len(), 2, "a press and its release");
         rig.close_all();
         Ok(())
     }

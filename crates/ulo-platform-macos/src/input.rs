@@ -1,0 +1,833 @@
+//! Interactive mode: gives what the pointer does on an overlay to the
+//! window its source shows.
+//!
+//! Every input becomes a mouse event that is posted to the one process that
+//! owns the window (`CGEventPostToPid`). The user's own pointer stays where
+//! it is, no window changes its place and no application comes to the front.
+//! That needs the permission macOS calls Accessibility; without it nothing
+//! is posted and the user is told.
+//!
+//! Only public interfaces are used, and nothing is done to get past an
+//! application that takes no input this way, such as one that insists on
+//! being in front. Windows that ask for a password or a permission, and
+//! windows that keep their content from other applications, get no input.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
+    CGMouseButton, CGPreflightPostEventAccess, CGRequestPostEventAccess, CGScrollEventUnit,
+};
+use ulo_core::engine::{CaptureTarget, OverlayId};
+use ulo_core::forward::{
+    InputInjector, InputRefusal, InputTarget, PointerButton, PointerInput, SourceInput,
+};
+
+use crate::desktop::{self, Desktop, PointRect, WindowRecord};
+use crate::frame::host_time_now;
+use crate::hub::lock;
+
+/// How long the windows under a hovering pointer are taken for unchanged. A
+/// press looks afresh.
+const HOVER_MAX_AGE: Duration = Duration::from_millis(200);
+
+/// The layer of the menus applications open.
+const MENU_LAYER: i64 = 101;
+
+/// From this layer up the system has its own: the Dock, the menu bar,
+/// notifications.
+const SYSTEM_LAYERS: i64 = 20;
+
+/// Programs whose windows ask for passwords, permissions and trust. What
+/// they ask is for the user's own hand on the real window.
+const SECURITY_PROMPTS: [&str; 9] = [
+    "SecurityAgent",
+    "loginwindow",
+    "ScreenSaverEngine",
+    "coreauthd",
+    "coreautha",
+    "LocalAuthenticationRemoteService",
+    "UserNotificationCenter",
+    "universalAccessAuthWarn",
+    "CoreServicesUIAgent",
+];
+
+// The function is not in the bindings of the frameworks used here.
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
+/// Whether macOS lets the app send events to other applications. Never
+/// shows a prompt.
+pub(crate) fn has_permission() -> bool {
+    // SAFETY: takes nothing and may be called at any time from any thread.
+    CGPreflightPostEventAccess() || unsafe { AXIsProcessTrusted() } != 0
+}
+
+/// Has macOS ask the user for the permission, once; after that the user
+/// finds the app in the list in System Settings.
+pub(crate) fn request_permission() {
+    CGRequestPostEventAccess();
+}
+
+/// The system as the injector needs it, so that tests can stand in for it.
+pub(crate) trait InputSystem {
+    fn is_permitted(&mut self) -> bool;
+    fn window(&mut self, id: u32) -> Option<WindowRecord>;
+    /// Front to back.
+    fn windows_on_screen(&mut self) -> Vec<WindowRecord>;
+    /// Position and size of a display in global points.
+    fn display(&mut self, id: u32) -> Option<PointRect>;
+    /// Whether a process shows password and permission prompts.
+    fn is_security_prompt(&mut self, process: i32) -> bool;
+    fn post(&mut self, process: i32, event: &CGEvent);
+}
+
+/// The real system.
+#[derive(Debug, Default)]
+pub(crate) struct WindowServer;
+
+impl InputSystem for WindowServer {
+    fn is_permitted(&mut self) -> bool {
+        has_permission()
+    }
+
+    fn window(&mut self, id: u32) -> Option<WindowRecord> {
+        desktop::window_record(id)
+    }
+
+    fn windows_on_screen(&mut self) -> Vec<WindowRecord> {
+        desktop::windows_on_screen()
+    }
+
+    fn display(&mut self, id: u32) -> Option<PointRect> {
+        Desktop::current().display(id).map(|display| display.points)
+    }
+
+    fn is_security_prompt(&mut self, process: i32) -> bool {
+        // A process that cannot be named is not trusted to be harmless.
+        program_name(process).is_none_or(|name| SECURITY_PROMPTS.contains(&name.as_str()))
+    }
+
+    fn post(&mut self, process: i32, event: &CGEvent) {
+        CGEvent::post_to_pid(process, Some(event));
+    }
+}
+
+/// The file name of the program a process runs.
+fn program_name(process: i32) -> Option<String> {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is as large as stated.
+    let length =
+        unsafe { libc::proc_pidpath(process, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = path.get(..usize::try_from(length).ok().filter(|length| *length > 0)?)?;
+    let name = path.rsplit(|byte| *byte == b'/').next()?;
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+/// Where an input goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Receiver {
+    process: i32,
+    window: u32,
+    /// Where the source is, in global points: the window or the display.
+    source: PointRect,
+}
+
+/// A press the source is in the middle of.
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    button: PointerButton,
+    clicks: u8,
+    /// Ties the press to its drags and its release.
+    number: i64,
+    /// Everything until the release goes where the press went. The place of
+    /// the source is kept with it: a source the user moves by dragging it
+    /// would otherwise run away from the pointer. `None` for a press that
+    /// was refused: what belongs to it goes nowhere.
+    receiver: Option<Receiver>,
+}
+
+/// The windows seen last, for a pointer that only hovers.
+#[derive(Debug, Clone, Copy)]
+struct Hovered {
+    source: CaptureTarget,
+    looked: Instant,
+    receiver: Receiver,
+    /// The window itself, which on a display is only a part of the source.
+    bounds: PointRect,
+}
+
+pub(crate) struct EventInput<S> {
+    system: S,
+    own_process: i32,
+    /// The state of the user's keyboard goes with every event.
+    source: Option<CFRetained<CGEventSource>>,
+    presses: HashMap<OverlayId, Vec<Press>>,
+    hovered: Option<Hovered>,
+    next_number: i64,
+    last_position: Option<(f64, f64)>,
+}
+
+impl EventInput<WindowServer> {
+    pub(crate) fn new() -> Self {
+        Self::with_system(WindowServer)
+    }
+}
+
+impl<S: InputSystem> EventInput<S> {
+    pub(crate) fn with_system(system: S) -> Self {
+        Self {
+            system,
+            own_process: std::process::id() as i32,
+            source: CGEventSource::new(CGEventSourceStateID::CombinedSessionState),
+            presses: HashMap::new(),
+            hovered: None,
+            next_number: 1,
+            last_position: None,
+        }
+    }
+
+    /// The window that gets an input at a point of the source, looked up now.
+    fn find(&mut self, target: &InputTarget, input: SourceInput) -> Result<Hovered, InputRefusal> {
+        let (window, source) = match target.source {
+            CaptureTarget::Window { id } => {
+                let window = u32::try_from(id)
+                    .ok()
+                    .and_then(|id| self.system.window(id))
+                    .ok_or(InputRefusal::Failed)?;
+                if window.process == self.own_process {
+                    return Err(InputRefusal::OwnWindow);
+                }
+                if !window.on_screen {
+                    return Err(InputRefusal::SourceHidden);
+                }
+                (window, window.bounds)
+            }
+            CaptureTarget::Monitor { id } => {
+                let display = u32::try_from(id)
+                    .ok()
+                    .and_then(|id| self.system.display(id))
+                    .ok_or(InputRefusal::Failed)?;
+                let at = place(target, input, display);
+                (self.window_at(at, display)?, display)
+            }
+        };
+        if !window.shared || self.system.is_security_prompt(window.process) {
+            return Err(InputRefusal::Protected);
+        }
+        Ok(Hovered {
+            source: target.source,
+            looked: Instant::now(),
+            receiver: Receiver {
+                process: window.process,
+                window: window.id,
+                source,
+            },
+            bounds: window.bounds,
+        })
+    }
+
+    /// The window a display shows at a point, in global points.
+    fn window_at(
+        &mut self,
+        at: (f64, f64),
+        display: PointRect,
+    ) -> Result<WindowRecord, InputRefusal> {
+        for window in self.system.windows_on_screen() {
+            // The app's own windows are not in the picture of a display, so
+            // the user means what is behind them.
+            if window.process == self.own_process || !window.visible || !window.bounds.contains(at)
+            {
+                continue;
+            }
+            if window.layer < 0 {
+                // The desktop and its icons.
+                break;
+            }
+            if window.layer >= SYSTEM_LAYERS && window.layer != MENU_LAYER {
+                // The Dock keeps a clear window over the whole display. Any
+                // other one here is the system's own and really in the way.
+                if covers(window.bounds, display) {
+                    continue;
+                }
+                break;
+            }
+            return Ok(window);
+        }
+        Err(InputRefusal::NotAccepted)
+    }
+
+    /// Like [`Self::find`], from what was seen a moment ago if it holds.
+    fn find_hovered(
+        &mut self,
+        target: &InputTarget,
+        input: SourceInput,
+    ) -> Result<Receiver, InputRefusal> {
+        if let Some(hovered) = &self.hovered
+            && hovered.source == target.source
+            && hovered.looked.elapsed() < HOVER_MAX_AGE
+            && hovered
+                .bounds
+                .contains(place(target, input, hovered.receiver.source))
+        {
+            return Ok(hovered.receiver);
+        }
+        if !self.system.is_permitted() {
+            return Err(InputRefusal::PermissionMissing);
+        }
+        let found = self.find(target, input)?;
+        self.hovered = Some(found);
+        Ok(found.receiver)
+    }
+
+    /// The press that was first of those the source is in the middle of.
+    fn pressed(&self, target: &InputTarget) -> Option<Press> {
+        self.presses.get(&target.overlay)?.first().copied()
+    }
+
+    fn down(
+        &mut self,
+        target: &InputTarget,
+        input: SourceInput,
+        button: PointerButton,
+        clicks: u8,
+    ) -> Result<(), InputRefusal> {
+        // A press while another button is held belongs where that one went.
+        let receiver = match self.pressed(target).and_then(|press| press.receiver) {
+            Some(receiver) => Ok(receiver),
+            None if !self.system.is_permitted() => Err(InputRefusal::PermissionMissing),
+            None => self.find(target, input).map(|found| {
+                self.hovered = Some(found);
+                found.receiver
+            }),
+        };
+        let press = Press {
+            button,
+            clicks: clicks.max(1),
+            number: self.next_number,
+            receiver: receiver.ok(),
+        };
+        self.next_number += 1;
+        self.presses.entry(target.overlay).or_default().push(press);
+        let receiver = receiver?;
+        let kind = match button {
+            PointerButton::Left => CGEventType::LeftMouseDown,
+            PointerButton::Right => CGEventType::RightMouseDown,
+            PointerButton::Middle => CGEventType::OtherMouseDown,
+        };
+        self.mouse(target, input, receiver, kind, Some(press))
+    }
+
+    fn up(
+        &mut self,
+        target: &InputTarget,
+        input: SourceInput,
+        button: PointerButton,
+    ) -> Result<(), InputRefusal> {
+        let Some(presses) = self.presses.get_mut(&target.overlay) else {
+            return Ok(());
+        };
+        let Some(index) = presses.iter().position(|press| press.button == button) else {
+            return Ok(());
+        };
+        let press = presses.remove(index);
+        if presses.is_empty() {
+            self.presses.remove(&target.overlay);
+        }
+        let Some(receiver) = press.receiver else {
+            return Ok(());
+        };
+        let kind = match button {
+            PointerButton::Left => CGEventType::LeftMouseUp,
+            PointerButton::Right => CGEventType::RightMouseUp,
+            PointerButton::Middle => CGEventType::OtherMouseUp,
+        };
+        self.mouse(target, input, receiver, kind, Some(press))
+    }
+
+    fn moved(&mut self, target: &InputTarget, input: SourceInput) -> Result<(), InputRefusal> {
+        let Some(press) = self.pressed(target) else {
+            let receiver = self.find_hovered(target, input)?;
+            return self.mouse(target, input, receiver, CGEventType::MouseMoved, None);
+        };
+        let Some(receiver) = press.receiver else {
+            return Ok(());
+        };
+        let kind = match press.button {
+            PointerButton::Left => CGEventType::LeftMouseDragged,
+            PointerButton::Right => CGEventType::RightMouseDragged,
+            PointerButton::Middle => CGEventType::OtherMouseDragged,
+        };
+        self.mouse(target, input, receiver, kind, Some(press))
+    }
+
+    fn mouse(
+        &mut self,
+        target: &InputTarget,
+        input: SourceInput,
+        receiver: Receiver,
+        kind: CGEventType,
+        press: Option<Press>,
+    ) -> Result<(), InputRefusal> {
+        let at = place(target, input, receiver.source);
+        let button = match press.map(|press| press.button) {
+            None | Some(PointerButton::Left) => CGMouseButton::Left,
+            Some(PointerButton::Right) => CGMouseButton::Right,
+            Some(PointerButton::Middle) => CGMouseButton::Center,
+        };
+        let event = CGEvent::new_mouse_event(
+            self.source.as_deref(),
+            kind,
+            CGPoint::new(at.0, at.1),
+            button,
+        )
+        .ok_or(InputRefusal::Failed)?;
+        let set = |field, value| CGEvent::set_integer_value_field(Some(&event), field, value);
+        if let Some(press) = press {
+            set(CGEventField::MouseEventClickState, i64::from(press.clicks));
+            set(CGEventField::MouseEventNumber, press.number);
+        }
+        if let Some(last) = self.last_position
+            && !matches!(input.input, PointerInput::Down { .. })
+        {
+            set(
+                CGEventField::MouseEventDeltaX,
+                (at.0 - last.0).round() as i64,
+            );
+            set(
+                CGEventField::MouseEventDeltaY,
+                (at.1 - last.1).round() as i64,
+            );
+        }
+        self.last_position = Some(at);
+        self.post(&event, receiver);
+        Ok(())
+    }
+
+    fn scroll(
+        &mut self,
+        target: &InputTarget,
+        input: SourceInput,
+        x: i32,
+        y: i32,
+    ) -> Result<(), InputRefusal> {
+        let receiver = match self.pressed(target).and_then(|press| press.receiver) {
+            Some(receiver) => receiver,
+            None => self.find_hovered(target, input)?,
+        };
+        let at = place(target, input, receiver.source);
+        let event = CGEvent::new_scroll_wheel_event2(
+            self.source.as_deref(),
+            CGScrollEventUnit::Pixel,
+            2,
+            y,
+            x,
+            0,
+        )
+        .ok_or(InputRefusal::Failed)?;
+        CGEvent::set_location(Some(&event), CGPoint::new(at.0, at.1));
+        self.post(&event, receiver);
+        Ok(())
+    }
+
+    fn post(&mut self, event: &CGEvent, receiver: Receiver) {
+        for field in [
+            CGEventField::MouseEventWindowUnderMousePointer,
+            CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+        ] {
+            CGEvent::set_integer_value_field(Some(event), field, i64::from(receiver.window));
+        }
+        // Shift, Command and the others count as they do on a real click.
+        // Option is the overlay's own key.
+        let held = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
+        CGEvent::set_flags(Some(event), held & !CGEventFlags::MaskAlternate);
+        // Events that do not come through the window server carry no time.
+        CGEvent::set_timestamp(Some(event), (host_time_now().max(0.0) * 1e9) as u64);
+        self.system.post(receiver.process, event);
+    }
+}
+
+/// Where an input is in global points, on a source that is at `source`.
+fn place(target: &InputTarget, input: SourceInput, source: PointRect) -> (f64, f64) {
+    target.place(
+        input.at,
+        (source.x, source.y),
+        (source.width, source.height),
+    )
+}
+
+fn covers(window: PointRect, display: PointRect) -> bool {
+    window.x <= display.x
+        && window.y <= display.y
+        && window.x + window.width >= display.x + display.width
+        && window.y + window.height >= display.y + display.height
+}
+
+impl<S: InputSystem> InputInjector for EventInput<S> {
+    fn inject(&mut self, target: &InputTarget, input: SourceInput) -> Result<(), InputRefusal> {
+        objc2::rc::autoreleasepool(|_| match input.input {
+            PointerInput::Down { button, clicks } => self.down(target, input, button, clicks),
+            PointerInput::Up { button } => self.up(target, input, button),
+            PointerInput::Move => self.moved(target, input),
+            PointerInput::Scroll { x, y } => self.scroll(target, input, x, y),
+            PointerInput::Leave => {
+                // The source is not told: the next thing that happens to it
+                // comes from the user's real pointer.
+                self.hovered = None;
+                Ok(())
+            }
+        })
+    }
+}
+
+/// Inputs written down instead of being given to a source.
+pub(crate) type InputRecord = Arc<Mutex<Vec<SourceInput>>>;
+
+/// Stands in for the system where the sources are generated pictures and
+/// there is nothing to click.
+pub(crate) struct Recorder(pub InputRecord);
+
+impl InputInjector for Recorder {
+    fn inject(&mut self, _target: &InputTarget, input: SourceInput) -> Result<(), InputRefusal> {
+        lock(&self.0).push(input);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ulo_core::{Point, Size};
+
+    use super::*;
+
+    const PROCESS: i32 = 4242;
+    const OTHER: i32 = 4343;
+    const DISPLAY: PointRect = PointRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1512.0,
+        height: 982.0,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Posted {
+        process: i32,
+        window: i64,
+        kind: CGEventType,
+        at: (f64, f64),
+        clicks: i64,
+        number: i64,
+    }
+
+    #[derive(Default)]
+    struct Desk {
+        permitted: bool,
+        windows: Vec<WindowRecord>,
+        prompts: Vec<i32>,
+        posted: Vec<(i32, CFRetained<CGEvent>)>,
+    }
+
+    impl InputSystem for Desk {
+        fn is_permitted(&mut self) -> bool {
+            self.permitted
+        }
+        fn window(&mut self, id: u32) -> Option<WindowRecord> {
+            self.windows.iter().find(|window| window.id == id).copied()
+        }
+        fn windows_on_screen(&mut self) -> Vec<WindowRecord> {
+            self.windows
+                .iter()
+                .filter(|window| window.on_screen)
+                .copied()
+                .collect()
+        }
+        fn display(&mut self, id: u32) -> Option<PointRect> {
+            (id == 1).then_some(DISPLAY)
+        }
+        fn is_security_prompt(&mut self, process: i32) -> bool {
+            self.prompts.contains(&process)
+        }
+        fn post(&mut self, process: i32, event: &CGEvent) {
+            let event = CGEvent::new_copy(Some(event)).expect("copy");
+            self.posted.push((process, event));
+        }
+    }
+
+    const fn window(id: u32, process: i32, layer: i64, bounds: PointRect) -> WindowRecord {
+        WindowRecord {
+            id,
+            process,
+            layer,
+            on_screen: true,
+            shared: true,
+            visible: true,
+            bounds,
+        }
+    }
+
+    const fn rect(x: f64, y: f64, width: f64, height: f64) -> PointRect {
+        PointRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn injector(windows: Vec<WindowRecord>) -> EventInput<Desk> {
+        EventInput::with_system(Desk {
+            permitted: true,
+            windows,
+            ..Desk::default()
+        })
+    }
+
+    /// The window 7 at (100, 50), 400x300 points, on a Retina display.
+    fn one_window() -> EventInput<Desk> {
+        injector(vec![window(7, PROCESS, 0, rect(100.0, 50.0, 400.0, 300.0))])
+    }
+
+    fn on_window() -> InputTarget {
+        InputTarget {
+            overlay: OverlayId(1),
+            source: CaptureTarget::window(7),
+            source_size: Size::new(800, 600),
+        }
+    }
+
+    fn on_display() -> InputTarget {
+        InputTarget {
+            overlay: OverlayId(1),
+            source: CaptureTarget::monitor(1),
+            source_size: Size::new(3024, 1964),
+        }
+    }
+
+    fn input(x: i32, y: i32, input: PointerInput) -> SourceInput {
+        SourceInput {
+            at: Point { x, y },
+            input,
+        }
+    }
+
+    const fn down(button: PointerButton, clicks: u8) -> PointerInput {
+        PointerInput::Down { button, clicks }
+    }
+
+    const fn up(button: PointerButton) -> PointerInput {
+        PointerInput::Up { button }
+    }
+
+    fn field(event: &CGEvent, field: CGEventField) -> i64 {
+        CGEvent::integer_value_field(Some(event), field)
+    }
+
+    fn posted(injector: &EventInput<Desk>) -> Vec<Posted> {
+        injector
+            .system
+            .posted
+            .iter()
+            .map(|(process, event)| {
+                let at = CGEvent::location(Some(event));
+                Posted {
+                    process: *process,
+                    window: field(event, CGEventField::MouseEventWindowUnderMousePointer),
+                    kind: CGEvent::r#type(Some(event)),
+                    at: (at.x, at.y),
+                    clicks: field(event, CGEventField::MouseEventClickState),
+                    number: field(event, CGEventField::MouseEventNumber),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_double_click_arrives_at_the_point_in_the_window() {
+        use PointerButton::Left;
+        let mut injector = one_window();
+        for (clicks, step) in [
+            (1, down(Left, 1)),
+            (1, up(Left)),
+            (2, down(Left, 2)),
+            (2, up(Left)),
+        ] {
+            injector
+                .inject(&on_window(), input(200, 100, step))
+                .expect("accepted");
+            let last = *posted(&injector).last().expect("an event");
+            assert_eq!((last.process, last.window), (PROCESS, 7));
+            // Pixel 200 is the 100th point; its middle is a quarter further.
+            assert_eq!(last.at, (200.25, 100.25));
+            assert_eq!(last.clicks, clicks);
+        }
+        let posted = posted(&injector);
+        let kinds: Vec<_> = posted.iter().map(|event| event.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                CGEventType::LeftMouseDown,
+                CGEventType::LeftMouseUp,
+                CGEventType::LeftMouseDown,
+                CGEventType::LeftMouseUp
+            ]
+        );
+        assert_eq!(posted[0].number, posted[1].number);
+        assert_ne!(posted[1].number, posted[2].number);
+    }
+
+    #[test]
+    fn events_carry_the_time_they_are_sent_at() {
+        let mut injector = one_window();
+        injector
+            .inject(&on_window(), input(5, 5, PointerInput::Move))
+            .expect("accepted");
+        let (_, event) = &injector.system.posted[0];
+        let sent = CGEvent::timestamp(Some(event)) as f64 / 1e9;
+        assert!((host_time_now() - sent).abs() < 5.0);
+    }
+
+    #[test]
+    fn a_drag_keeps_its_window_and_the_place_it_began_with() {
+        use PointerButton::Right;
+        let mut injector = one_window();
+        let target = on_window();
+        injector
+            .inject(&target, input(0, 0, down(Right, 1)))
+            .expect("accepted");
+        // The application moves its window along with the pointer.
+        injector.system.windows[0].bounds.x += 500.0;
+        injector
+            .inject(&target, input(100, 0, PointerInput::Move))
+            .expect("accepted");
+        injector
+            .inject(&target, input(100, 0, up(Right)))
+            .expect("accepted");
+        let events = posted(&injector);
+        assert_eq!(events[1].kind, CGEventType::RightMouseDragged);
+        assert_eq!(events[1].at, (150.25, 50.25));
+        assert_eq!(events[2].kind, CGEventType::RightMouseUp);
+        assert_eq!(events[2].at, (150.25, 50.25));
+        assert_eq!(
+            field(&injector.system.posted[1].1, CGEventField::MouseEventDeltaX),
+            50
+        );
+        // Afterwards the window is where it is now.
+        injector
+            .inject(&target, input(100, 0, down(Right, 1)))
+            .expect("accepted");
+        assert_eq!(posted(&injector)[3].at, (650.25, 50.25));
+    }
+
+    #[test]
+    fn scrolling_goes_both_ways_in_pixels() {
+        let mut injector = one_window();
+        injector
+            .inject(
+                &on_window(),
+                input(0, 0, PointerInput::Scroll { x: -3, y: 12 }),
+            )
+            .expect("accepted");
+        let (process, event) = &injector.system.posted[0];
+        assert_eq!(*process, PROCESS);
+        assert_eq!(CGEvent::r#type(Some(event)), CGEventType::ScrollWheel);
+        assert_eq!(
+            field(event, CGEventField::ScrollWheelEventPointDeltaAxis1),
+            12
+        );
+        assert_eq!(
+            field(event, CGEventField::ScrollWheelEventPointDeltaAxis2),
+            -3
+        );
+        let at = CGEvent::location(Some(event));
+        assert_eq!((at.x, at.y), (100.25, 50.25));
+    }
+
+    #[test]
+    fn on_a_display_the_window_in_front_gets_the_input() {
+        let own = std::process::id() as i32;
+        let everything = DISPLAY;
+        let mut injector = injector(vec![
+            // The Dock's clear window and one of the app's own overlays.
+            window(1, OTHER, 20, everything),
+            window(2, own, 3, rect(0.0, 0.0, 600.0, 600.0)),
+            // The menu bar.
+            window(3, OTHER, 24, rect(0.0, 0.0, 1512.0, 24.0)),
+            window(4, OTHER, 101, rect(40.0, 100.0, 50.0, 50.0)),
+            window(5, PROCESS, 0, rect(0.0, 24.0, 300.0, 300.0)),
+            window(6, OTHER, 0, rect(0.0, 24.0, 900.0, 700.0)),
+            window(8, OTHER, -2_147_483_603, everything),
+        ]);
+        let mut hit = |x: i32, y: i32| {
+            let target = on_display();
+            let result = injector.inject(&target, input(x, y, down(PointerButton::Left, 1)));
+            injector
+                .inject(&target, input(x, y, up(PointerButton::Left)))
+                .expect("a release is never refused");
+            result.map(|()| posted(&injector).last().expect("an event").window)
+        };
+        assert_eq!(hit(20, 60), Ok(5));
+        assert_eq!(hit(100, 240), Ok(4), "a menu that is open");
+        assert_eq!(hit(1000, 1000), Ok(6), "behind the app's own overlay");
+        assert_eq!(hit(20, 10), Err(InputRefusal::NotAccepted), "the menu bar");
+        assert_eq!(
+            hit(2900, 1900),
+            Err(InputRefusal::NotAccepted),
+            "the desktop"
+        );
+    }
+
+    #[test]
+    fn what_may_not_be_clicked_is_refused_and_gets_no_event() {
+        let refusal = |change: fn(&mut EventInput<Desk>)| {
+            let mut injector = one_window();
+            change(&mut injector);
+            let target = on_window();
+            let result = injector.inject(&target, input(9, 9, down(PointerButton::Left, 1)));
+            // What follows a refused press is dropped without a word.
+            for step in [PointerInput::Move, up(PointerButton::Left)] {
+                injector
+                    .inject(&target, input(9, 9, step))
+                    .expect("only the press is refused");
+            }
+            assert!(posted(&injector).is_empty());
+            result.expect_err("refused")
+        };
+        assert_eq!(
+            refusal(|injector| injector.system.permitted = false),
+            InputRefusal::PermissionMissing
+        );
+        assert_eq!(
+            refusal(|injector| injector.system.windows[0].shared = false),
+            InputRefusal::Protected
+        );
+        assert_eq!(
+            refusal(|injector| injector.system.prompts.push(PROCESS)),
+            InputRefusal::Protected
+        );
+        assert_eq!(
+            refusal(|injector| injector.system.windows[0].on_screen = false),
+            InputRefusal::SourceHidden
+        );
+        assert_eq!(
+            refusal(|injector| injector.system.windows[0].process = std::process::id() as i32),
+            InputRefusal::OwnWindow
+        );
+        assert_eq!(
+            refusal(|injector| injector.system.windows.clear()),
+            InputRefusal::Failed
+        );
+    }
+
+    #[test]
+    fn a_program_is_known_by_its_file_name() {
+        let own = program_name(std::process::id() as i32).expect("a name");
+        assert!(own.starts_with("ulo_platform_macos"), "{own}");
+        assert_eq!(program_name(-1), None);
+        assert!(!WindowServer.is_security_prompt(std::process::id() as i32));
+    }
+}

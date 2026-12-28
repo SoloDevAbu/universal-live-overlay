@@ -4,4 +4,4 @@
  * Why a source did not take an input. Shown to the user and logged, so it
  * says nothing about which window it was.
  */
-export type InputRefusal = "permissionMissing" | "elevated" | "notResponding" | "windowFrame" | "sourceHidden" | "ownWindow" | "protected" | "disabled" | "failed";
+export type InputRefusal = "permissionMissing" | "elevated" | "notResponding" | "windowFrame" | "sourceHidden" | "ownWindow" | "protected" | "disabled" | "notAccepted" | "failed";

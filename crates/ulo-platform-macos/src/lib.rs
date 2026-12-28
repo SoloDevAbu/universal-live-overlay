@@ -26,6 +26,7 @@ mod error;
 mod frame;
 mod gpu;
 mod hub;
+mod input;
 mod main_thread;
 mod overlay;
 mod pointer;
