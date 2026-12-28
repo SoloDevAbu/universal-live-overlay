@@ -17,6 +17,7 @@ use crate::engine::overlay::{OverlayConfig, OverlayId, OverlayInfo, OverlayPatch
 use crate::engine::runtime::{Engine, EngineError, Entry};
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
 use crate::geometry::Rect;
+use crate::plan::SourceSizes;
 
 /// How often a source that is there but whose capture keeps failing is tried
 /// without the user asking. Windows keeps a small handle for every capture
@@ -138,14 +139,19 @@ impl<B: CaptureBackend> Engine<B> {
     /// turns up ([`Engine::recover`]) or the user picks one
     /// ([`Engine::reconnect_overlay_to`]). The results are in the order of
     /// `configs`. One that cannot be opened leaves nothing behind.
+    ///
+    /// The overlays in `replaced` are about to be closed in exchange: they
+    /// do not count where the user's version limits how many there may be.
     pub fn restore_overlays(
         &mut self,
         configs: impl IntoIterator<Item = OverlayConfig>,
+        replaced: &[OverlayId],
     ) -> Vec<Result<OverlayInfo, EngineError>> {
         let layout = self.desktop().ok();
         let opened: Vec<Result<OverlayId, EngineError>> = configs
             .into_iter()
             .map(|mut config| {
+                self.check_plan_for_saved(&config, replaced)?;
                 config.source.target = config.source.target.without_id();
                 let mut home = None;
                 if let Some(layout) = &layout {
@@ -167,6 +173,26 @@ impl<B: CaptureBackend> Engine<B> {
             .collect()
     }
 
+    /// Whether the user's version includes a saved overlay, by the rules
+    /// that hold for a new one.
+    fn check_plan_for_saved(
+        &self,
+        config: &OverlayConfig,
+        replaced: &[OverlayId],
+    ) -> Result<(), EngineError> {
+        let existing = self
+            .overlays
+            .iter()
+            .filter(|(id, entry)| !entry.preview && !replaced.contains(id));
+        self.plan.check_overlay_count(existing.count())?;
+        let sizes = SourceSizes {
+            before: None,
+            after: config.source.size,
+        };
+        self.plan.check_overlay(None, config, sizes)?;
+        Ok(())
+    }
+
     /// Creates an overlay without a source.
     fn open_waiting(
         &mut self,
@@ -176,7 +202,9 @@ impl<B: CaptureBackend> Engine<B> {
         config.validate()?;
         self.created += 1;
         let id = OverlayId(self.created);
-        let mut spec = config.surface_spec(false, self.privacy_mode);
+        let mut spec = config
+            .surface_spec(false, self.privacy_mode)
+            .with_snapping(self.snapping());
         spec.visible = false;
         let surface = self.backend.create_surface(id, &spec)?;
         let mut lifecycle = Lifecycle::new();
@@ -197,6 +225,7 @@ impl<B: CaptureBackend> Engine<B> {
                     home,
                     ..Default::default()
                 },
+                preview: false,
             },
         );
         Ok(id)
@@ -478,6 +507,18 @@ impl<B: CaptureBackend> Engine<B> {
                 .patched(&OverlayPatch::default(), Some(source), Some(source.size()))?;
         // Under its new id it is the same source, so the crop stays.
         config.crop = crop_on(source, crop);
+        // The source it had, under its new id, is nothing new, also when the
+        // part that was shown no longer exists. Another monitor is.
+        let known = &entry.config.source.stable_key;
+        let had_it = !known.reveal().is_empty() && *known == config.source.stable_key;
+        if !entry.preview && !had_it {
+            let sizes = SourceSizes {
+                before: entry.config.source.size,
+                after: Some(source.size()),
+            };
+            self.plan
+                .check_overlay(Some(&entry.config), &config, sizes)?;
+        }
         self.commit(id, config, frozen, true)
     }
 
@@ -543,6 +584,8 @@ impl<B: CaptureBackend> Engine<B> {
         let moves: Vec<(OverlayId, Rect, Option<Home>)> = self
             .overlays
             .iter()
+            // The capture screen places its preview itself.
+            .filter(|(_, entry)| !entry.preview)
             .filter_map(|(id, entry)| {
                 let wanted = entry.recovery.home.unwrap_or_else(|| {
                     let frame = entry.config.frame;

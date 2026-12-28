@@ -31,10 +31,7 @@ const DUPLICATE_OFFSET = 32;
 interface OverlaysStore {
   /** Every overlay the engine has, the capture screen's preview included. */
   overlays: OverlayInfo[];
-  /**
-   * The overlay the capture screen uses as its live preview. It is a real
-   * overlay to the engine and is left out wherever the user's overlays are listed.
-   */
+  /** The overlay the open capture screen uses as its live preview. */
   previewId: OverlayId | undefined;
   replaceAll: (overlays: OverlayInfo[]) => void;
   setPreviewId: (id: OverlayId | undefined) => void;
@@ -162,10 +159,6 @@ export const useOverlaysStore = create<OverlaysStore>()((set, get) => {
 /** The user's overlays, oldest first: everything but the capture preview. */
 export function useOverlayList(): OverlayInfo[] {
   return useOverlaysStore(
-    useShallow((store) =>
-      store.previewId === undefined
-        ? store.overlays
-        : store.overlays.filter((overlay) => overlay.id !== store.previewId),
-    ),
+    useShallow((store) => store.overlays.filter((overlay) => !overlay.preview)),
   );
 }

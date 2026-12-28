@@ -2,8 +2,8 @@
  * Lets the screens run in a plain browser: the commands are answered from
  * memory, with a few overlays and layouts already there. Loaded only in
  * development, by opening the app with "?demo" (see main.tsx), so none of it
- * is part of a release build. Add "&platform=macos", "&permission=denied" or
- * "&storage=recoveredFromCorruption" to see those states.
+ * is part of a release build. Add "&platform=macos", "&permission=denied",
+ * "&tier=free" or "&storage=recoveredFromCorruption" to see those states.
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { AppInfo, PermissionState, StorageStatus } from "@/ipc/commands";
@@ -15,10 +15,12 @@ export function loadDemoData(): void {
   const permission = (params.get("permission") ?? "granted") as PermissionState;
   const health = (params.get("storage") ?? "ok") as StorageStatus["health"];
   const empty = params.has("empty");
+  const tier = params.get("tier") === "free" ? "free" : "pro";
 
   const backend = installFakeBackend({
     appInfo: { platform, arch: platform === "macos" ? "aarch64" : "x86_64" },
     permission,
+    tier,
     capture: { canExcludeFromCapture: platform !== "macos" },
     storage: { health, persistent: !health.startsWith("temporary") },
     sources: empty ? { monitors: SAMPLE_SOURCES.monitors, windows: [] } : SAMPLE_SOURCES,

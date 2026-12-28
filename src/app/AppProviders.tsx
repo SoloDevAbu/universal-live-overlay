@@ -6,6 +6,7 @@ import { onIpcEvent } from "@/ipc/events";
 import { applyTheme } from "@/lib/theme";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useLayoutsStore } from "@/stores/layouts";
+import { useLicenseStore } from "@/stores/license";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
 import { useStorageStore } from "@/stores/storage";
@@ -26,6 +27,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     void useAppInfoStore.getState().load();
     void useSettingsStore.getState().load();
     void useStorageStore.getState().load();
+    void useLicenseStore.getState().load();
     closeLeftoverPreview();
     const stopFollowingLayouts = useLayoutsStore.getState().follow();
 

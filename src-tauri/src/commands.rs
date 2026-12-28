@@ -11,12 +11,14 @@ use ulo_core::engine::{
 };
 use ulo_core::ipc::{AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, StorageStatus};
 use ulo_core::layout::{LayoutDetails, LayoutInfo, LayoutRestoreResult};
+use ulo_core::plan::{Feature, LicenseStatus};
 use ulo_core::shortcuts::{Accelerator, ShortcutAction, ShortcutInfo};
 use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Storage, StorageError};
 
 use crate::actions::{ActionQueue, Job};
 use crate::layouts::LayoutService;
+use crate::licensing::{Licensing, needs_pro};
 use crate::overlays::OverlayService;
 use crate::shortcuts::ShortcutService;
 use crate::startup::AutoLaunch;
@@ -89,9 +91,18 @@ pub fn settings_update(
     state: State<'_, AppState>,
     host: Host<'_>,
     auto_launch: State<'_, Arc<dyn AutoLaunch>>,
+    licensing: State<'_, Arc<Licensing>>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
+    let before = state.storage().settings().load().map_err(storage_error)?;
+    // A patch that is out of range is refused with its reason below.
+    if let Ok(after) = before.with_patch(&patch) {
+        licensing
+            .capabilities()
+            .check_settings(&before, &after)
+            .map_err(needs_pro)?;
+    }
     change_settings(
         &state,
         &host,
@@ -279,7 +290,10 @@ fn shortcut_action(host: &Arc<dyn OverlayService>, id: &str) -> CommandResult<Sh
         CommandError::new(ErrorCode::InvalidInput, "There is no such shortcut action.")
     })?;
     if let ShortcutAction::ToggleOverlay(overlay) = action
-        && !host.overlays().iter().any(|info| info.id == overlay)
+        && !host
+            .overlays()
+            .iter()
+            .any(|info| info.id == overlay && !info.preview)
     {
         return Err(CommandError::new(
             ErrorCode::NotFound,
@@ -287,6 +301,29 @@ fn shortcut_action(host: &Arc<dyn OverlayService>, id: &str) -> CommandResult<Sh
         ));
     }
     Ok(action)
+}
+
+/// What this copy of the app includes, and the license it runs on.
+#[tauri::command]
+pub fn license_status(licensing: State<'_, Arc<Licensing>>) -> LicenseStatus {
+    licensing.status()
+}
+
+/// Takes a license key and switches Pro on. Fails with `licenseInvalid`,
+/// changing nothing, when the key is not accepted.
+#[tauri::command(async)]
+pub fn license_activate(
+    licensing: State<'_, Arc<Licensing>>,
+    key: String,
+) -> CommandResult<LicenseStatus> {
+    licensing.activate(&key)
+}
+
+/// Takes the license key off this device. Overlays, settings and shortcuts
+/// stay as they are.
+#[tauri::command(async)]
+pub fn license_remove(licensing: State<'_, Arc<Licensing>>) -> CommandResult<LicenseStatus> {
+    licensing.remove()
 }
 
 /// Every action with its shortcut and whether the system accepted it.
@@ -298,12 +335,14 @@ pub fn shortcuts_list(shortcuts: Shortcuts<'_>) -> Vec<ShortcutInfo> {
 /// Gives `action` the combination `accelerator`, or no shortcut with
 /// `null`. When another action has the combination, `takeOver` moves it
 /// here; without it the command fails with `shortcutTaken`. Fails with
-/// `shortcutUnavailable` when the system refuses the combination. Returns
-/// every shortcut; nothing is changed on failure.
+/// `shortcutUnavailable` when the system refuses the combination, and with
+/// `needsPro` when choosing one is not included. Returns every
+/// shortcut; nothing is changed on failure.
 #[tauri::command(async)]
 pub fn shortcut_set(
     shortcuts: Shortcuts<'_>,
     host: Host<'_>,
+    licensing: State<'_, Arc<Licensing>>,
     action: String,
     accelerator: Option<String>,
     take_over: Option<bool>,
@@ -313,6 +352,10 @@ pub fn shortcut_set(
         .map(|text| text.parse::<Accelerator>())
         .transpose()
         .map_err(|error| CommandError::new(ErrorCode::InvalidInput, error.to_string()))?;
+    licensing
+        .capabilities()
+        .check_shortcut(action, accelerator)
+        .map_err(needs_pro)?;
     let list = shortcuts.set(action, accelerator, take_over.unwrap_or(false))?;
     // The overlay may have closed while its shortcut was being saved, after
     // the check above and after the clean-up its closing asked for.
@@ -357,13 +400,17 @@ pub fn layouts_list(layouts: Layouts<'_>) -> CommandResult<Vec<LayoutInfo>> {
     layouts.list()
 }
 
-/// Saves the named overlays as a new layout.
+/// Saves the named overlays as a new layout. Saving, changing and opening
+/// layouts fail with `needsPro` where the user's version does not include
+/// them; looking at them, renaming, ordering and deleting never do.
 #[tauri::command(async)]
 pub fn layout_save(
     layouts: Layouts<'_>,
+    licensing: State<'_, Arc<Licensing>>,
     name: String,
     overlays: Vec<OverlayId>,
 ) -> CommandResult<LayoutInfo> {
+    licensing.require(Feature::SavedLayouts)?;
     layouts.save(&name, &overlays)
 }
 
@@ -371,9 +418,11 @@ pub fn layout_save(
 #[tauri::command(async)]
 pub fn layout_update(
     layouts: Layouts<'_>,
+    licensing: State<'_, Arc<Licensing>>,
     id: i64,
     overlays: Vec<OverlayId>,
 ) -> CommandResult<LayoutInfo> {
+    licensing.require(Feature::SavedLayouts)?;
     layouts.update(id, &overlays)
 }
 
@@ -415,9 +464,11 @@ pub fn layout_item_remove(
 #[tauri::command(async)]
 pub fn layout_restore(
     layouts: Layouts<'_>,
+    licensing: State<'_, Arc<Licensing>>,
     id: i64,
     keep_open: Option<bool>,
 ) -> CommandResult<LayoutRestoreResult> {
+    licensing.require(Feature::SavedLayouts)?;
     layouts.restore(id, keep_open.unwrap_or(false))
 }
 

@@ -9,4 +9,11 @@ import type { ViewSpec } from "./ViewSpec";
  * The `overlay_create` command's argument. Everything but the target is
  * optional and falls back to the user's settings.
  */
-export type CreateOverlay = { target: CaptureTarget, crop?: Rect, frame?: Rect, name?: string, opacityPercent?: number, clickThrough?: boolean, alwaysOnTop?: boolean, refreshRate?: RefreshRate, showCursor?: boolean, excludeFromCapture?: boolean, visible?: boolean, style?: OverlayStyle, view?: ViewSpec, aspectLocked?: boolean, snap?: boolean, showControls?: boolean, sensitive?: boolean, };
+export type CreateOverlay = { target: CaptureTarget, crop?: Rect, frame?: Rect, name?: string, opacityPercent?: number, clickThrough?: boolean, alwaysOnTop?: boolean, refreshRate?: RefreshRate, showCursor?: boolean, excludeFromCapture?: boolean, visible?: boolean, style?: OverlayStyle, view?: ViewSpec, aspectLocked?: boolean, snap?: boolean, showControls?: boolean, sensitive?: boolean, 
+/**
+ * The overlay is the capture screen's live preview, not one of the
+ * user's overlays. It is never saved and does not count towards the
+ * free version's limit. There is one at a time: a new preview closes
+ * the one before it.
+ */
+preview?: boolean, };

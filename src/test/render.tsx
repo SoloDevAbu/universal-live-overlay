@@ -108,6 +108,7 @@ export function makeOverlayInfo(
     sourceSize: { width: 1280, height: 720 },
     lostReason: null,
     hiddenByPrivacyMode: false,
+    preview: false,
   };
 }
 

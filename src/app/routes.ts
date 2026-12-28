@@ -2,6 +2,7 @@ import {
   Crosshair,
   House,
   Keyboard,
+  KeyRound,
   Layers,
   LayoutGrid,
   type LucideIcon,
@@ -24,5 +25,8 @@ export const APP_ROUTES: readonly AppRoute[] = [
   { path: "/shortcuts", label: "Keyboard shortcuts", icon: Keyboard },
   { path: "/settings", label: "Settings", icon: Settings },
 ];
+
+/** Reached from the foot of the sidebar and from wherever Pro is mentioned. */
+export const LICENSE_ROUTE: AppRoute = { path: "/license", label: "License", icon: KeyRound };
 
 export const APP_NAME = "Universal Live Overlay";

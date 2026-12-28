@@ -164,6 +164,7 @@ const overlay: OverlayInfo = {
   sourceSize: { width: 1280, height: 720 },
   lostReason: null,
   hiddenByPrivacyMode: false,
+  preview: false,
 };
 
 /** Records every call and answers with `result`. */

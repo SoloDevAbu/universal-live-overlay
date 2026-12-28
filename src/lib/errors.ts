@@ -12,10 +12,12 @@ const TEXT: Record<ErrorCode, string | undefined> = {
   layoutNameTaken: "Another layout already has this name.",
   storage: "The change could not be saved to disk.",
   // The native side words these itself (which value was wrong, who holds a
-  // shortcut, or a general failure).
+  // shortcut, what is part of Pro, or a general failure).
   shortcutTaken: undefined,
   shortcutUnavailable: undefined,
   invalidInput: undefined,
+  needsPro: undefined,
+  licenseInvalid: undefined,
   internal: undefined,
 };
 

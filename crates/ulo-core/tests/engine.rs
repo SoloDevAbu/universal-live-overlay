@@ -11,6 +11,7 @@ use ulo_core::engine::{
     EngineError, EngineSettings, EngineStats, OverlayId, OverlayInfo, OverlayPatch, OverlayState,
     OverlayStyle, PermissionState, SessionEndReason, SessionId,
 };
+use ulo_core::plan::{NeedsPro, Tier};
 use ulo_core::view::{ContentFit, ViewSpec};
 use ulo_core::{Rect, RefreshRate, Size};
 
@@ -136,6 +137,7 @@ fn the_users_settings_are_the_defaults_of_a_new_overlay() {
         adaptive_refresh: false,
         resolution_scale_percent: 50,
         exclude_overlays_from_capture: true,
+        snap_distance: Some(12),
     };
     let mut engine = Engine::new(backend, settings);
     let overlay = create(&mut engine, WINDOW);
@@ -1864,4 +1866,145 @@ fn overlays_come_back_on_screen_without_the_permission_to_capture() {
         engine.overlay(stranded.id).expect("overlay").config.frame,
         Rect::new(1520, 300, 400, 300)
     );
+}
+
+// -------------------------------------------- the user's version of the app
+
+#[test]
+fn the_free_version_limits_the_users_overlays_but_not_the_preview() {
+    let (mut engine, fake) = setup();
+    engine.set_plan(Tier::Free.capabilities());
+    let preview = |target| CreateOverlay {
+        preview: Some(true),
+        ..CreateOverlay::of(target)
+    };
+    let first = engine.create_overlay(&preview(MONITOR)).expect("preview");
+    let overlay = create(&mut engine, WINDOW);
+    assert!(first.preview && !overlay.preview);
+
+    let refused = engine
+        .create_overlay(&CreateOverlay::of(WINDOW))
+        .expect_err("a second overlay");
+    assert_eq!(refused, EngineError::NeedsPro(NeedsPro::MoreOverlays(1)));
+
+    // There is one preview at a time, and it can move from source to source.
+    let second = engine.create_overlay(&preview(WINDOW)).expect("preview");
+    assert_eq!(
+        engine.overlay(first.id).expect_err("closed"),
+        EngineError::NotFound(first.id)
+    );
+    patch(&mut engine, second.id, retarget(MONITOR));
+    assert_eq!(fake.stats().live_surfaces, 2);
+
+    engine.close_overlay(overlay.id).expect("close");
+    create(&mut engine, WINDOW);
+}
+
+#[test]
+fn a_refused_change_leaves_the_overlay_alone() {
+    let (mut engine, fake) = setup();
+    engine.set_plan(Tier::Free.capabilities());
+    let overlay = create(&mut engine, WINDOW);
+    let before = fake.surface(overlay.id).expect("surface").spec;
+    let zoom = OverlayPatch {
+        opacity_percent: Some(50),
+        view: Some(ViewSpec {
+            zoom_percent: 200,
+            ..ViewSpec::default()
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.update_overlay(overlay.id, &zoom),
+        Err(EngineError::NeedsPro(_))
+    ));
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    assert_eq!(fake.surface(overlay.id).expect("surface").spec, before);
+
+    engine.set_plan(Tier::Pro.capabilities());
+    let zoomed = patch(&mut engine, overlay.id, zoom);
+    assert_eq!(zoomed.config.view.zoom_percent, 200);
+}
+
+#[test]
+fn snapping_follows_the_settings_and_the_users_version_at_once() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let private = create(&mut engine, WINDOW);
+    patch(
+        &mut engine,
+        private.id,
+        OverlayPatch {
+            snap: Some(false),
+            ..Default::default()
+        },
+    );
+    let snaps = |id| {
+        let spec = fake.surface(id).expect("surface").spec;
+        spec.snap.then_some(spec.snap_distance)
+    };
+    assert_eq!(snaps(overlay.id), Some(12));
+
+    let with = |snap_distance| EngineSettings {
+        snap_distance,
+        ..EngineSettings::default()
+    };
+    engine.apply_settings(with(Some(40)));
+    assert_eq!(snaps(overlay.id), Some(40));
+    engine.set_plan(Tier::Free.capabilities());
+    assert_eq!(snaps(overlay.id), None);
+    // Another change to the overlay does not bring it back.
+    patch(&mut engine, overlay.id, hide());
+    assert_eq!(snaps(overlay.id), None);
+    assert!(engine.overlay(overlay.id).expect("overlay").config.snap);
+    engine.set_plan(Tier::Pro.capabilities());
+    assert_eq!(snaps(overlay.id), Some(40));
+    engine.apply_settings(with(None));
+    assert_eq!(snaps(overlay.id), None);
+    engine.apply_settings(with(Some(12)));
+    assert_eq!(snaps(private.id), None, "an overlay's own choice stays");
+}
+
+#[test]
+fn a_new_overlay_snaps_by_the_settings() {
+    let (mut engine, fake) = setup();
+    engine.apply_settings(EngineSettings {
+        snap_distance: Some(25),
+        ..EngineSettings::default()
+    });
+    let overlay = create(&mut engine, WINDOW);
+    assert_eq!(
+        fake.surface(overlay.id)
+            .expect("surface")
+            .spec
+            .snap_distance,
+        25
+    );
+}
+
+#[test]
+fn the_free_version_can_reconnect_a_region_that_no_longer_fits_its_monitor() {
+    let (mut engine, fake) = setup();
+    engine.set_plan(Tier::Free.capabilities());
+    let request = CreateOverlay {
+        crop: Some(Rect::new(1500, 900, 300, 100)),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let region = engine.create_overlay(&request).expect("region");
+    let session = fake.session_for(MONITOR).expect("session").id;
+    engine.handle_event(fake.end_session(session, SessionEndReason::SourceClosed));
+    let mut sources = sample_sources();
+    for monitor in &mut sources.monitors {
+        monitor.bounds.width = 1280;
+        monitor.bounds.height = 720;
+    }
+    fake.set_sources(sources);
+    // Not by itself: all of the monitor is more than was chosen.
+    engine
+        .reconnect_overlay(region.id)
+        .expect_err("only the user can say so");
+    let again = engine
+        .reconnect_overlay_to(region.id, MONITOR)
+        .expect("reconnect");
+    assert_eq!(again.config.crop, None);
 }

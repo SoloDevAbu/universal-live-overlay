@@ -10,6 +10,7 @@ import { create } from "zustand";
 import {
   listShortcuts,
   resetAllShortcuts,
+  resetShortcut,
   type ShortcutInfo,
   type ShortcutStatus,
   setShortcut,
@@ -98,6 +99,8 @@ interface ShortcutsStore {
    * and changes nothing when the native side refuses.
    */
   assign: (actionId: string, shortcut: Shortcut | null, takeOver?: boolean) => Promise<void>;
+  /** Puts one action back to its default. Rejects when another action has those keys now. */
+  reset: (actionId: string) => Promise<void>;
   resetAll: () => Promise<void>;
 }
 
@@ -148,6 +151,15 @@ export const useShortcutsStore = create<ShortcutsStore>()((set, get) => ({
       bindings[actionId] = shortcut;
       return { bindings };
     });
+  },
+  reset: async (actionId) => {
+    if (hasNativeSide()) {
+      get().replaceAll(await resetShortcut(actionId));
+      return;
+    }
+    set((state) => ({
+      bindings: { ...state.bindings, [actionId]: defaultBindings()[actionId] ?? null },
+    }));
   },
   resetAll: async () => {
     if (hasNativeSide()) {

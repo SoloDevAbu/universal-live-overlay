@@ -12,6 +12,7 @@ pub mod interact;
 pub mod ipc;
 pub mod layout;
 pub mod look;
+pub mod plan;
 pub mod refresh;
 pub mod settings;
 pub mod shadow;

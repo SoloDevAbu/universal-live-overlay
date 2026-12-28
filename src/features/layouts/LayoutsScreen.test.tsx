@@ -63,10 +63,8 @@ describe("Saved layouts", () => {
   });
 
   it("leaves the capture preview out", async () => {
-    const { useOverlaysStore } = await import("@/stores/overlays");
-    const backend = mockBackend({ overlays: [chart(), video()] });
+    const backend = mockBackend({ overlays: [chart(), { ...video(), preview: true }] });
     const { user } = renderApp("/layouts");
-    useOverlaysStore.getState().setPreviewId(2);
 
     const save = screen.getByRole("button", { name: "Save current layout" });
     await waitFor(() => expect(save).toBeEnabled());

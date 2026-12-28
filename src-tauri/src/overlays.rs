@@ -14,6 +14,9 @@ use ulo_core::engine::{
     PermissionState, RecoverySchedule, SourceCandidate, SourceList,
 };
 use ulo_core::ipc::{CaptureStatus, CommandError, ErrorCode};
+use ulo_core::plan::Capabilities;
+
+use crate::licensing::needs_pro;
 
 /// Called with every overlay after any of them changed.
 pub type Notifier = Box<dyn Fn(&[OverlayInfo]) + Send + Sync>;
@@ -36,6 +39,9 @@ pub trait OverlayService: Send + Sync {
     fn close(&self, id: OverlayId) -> Result<(), CommandError>;
     /// Takes over changed user settings.
     fn apply_settings(&self, settings: &Settings);
+    /// Takes what the user's version of the app includes, see
+    /// [`Engine::set_plan`].
+    fn set_plan(&self, plan: Capabilities);
     /// Whether privacy mode is on: overlays marked sensitive are hidden.
     fn privacy_mode(&self) -> bool;
     /// Switches privacy mode and returns what it is then.
@@ -286,6 +292,10 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         self.engine().apply_settings(EngineSettings::from(settings));
     }
 
+    fn set_plan(&self, plan: Capabilities) {
+        self.engine().set_plan(plan);
+    }
+
     fn privacy_mode(&self) -> bool {
         self.engine().privacy_mode()
     }
@@ -306,6 +316,12 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         let mut were_visible = Vec::new();
         self.batch(|engine| {
             for overlay in engine.overlays() {
+                if overlay.preview {
+                    // Not the user's: it must not come back with the others,
+                    // and the capture screen makes a new one when it needs it.
+                    let _ = engine.close_overlay(overlay.id);
+                    continue;
+                }
                 if overlay.config.visible {
                     were_visible.push(overlay.id);
                 }
@@ -342,15 +358,19 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         replace: bool,
     ) -> Result<Vec<Option<OverlayInfo>>, CommandError> {
         self.change(|engine| {
-            let old: Vec<OverlayId> = engine.overlays().iter().map(|info| info.id).collect();
-            let results = engine.restore_overlays(configs);
+            // The capture screen's preview is not the user's and stays.
+            let old: Vec<OverlayId> = engine
+                .overlays()
+                .iter()
+                .filter(|info| replace && !info.preview)
+                .map(|info| info.id)
+                .collect();
+            let results = engine.restore_overlays(configs, &old);
             if !results.is_empty() && results.iter().all(Result::is_err) {
                 return results.into_iter().map(|result| result.map(Some)).collect();
             }
-            if replace {
-                for id in old {
-                    let _ = engine.close_overlay(id);
-                }
+            for id in old {
+                let _ = engine.close_overlay(id);
             }
             let opened = results.into_iter().map(|result| {
                 result
@@ -392,6 +412,7 @@ fn engine_error(error: EngineError) -> CommandError {
         EngineError::Invalid(reason) => {
             CommandError::new(ErrorCode::InvalidInput, reason.to_string())
         }
+        EngineError::NeedsPro(refusal) => needs_pro(refusal),
         EngineError::Backend(BackendError::Unsupported) => CommandError::new(
             ErrorCode::Unsupported,
             "Screen capture is not available on this system.",

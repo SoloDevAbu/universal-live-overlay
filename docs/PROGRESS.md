@@ -18,7 +18,11 @@ One short entry per phase, newest first. Details are in the pull requests.
   the fake backend; commands across a restart; on the CI machines a window of another process
   closed and opened again, saved overlays, and a reported monitor change. The end-to-end test
   saves, removes and restores a layout.
-- Performance: nothing runs while no overlay is lost. The frame path is unchanged.
+- Saving, changing and opening layouts is part of Pro, and so is opening the last one at startup.
+  Looking at layouts, renaming, ordering and deleting them is not limited. The engine applies the
+  rules for a new overlay to a saved one, too.
+- Performance: nothing runs while no overlay is lost, except a look at the title of each captured
+  window once a second (every 5 seconds while hidden). The frame path is unchanged.
 
 **Known limits:**
 - A source without an identity is never matched by itself: on macOS a program without a bundle
@@ -36,10 +40,6 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Real sleep, a pulled cable and mixed scaling cannot be produced on CI. They are simulated.
 
 **For later phases:**
-- Phase 9: saving and restoring go through `LayoutService::save`, `update` and `restore`, and the
-  start through `layouts::restore_last_in_background`. Overlays of a layout are opened by
-  `Engine::restore_overlays`, not `create_overlay`, so a limit on the number of overlays or on
-  looks has to be applied there too.
 - Phase 10: `Engine::commit` is where a changed configuration reaches the window. An overlay
   that loses its source, or gets it back, passes `session_ended` and `connect_to`.
 - Phase 11: onboarding can say that layouts keep names of windows on this computer. The
@@ -51,6 +51,54 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Phase 13, on real machines: unplug and replug a monitor with overlays on it, a dock with
   two identical monitors, change scaling and resolution, sleep and wake, windows on
   another virtual desktop or Space, store apps, a remote desktop session.
+
+## Phase 9: Licensing and Free / Pro (done)
+
+- **License keys** are signed with Ed25519 and checked on the computer, with public keys built
+  into the app (`crates/ulo-license`). The key text is stored; it is checked at every start.
+  Commands: `license_status`, `license_activate`, `license_remove`.
+- **The tool that makes keys** is `scripts/license-keys.mjs`, for the owner's website. It needs
+  only Node.js. How to use it, the format, and how to change what Free and Pro include are in
+  [LICENSING.md](LICENSING.md).
+- **One table** in `ulo_core::plan` decides what each version includes. The engine enforces it
+  for overlays, the commands for settings and shortcuts. The rules only refuse switching
+  something on: hiding, closing, click-through off and emergency recovery always work, and
+  removing a license keeps everything that was set up. The design is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#free-pro-and-license-keys-phase-9).
+- **License screen**, linked at the foot of the sidebar: enter a key, purchase number, remove
+  the key from the device, the 2-device rule, and what each version includes. Elsewhere, what
+  is part of Pro is marked and links there.
+- **Controls that were missing** in the interface, which the engine had since Phase 5: rounded
+  corners, border, shadow, background, fit, keep proportions, magnification and its position,
+  snapping per overlay, controls on the overlay, sensitive, and privacy mode. The settings
+  "Snap while dragging" and "Snap distance" now reach the engine; they had no effect before.
+- The capture preview is marked `preview` in the engine. It does not count as an overlay, and
+  lists leave it out by that mark.
+- Tests: valid, changed, cut, foreign and wrong-product keys; the same example keys checked by
+  the app and by the tool; every limited feature in both versions, in the engine, the commands
+  and the screens. The end-to-end test unlocks Pro with a key it makes for the run.
+
+**How the pricing table was read,** where it left room: a whole monitor is an "advanced capture
+mode" and part of Pro (a region that covers all of it, too), a smaller region is free. All three refresh rates are free;
+capture resolution and the automatic slow-down are the "advanced performance controls". A free
+user can switch default shortcuts off and reset them, choosing other keys is Pro, and the
+emergency shortcut can always be changed. The one free overlay counts while hidden, too.
+
+**The owner has to do or decide before the first release** (details in
+[LICENSING.md](LICENSING.md)):
+- Make the signing key, keep the private half safe, and put the public half in
+  `crates/ulo-license/trusted-keys.txt`. **Until then the app accepts no key.**
+- Free version, or pay before the first use. Built with a free version; the change is one value.
+- The website's address, for a "Buy Pro" link on the License screen. There is no link or price
+  in the app yet.
+- The website part: make a key after payment, send it, and send it again on request.
+- The license terms (2 devices, refunds, updates). A key cannot be taken back once sent.
+
+**For later phases:**
+- Phase 10: `Feature::InteractiveMode` exists and nothing checks it yet. The check belongs in
+  `Engine::update_overlay`, for switching it on only; its row becomes a `ProSettingRow`.
+- Phase 11: onboarding can mention the license screen (`LICENSE_ROUTE`), never as a condition.
+- Phase 13: a release build must fail when `trusted-keys.txt` holds no key.
 
 ## Phase 5: Overlay window behaviour (done)
 

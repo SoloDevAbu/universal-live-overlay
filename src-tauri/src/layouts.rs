@@ -168,6 +168,20 @@ impl LayoutService {
                 "There are no overlays to save.",
             ));
         }
+        // The capture screen's preview is not one of the user's overlays.
+        let previews: Vec<OverlayId> = self
+            .host
+            .overlays()
+            .iter()
+            .filter(|info| info.preview)
+            .map(|info| info.id)
+            .collect();
+        if overlays.iter().any(|id| previews.contains(id)) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidInput,
+                "The capture preview cannot be saved.",
+            ));
+        }
         let configs = self.host.describe_for_saving(overlays)?;
         let shortcuts = self.shortcuts.list();
         let shortcut_of = |id: OverlayId| {

@@ -9,6 +9,7 @@ use ulo_core::engine::{
     EngineSettings, Likeness, MonitorInfo, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
     OverlayState, PermissionState, SessionEndReason, SourceList, WindowInfo,
 };
+use ulo_core::plan::Tier;
 use ulo_core::{Rect, Size};
 
 const MONITOR: CaptureTarget = CaptureTarget::monitor(1);
@@ -88,7 +89,7 @@ fn restore(
     let (mut engine, fake) = setup();
     fake.set_sources(sources);
     let opened = engine
-        .restore_overlays(configs)
+        .restore_overlays(configs, &[])
         .into_iter()
         .map(|result| result.expect("restore"))
         .collect();
@@ -797,7 +798,10 @@ fn privacy_mode_holds_for_restored_overlays() {
 
     let (mut engine, fake) = setup();
     engine.set_privacy_mode(true);
-    let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+    let opened = engine
+        .restore_overlays(configs, &[])
+        .remove(0)
+        .expect("restore");
     assert_eq!(opened.state, OverlayState::Hidden);
     assert!(opened.hidden_by_privacy_mode);
     assert!(!fake.surface(opened.id).expect("surface").spec.visible);
@@ -811,7 +815,10 @@ fn overlays_open_even_when_nothing_can_be_listed() {
 
     let (mut engine, fake) = setup();
     fake.set_permission(PermissionState::Denied);
-    let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+    let opened = engine
+        .restore_overlays(configs, &[])
+        .remove(0)
+        .expect("restore");
     assert_eq!(opened.state, OverlayState::SourceLost);
     fake.set_permission(PermissionState::Granted);
     assert!(engine.recovery_wanted().is_some());
@@ -829,7 +836,7 @@ fn a_saved_overlay_that_cannot_be_used_does_not_stop_the_others() {
         ..good.clone()
     };
     let (mut engine, fake) = setup();
-    let mut results = engine.restore_overlays(vec![bad, good]).into_iter();
+    let mut results = engine.restore_overlays(vec![bad, good], &[]).into_iter();
     assert_eq!(
         results.next(),
         Some(Err(EngineError::Invalid(ConfigError::OpacityOutOfRange)))
@@ -977,7 +984,10 @@ fn a_layout_made_for_a_missing_monitor_opens_within_reach() {
 
     let (mut engine, fake) = setup();
     fake.set_desktop_layout(desktop(&[(1, LEFT)]));
-    let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+    let opened = engine
+        .restore_overlays(configs, &[])
+        .remove(0)
+        .expect("restore");
     assert_eq!(opened.config.frame, Rect::new(1520, 200, 400, 300));
     // The monitor is plugged in after all.
     assert!(desktop_becomes(
@@ -1059,7 +1069,10 @@ fn an_overlay_the_user_tucked_away_stays_there() {
         let configs = saved(&mut engine, &[overlay.id]);
         let (mut engine, fake) = setup();
         fake.set_desktop_layout(with_taskbars(&[(1, LEFT)]));
-        let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+        let opened = engine
+            .restore_overlays(configs, &[])
+            .remove(0)
+            .expect("restore");
         assert_eq!(opened.config.frame, place);
         // Asked to bring everything on screen, the engine does.
         assert!(engine.bring_on_screen().expect("bring"));
@@ -1078,7 +1091,10 @@ fn a_place_that_was_fine_when_it_was_saved_opens_within_reach() {
 
     let (mut engine, fake) = setup();
     fake.set_desktop_layout(desktop(&[(1, Rect::new(0, 0, 1280, 720))]));
-    let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+    let opened = engine
+        .restore_overlays(configs, &[])
+        .remove(0)
+        .expect("restore");
     assert_eq!(opened.config.frame, Rect::new(880, 100, 400, 300));
 }
 
@@ -1125,4 +1141,70 @@ fn an_overlay_pushed_aside_by_a_new_resolution_comes_within_reach() {
         info(&engine, overlay.id).config.frame,
         Rect::new(880, 100, 400, 300)
     );
+}
+
+// ----------------------------------------------------- the free version
+
+#[test]
+fn the_free_version_opens_no_more_than_it_includes() {
+    let (mut engine, _fake) = setup();
+    let ids: Vec<OverlayId> = [WINDOW, CaptureTarget::window(102), MONITOR]
+        .into_iter()
+        .map(|target| create(&mut engine, target).id)
+        .collect();
+    let configs = saved(&mut engine, &ids);
+
+    for tier in [Tier::Free, Tier::Pro] {
+        let (mut engine, _fake) = setup();
+        engine.set_plan(tier.capabilities());
+        let old = create(&mut engine, WINDOW).id;
+        let opened = |engine: &mut Engine<FakeBackend>, replaced: &[OverlayId]| -> Vec<bool> {
+            let results = engine.restore_overlays(configs.clone(), replaced);
+            results.iter().map(Result::is_ok).collect()
+        };
+        if tier == Tier::Pro {
+            assert_eq!(opened(&mut engine, &[]), [true, true, true]);
+            continue;
+        }
+        assert_eq!(opened(&mut engine, &[]), [false, false, false]);
+        assert_eq!(opened(&mut engine, &[old]), [true, false, false]);
+        engine.close_all();
+        let monitor = engine
+            .restore_overlays([configs[2].clone()], &[])
+            .remove(0)
+            .expect_err("a whole monitor");
+        assert!(matches!(monitor, EngineError::NeedsPro(_)));
+    }
+}
+
+#[test]
+fn without_a_license_a_lost_overlay_returns_to_its_own_monitor_only() {
+    let unplug = |engine: &mut Engine<FakeBackend>, fake: &FakeHandle| {
+        let mut sources = sample_sources();
+        let mut monitor = sources.monitors.remove(1);
+        fake.set_sources(sources.clone());
+        end(engine, fake, OTHER_MONITOR, SessionEndReason::SourceClosed);
+        monitor.id = 77;
+        sources.monitors.push(monitor);
+        sources
+    };
+    for tier in [Tier::Free, Tier::Pro] {
+        let (mut engine, fake) = setup();
+        // Made with Pro, before the license was removed.
+        let overlay = create(&mut engine, OTHER_MONITOR);
+        engine.set_plan(tier.capabilities());
+        let with_monitor = unplug(&mut engine, &fake);
+
+        let other = engine.reconnect_overlay_to(overlay.id, MONITOR);
+        if tier == Tier::Pro {
+            other.expect("any monitor");
+            continue;
+        }
+        let refused = other.expect_err("another whole monitor");
+        assert!(matches!(refused, EngineError::NeedsPro(_)));
+        assert_eq!(info(&engine, overlay.id).state, OverlayState::SourceLost);
+        fake.set_sources(with_monitor);
+        assert!(engine.recover());
+        assert_eq!(info(&engine, overlay.id).state, OverlayState::Live);
+    }
 }

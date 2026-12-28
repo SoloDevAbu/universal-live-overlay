@@ -128,7 +128,7 @@ fn a_saved_overlay_opens_on_its_window_or_waits_out_of_sight() {
     app.close();
 
     let restore = |rig: &mut Rig| {
-        let mut opened = rig.engine.restore_overlays(saved.clone());
+        let mut opened = rig.engine.restore_overlays(saved.clone(), &[]);
         opened.remove(0).expect("restore")
     };
     let waiting = restore(&mut rig);

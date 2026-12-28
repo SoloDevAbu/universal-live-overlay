@@ -5,6 +5,7 @@ import { afterEach } from "vitest";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
 import { useLayoutsStore } from "@/stores/layouts";
+import { useLicenseStore } from "@/stores/license";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
 import { useShortcutsStore } from "@/stores/shortcuts";
@@ -27,6 +28,7 @@ const STORES = [
   useAppInfoStore,
   useCaptureStore,
   useLayoutsStore,
+  useLicenseStore,
   useOverlaysStore,
   useSettingsStore,
   useShortcutsStore,

@@ -75,6 +75,7 @@ jobs:
               - 'pnpm-lock.yaml'
               - 'vite.config.ts'
               - 'scripts/e2e-smoke.mjs'
+              - 'scripts/license-keys.mjs'
       # Rust changes need both systems. A change to the interface alone needs
       # only the Windows leg, for the end-to-end test.
       - name: Choose the desktop systems

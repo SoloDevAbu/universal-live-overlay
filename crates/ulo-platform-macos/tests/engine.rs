@@ -185,6 +185,7 @@ mod macos {
         adaptive_refresh: true,
         resolution_scale_percent: 100,
         exclude_overlays_from_capture: false,
+        snap_distance: Some(12),
     };
 
     /// An engine on the macOS backend, with the backend's events at hand.
@@ -1008,7 +1009,7 @@ mod macos {
 
         let mut elsewhere = saved.clone();
         elsewhere[0].source.stable_key = "another display".into();
-        let mut opened = rig.call(|engine| engine.restore_overlays(elsewhere));
+        let mut opened = rig.call(|engine| engine.restore_overlays(elsewhere, &[]));
         let waiting = opened.remove(0).expect("restore");
         assert_eq!(waiting.lost_reason, Some(SessionEndReason::NotRestored));
         assert!(!rig.probe(waiting.id).visible, "no empty window is shown");
@@ -1028,7 +1029,7 @@ mod macos {
         );
         rig.close_all();
 
-        let mut opened = rig.call(|engine| engine.restore_overlays(saved));
+        let mut opened = rig.call(|engine| engine.restore_overlays(saved, &[]));
         let direct = opened.remove(0).expect("restore");
         assert_eq!(direct.state, OverlayState::Live);
         assert_eq!(direct.config.frame, frame(0));

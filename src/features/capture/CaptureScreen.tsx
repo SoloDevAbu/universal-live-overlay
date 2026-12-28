@@ -2,6 +2,7 @@ import { RefreshCw, ScanEye, ShieldAlert, TriangleAlert, Unplug } from "lucide-r
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { Button, EmptyState, PageHeader, SegmentedControl } from "@/components/ui";
+import { ProNotice } from "@/features/license/ProLink";
 import {
   SOURCE_KIND_ICONS,
   SOURCE_KIND_LABELS,
@@ -15,7 +16,8 @@ import { cn } from "@/lib/cn";
 import { describeError, errorCode } from "@/lib/errors";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
-import { fitOverlayName, useOverlaysStore } from "@/stores/overlays";
+import { useIncludes, useMaxOverlays } from "@/stores/license";
+import { fitOverlayName, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 import { useNativePreview } from "./useNativePreview";
 
@@ -132,6 +134,10 @@ export function CaptureScreen() {
     store.overlays.find((overlay) => overlay.id === store.previewId),
   );
 
+  const maxOverlays = useMaxOverlays();
+  const monitorIncluded = useIncludes("monitorCapture");
+  const overlayCount = useOverlayList().length;
+
   const unsupported = appInfo.status === "ready" && !appInfo.info.captureSupported;
   const platform = appInfo.status === "ready" ? appInfo.info.platform : undefined;
 
@@ -140,6 +146,8 @@ export function CaptureScreen() {
     if (!unsupported) void refreshSources();
   }, [refreshSources, unsupported]);
 
+  // What the user's version does not include is said here, before they choose anything.
+  const limitReached = maxOverlays !== null && overlayCount >= maxOverlays;
   const rows = useMemo(() => rowsOf(sources, kind), [sources, kind]);
   const selected = rows.find((row) => row.target.id === selectedId);
   const usesCrop = kind === "region" || cropEnabled;
@@ -154,6 +162,15 @@ export function CaptureScreen() {
   // The engine knows the exact size once the preview runs; the list's size is close enough before.
   const sourceSize = selectedPreview?.sourceSize ?? selected?.size;
   const effectiveCrop = selected && sourceSize && usesCrop ? fitCrop(crop, sourceSize) : null;
+  // The engine's rule: a region as large as its monitor is the whole monitor.
+  const coversMonitor =
+    kind !== "window" &&
+    effectiveCrop !== null &&
+    sourceSize !== undefined &&
+    effectiveCrop.width >= sourceSize.width &&
+    effectiveCrop.height >= sourceSize.height;
+  const wholeMonitor = (kind === "monitor" && !cropEnabled) || coversMonitor;
+  const locked = limitReached || (wholeMonitor && !monitorIncluded);
 
   const preview = useNativePreview(
     previewBoxRef,
@@ -173,6 +190,12 @@ export function CaptureScreen() {
     });
     void refreshSources();
   }, [sourceLost, refreshSources]);
+
+  // Emergency recovery closed the preview. It stays away until a source is chosen again.
+  const previewClosed = preview.status === "closed";
+  useEffect(() => {
+    if (previewClosed) setSelectedId(undefined);
+  }, [previewClosed]);
 
   if (unsupported) {
     return (
@@ -223,7 +246,7 @@ export function CaptureScreen() {
         actions={
           <Button
             variant="primary"
-            disabled={!selected || creating}
+            disabled={!selected || creating || locked}
             onClick={() => selected && void createFromSelection(selected)}
           >
             Create overlay
@@ -241,6 +264,22 @@ export function CaptureScreen() {
         }}
         className="mb-5"
       />
+
+      {limitReached ? (
+        <ProNotice>
+          {maxOverlays === 0
+            ? "Enter your license key to create overlays."
+            : maxOverlays === 1
+              ? "The free version has one overlay at a time. Remove the one you have to make another, or unlock Pro for as many as you like."
+              : `The free version has up to ${maxOverlays} overlays at a time. Remove one to make another, or unlock Pro for as many as you like.`}
+        </ProNotice>
+      ) : locked ? (
+        <ProNotice>
+          {coversMonitor
+            ? "Showing a whole monitor is part of Pro, and this region covers all of it. Make the region smaller to use it in the free version."
+            : "Showing a whole monitor is part of Pro. In the free version, choose Screen region to show a part of it."}
+        </ProNotice>
+      ) : null}
 
       {listError?.code === "permissionDenied" ? (
         <PermissionNeeded />
@@ -308,7 +347,7 @@ export function CaptureScreen() {
 
 interface PreviewTextProps {
   selected: SourceRow | undefined;
-  status: "off" | "starting" | "noRoom" | "live" | "error";
+  status: "off" | "starting" | "noRoom" | "live" | "closed" | "error";
   message: string | undefined;
 }
 

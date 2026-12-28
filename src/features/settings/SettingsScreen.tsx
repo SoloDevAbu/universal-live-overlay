@@ -6,16 +6,19 @@ import {
   Section,
   SegmentedControl,
   Select,
+  SettingRow,
+  type SettingRowProps,
   Slider,
   Switch,
 } from "@/components/ui";
-import { SettingRow } from "@/components/ui/SettingRow";
+import { ProSettingRow } from "@/features/license/ProSettingRow";
 import { REFRESH_RATE_OPTIONS, WINDOWS_EXCLUSION_NOTE } from "@/features/overlays/presentation";
 import type { Appearance } from "@/ipc/bindings/Appearance";
+import type { Feature } from "@/ipc/bindings/Feature";
 import type { Settings } from "@/ipc/commands";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
-import { useSettingsStore } from "@/stores/settings";
+import { DEFAULT_SETTINGS, useSettingsStore } from "@/stores/settings";
 import { useStorageStore } from "@/stores/storage";
 import { showToast } from "@/stores/toasts";
 
@@ -56,19 +59,43 @@ export function SettingsScreen() {
     void useCaptureStore.getState().loadStatus();
   }, []);
 
-  function toggleRow(key: BooleanSetting, label: string, description: string) {
+  /** A plain row, or for a setting that is part of Pro a row that says so. */
+  function row(
+    key: keyof Settings,
+    feature: Feature | undefined,
+    label: string,
+    description: string,
+    control: SettingRowProps["children"],
+  ) {
+    if (!feature) {
+      return (
+        <SettingRow label={label} description={description}>
+          {control}
+        </SettingRow>
+      );
+    }
+    const changed = settings[key] !== DEFAULT_SETTINGS[key];
     return (
-      <SettingRow label={label} description={description}>
-        {({ labelId, descriptionId }) => (
-          <Switch
-            aria-labelledby={labelId}
-            aria-describedby={descriptionId}
-            checked={settings[key]}
-            onCheckedChange={(checked) => void update({ [key]: checked })}
-          />
-        )}
-      </SettingRow>
+      <ProSettingRow
+        feature={feature}
+        label={label}
+        description={description}
+        onReset={changed ? () => void update({ [key]: DEFAULT_SETTINGS[key] }) : undefined}
+      >
+        {control}
+      </ProSettingRow>
     );
+  }
+
+  function toggleRow(key: BooleanSetting, label: string, description: string, feature?: Feature) {
+    return row(key, feature, label, description, ({ labelId, descriptionId }) => (
+      <Switch
+        aria-labelledby={labelId}
+        aria-describedby={descriptionId}
+        checked={settings[key]}
+        onCheckedChange={(checked) => void update({ [key]: checked })}
+      />
+    ));
   }
 
   function sliderRow(
@@ -76,30 +103,27 @@ export function SettingsScreen() {
     label: string,
     description: string,
     range: { min: number; max: number; step: number; unit: "percent" | "pixels" },
+    feature?: Feature,
   ) {
     const value = settings[key];
-    return (
-      <SettingRow label={label} description={description}>
-        {() => (
-          <>
-            <Slider
-              label={label}
-              className="w-40"
-              min={range.min}
-              max={range.max}
-              step={range.step}
-              value={value}
-              valueText={`${value} ${range.unit}`}
-              onValueChange={(next) => void update({ [key]: next })}
-            />
-            <span className="w-10 text-right text-muted text-xs tabular-nums">
-              {value}
-              {range.unit === "percent" ? "%" : " px"}
-            </span>
-          </>
-        )}
-      </SettingRow>
-    );
+    return row(key, feature, label, description, () => (
+      <>
+        <Slider
+          label={label}
+          className="w-40"
+          min={range.min}
+          max={range.max}
+          step={range.step}
+          value={value}
+          valueText={`${value} ${range.unit}`}
+          onValueChange={(next) => void update({ [key]: next })}
+        />
+        <span className="w-10 text-right text-muted text-xs tabular-nums">
+          {value}
+          {range.unit === "percent" ? "%" : " px"}
+        </span>
+      </>
+    ));
   }
 
   return (
@@ -169,12 +193,14 @@ export function SettingsScreen() {
             "adaptiveRefresh",
             "Slow down when nothing changes",
             "Lowers the refresh rate while a source stands still, and speeds up again at the first change.",
+            "performanceControls",
           )}
           {sliderRow(
             "resolutionScalePercent",
             "Capture resolution",
             "Lower values use less memory and graphics power.",
             { min: 25, max: 100, step: 25, unit: "percent" },
+            "performanceControls",
           )}
         </Rows>
       </Section>
@@ -185,12 +211,14 @@ export function SettingsScreen() {
             "snappingEnabled",
             "Snap while dragging",
             "Overlays line up with screen edges, corners and each other.",
+            "snapping",
           )}
           {sliderRow(
             "snapDistancePx",
             "Snap distance",
             "How close an overlay must come before it snaps.",
             { min: 1, max: 64, step: 1, unit: "pixels" },
+            "snapping",
           )}
         </Rows>
       </Section>
@@ -233,6 +261,7 @@ export function SettingsScreen() {
             "restoreLastLayout",
             "Restore the last layout",
             "Opens the saved layout you used last when the app starts.",
+            "layoutRestore",
           )}
           {toggleRow(
             "closeToTray",

@@ -15,6 +15,8 @@ use ulo_core::engine::fake::FakeBackend;
 use ulo_core::engine::{CaptureBackend, EventSink, UnavailableBackend};
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 
+use crate::licensing::testing::TestSeller;
+
 struct TestApp {
     // Kept alive for the test: dropping it tears the commands' state down.
     _app: App<MockRuntime>,
@@ -30,7 +32,22 @@ impl TestApp {
         Self::start_on(name, FakeBackend::with_sample_sources)
     }
 
+    /// The app with a Pro license, so that a test can reach everything.
     fn start_on<B: CaptureBackend + 'static>(
+        name: &str,
+        create_backend: impl FnOnce(EventSink) -> B,
+    ) -> Self {
+        let app = Self::start_free_on(name, create_backend);
+        app.ok("license_activate", json!({ "key": app.license_key() }));
+        app
+    }
+
+    /// The app as a new user has it, without a license.
+    fn start_free(name: &str) -> Self {
+        Self::start_free_on(name, FakeBackend::with_sample_sources)
+    }
+
+    fn start_free_on<B: CaptureBackend + 'static>(
         name: &str,
         create_backend: impl FnOnce(EventSink) -> B,
     ) -> Self {
@@ -38,18 +55,20 @@ impl TestApp {
             std::env::temp_dir().join(format!("ulo-ipc-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("create temp dir");
-        Self::start_in(directory, create_backend)
+        Self::start_in(directory, TestSeller::new(), create_backend)
     }
 
     /// The app on a data directory that may hold data from an earlier run.
+    /// It accepts the license keys of `seller`.
     fn start_in<B: CaptureBackend + 'static>(
         directory: std::path::PathBuf,
+        seller: TestSeller,
         create_backend: impl FnOnce(EventSink) -> B,
     ) -> Self {
         let app = crate::with_commands(mock_builder())
             .build(crate::context())
             .expect("build app");
-        crate::install(&app, Some(directory.join("app.db")), create_backend)
+        crate::install(&app, Some(directory.join("app.db")), create_backend, seller)
             .expect("install state");
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
@@ -73,8 +92,19 @@ impl TestApp {
         create_backend: impl FnOnce(EventSink) -> B,
     ) -> Self {
         let directory = std::mem::take(&mut self.directory);
+        let seller = self.seller();
         drop(self);
-        Self::start_in(directory, create_backend)
+        Self::start_in(directory, seller, create_backend)
+    }
+
+    /// A key this app accepts.
+    fn license_key(&self) -> String {
+        self.seller().key(0xABCD)
+    }
+
+    fn seller(&self) -> TestSeller {
+        use tauri::Manager;
+        self._app.state::<TestSeller>().inner().clone()
     }
 
     /// Calls a command the way `invoke(cmd, args)` does.
@@ -882,4 +912,322 @@ fn a_lost_overlay_is_reconnected_by_itself_or_by_the_user() {
     let target = candidates[0]["target"].clone();
     let back = app.ok("overlay_reconnect", json!({ "id": id, "target": target }));
     assert_eq!(back["state"], "live");
+}
+
+// Phase 9: licensing. Every feature the commands or the engine lock is tried
+// in the free version and in Pro.
+
+fn create_window(id: u32) -> Value {
+    json!({ "request": { "target": { "kind": "window", "id": id } } })
+}
+
+#[test]
+fn a_new_user_has_the_free_version_and_a_key_unlocks_pro() {
+    let app = TestApp::start_free("license-flow");
+    let free = json!({
+        "tier": "free",
+        "capabilities": { "maxOverlays": 1, "features": [] },
+        "license": null,
+        "storedKeyRejected": false,
+        "devicesPerLicense": 2,
+    });
+    assert_eq!(app.ok("license_status", json!({})), free);
+
+    for key in ["", "ULO1-NOT-A-KEY", "hello"] {
+        let error = app
+            .invoke("license_activate", json!({ "key": key }))
+            .expect_err("not a key");
+        assert_eq!(error["code"], "licenseInvalid");
+    }
+    let foreign = crate::licensing::testing::TestSeller::new().key(1);
+    let error = app
+        .invoke("license_activate", json!({ "key": foreign }))
+        .expect_err("signed by someone else");
+    assert_eq!(error["code"], "licenseInvalid");
+    assert_eq!(app.ok("license_status", json!({})), free);
+
+    let pro = app.ok("license_activate", json!({ "key": app.license_key() }));
+    assert_eq!(pro["tier"], "pro");
+    assert_eq!(pro["capabilities"]["maxOverlays"], Value::Null);
+    assert_eq!(
+        pro["license"],
+        json!({ "number": "0000-0000-0000-ABCD", "devices": 2, "issuedAt": 1_800_000_000 })
+    );
+    assert_eq!(app.ok("license_status", json!({})), pro);
+
+    // A wrong key does not take the license away.
+    app.invoke("license_activate", json!({ "key": foreign }))
+        .expect_err("signed by someone else");
+    assert_eq!(app.ok("license_status", json!({})), pro);
+
+    assert_eq!(app.ok("license_remove", json!({})), free);
+}
+
+#[test]
+fn the_stored_key_is_checked_again_at_every_start() {
+    use crate::licensing::Licensing;
+    use crate::licensing::testing::TestSeller;
+    use crate::overlays::{EngineHost, OverlayService};
+    use crate::shortcuts::testing::storage_hook;
+    use std::sync::{Arc, Mutex};
+    use ulo_storage::Storage;
+
+    let seller = TestSeller::new();
+    let storage = Arc::new(Mutex::new(Storage::open_in_memory().expect("open")));
+    let start = |verifier| {
+        let host: Arc<dyn OverlayService> = EngineHost::start(
+            FakeBackend::with_sample_sources,
+            &ulo_core::Settings::default(),
+            Box::new(|_| {}),
+        )
+        .expect("start host");
+        Licensing::start(verifier, storage_hook(storage.clone()), host)
+    };
+    start(seller.verifier())
+        .activate(&seller.key(7))
+        .expect("activate");
+    assert!(start(seller.verifier()).status().license.is_some());
+
+    // Someone else's app, or a key written into the database by hand.
+    let status = start(TestSeller::new().verifier()).status();
+    assert_eq!(status.tier, ulo_core::plan::Tier::Free);
+    assert!(status.stored_key_rejected);
+    // It is kept, for a version of the app that accepts it.
+    assert!(start(seller.verifier()).status().license.is_some());
+}
+
+#[test]
+fn the_free_version_has_one_overlay_and_the_preview_does_not_count() {
+    let app = TestApp::start_free("license-overlays");
+    let preview = |target: Value| json!({ "request": { "target": target, "preview": true } });
+    let monitor = json!({ "kind": "monitor", "id": 1 });
+
+    // Everything can be previewed, before and after the one overlay exists.
+    let first = app.ok("overlay_create", preview(monitor.clone()));
+    assert_eq!(first["preview"], true);
+    let overlay = app.ok("overlay_create", create_window(101));
+    assert_eq!(overlay["preview"], false);
+    let second = app.ok("overlay_create", preview(monitor));
+    let ids = |list: Value| -> Vec<Value> {
+        let list = list.as_array().expect("overlays");
+        list.iter().map(|info| info["id"].clone()).collect()
+    };
+    assert_eq!(
+        ids(app.ok("overlay_list", json!({}))),
+        [overlay["id"].clone(), second["id"].clone()],
+        "a new preview takes the place of the one before"
+    );
+
+    let error = app
+        .invoke("overlay_create", create_window(103))
+        .expect_err("a second overlay");
+    assert_eq!(error["code"], "needsPro");
+
+    // Hiding it does not make room, closing it does.
+    app.ok(
+        "overlay_update",
+        json!({ "id": overlay["id"], "patch": { "visible": false } }),
+    );
+    app.invoke("overlay_create", create_window(103))
+        .expect_err("still a second overlay");
+    app.ok("overlay_close", json!({ "id": overlay["id"] }));
+    app.ok("overlay_create", create_window(103));
+
+    app.ok("license_activate", json!({ "key": app.license_key() }));
+    app.ok("overlay_create", create_window(101));
+}
+
+#[test]
+fn the_free_version_refuses_what_belongs_to_pro_and_pro_allows_it() {
+    let app = TestApp::start_free("license-gates");
+    let id = app.ok("overlay_create", create_window(101))["id"].clone();
+    let update = |patch: Value| ("overlay_update", json!({ "id": id, "patch": patch }));
+    let setting = |patch: Value| ("settings_update", json!({ "patch": patch }));
+    let locked = [
+        update(json!({ "target": { "kind": "monitor", "id": 1 } })),
+        update(json!({ "target": { "kind": "window", "id": 101 },
+                       "style": { "cornerRadius": 8 } })),
+        update(json!({ "view": { "fit": "cover" } })),
+        update(json!({ "view": { "zoomPercent": 200 } })),
+        update(json!({ "aspectLocked": true })),
+        setting(json!({ "adaptiveRefresh": false })),
+        setting(json!({ "resolutionScalePercent": 50 })),
+        setting(json!({ "snappingEnabled": false })),
+        setting(json!({ "snapDistancePx": 30 })),
+        setting(json!({ "restoreLastLayout": true })),
+        (
+            "shortcut_set",
+            json!({ "action": "toggleAll", "accelerator": "F9" }),
+        ),
+        (
+            "shortcut_set",
+            json!({ "action": format!("overlay:{id}:toggle"), "accelerator": "F10" }),
+        ),
+    ];
+    let overlays = app.ok("overlay_list", json!({}));
+    let settings = app.ok("settings_get", json!({}));
+    let shortcuts = app.ok("shortcuts_list", json!({}));
+    for (command, args) in &locked {
+        let error = app.invoke(command, args.clone()).expect_err("part of Pro");
+        assert_eq!(error["code"], "needsPro", "{command} {args}");
+    }
+    assert_eq!(app.ok("overlay_list", json!({})), overlays);
+    assert_eq!(app.ok("settings_get", json!({})), settings);
+    assert_eq!(app.ok("shortcuts_list", json!({})), shortcuts);
+
+    app.ok("license_activate", json!({ "key": app.license_key() }));
+    for (command, args) in &locked {
+        app.ok(command, args.clone());
+    }
+}
+
+#[test]
+fn the_free_version_keeps_what_it_promises() {
+    let app = TestApp::start_free("license-free");
+    let region = json!({ "request": {
+        "target": { "kind": "monitor", "id": 1 },
+        "crop": { "x": 0, "y": 0, "width": 640, "height": 360 },
+        "clickThrough": true,
+    } });
+    let id = app.ok("overlay_create", region)["id"].clone();
+    for patch in [
+        json!({ "opacityPercent": 40 }),
+        json!({ "alwaysOnTop": false }),
+        json!({ "frozen": true }),
+        json!({ "refreshRate": "fps60" }),
+        json!({ "excludeFromCapture": true, "sensitive": true }),
+        json!({ "frame": { "x": 10, "y": 10, "width": 800, "height": 450 } }),
+    ] {
+        app.ok("overlay_update", json!({ "id": id, "patch": patch }));
+    }
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "closeToTray": false, "defaultOpacityPercent": 60 } }),
+    );
+    app.ok(
+        "shortcut_set",
+        json!({ "action": "emergency", "accelerator": "Ctrl+F12" }),
+    );
+    app.ok(
+        "shortcut_set",
+        json!({ "action": "toggleFreeze", "accelerator": null }),
+    );
+    app.ok("shortcut_reset", json!({ "action": "toggleFreeze" }));
+}
+
+#[test]
+fn removing_the_license_keeps_what_was_set_up_and_the_way_out() {
+    let app = TestApp::start("license-removed");
+    for target in [101, 103] {
+        app.ok(
+            "overlay_create",
+            json!({ "request": {
+                "target": { "kind": "window", "id": target },
+                "clickThrough": true,
+                "style": { "cornerRadius": 12 },
+                "view": { "zoomPercent": 300 },
+            } }),
+        );
+        app.next_announcement();
+    }
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "resolutionScalePercent": 50 } }),
+    );
+    app.ok("license_remove", json!({}));
+    assert_eq!(
+        app.ok("overlay_list", json!({})).as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        app.ok(
+            "settings_update",
+            json!({ "patch": { "closeToTray": false } })
+        )["resolutionScalePercent"],
+        50
+    );
+
+    app.ok("overlays_emergency_recover", json!({}));
+    let overlays = app.next_announcement();
+    for overlay in overlays.as_array().expect("overlays") {
+        assert_eq!(overlay["config"]["visible"], false);
+        assert_eq!(overlay["config"]["clickThrough"], false);
+        assert_eq!(overlay["config"]["style"]["cornerRadius"], 12);
+    }
+    assert_eq!(
+        app.ok("settings_reset", json!({}))["resolutionScalePercent"],
+        100
+    );
+}
+
+// Phases 8 and 9 together: layouts belong to Pro.
+
+#[test]
+fn layouts_are_saved_and_opened_in_pro_and_can_be_tidied_up_without_it() {
+    let app = TestApp::start_free("license-layouts");
+    let overlay = app.ok("overlay_create", create_window(101))["id"].clone();
+    let save = json!({ "name": "One", "overlays": [overlay] });
+    let error = app.invoke("layout_save", save.clone()).expect_err("free");
+    assert_eq!(error["code"], "needsPro");
+    assert_eq!(app.ok("layouts_list", json!({})), json!([]));
+
+    app.ok("license_activate", json!({ "key": app.license_key() }));
+    let one = app.ok("layout_save", save)["id"].clone();
+    app.ok("layout_restore", json!({ "id": one }));
+    let overlay = app.ok("overlay_list", json!({}))[0]["id"].clone();
+    let update = json!({ "id": one, "overlays": [overlay] });
+    app.ok("layout_update", update.clone());
+
+    app.ok("license_remove", json!({}));
+    let open = app.ok("overlay_list", json!({}));
+    for (command, args) in [
+        ("layout_update", update),
+        ("layout_restore", json!({ "id": one })),
+        ("layout_restore", json!({ "id": one, "keepOpen": true })),
+    ] {
+        let error = app.invoke(command, args).expect_err(command);
+        assert_eq!(error["code"], "needsPro", "{command}");
+    }
+    assert_eq!(app.ok("overlay_list", json!({})), open);
+    app.ok("layout_details", json!({ "id": one }));
+    app.ok("layout_rename", json!({ "id": one, "name": "Kept" }));
+    app.ok("layouts_reorder", json!({ "ids": [one] }));
+    app.ok("layout_delete", json!({ "id": one }));
+    assert_eq!(app.ok("layouts_list", json!({})), json!([]));
+}
+
+#[test]
+fn the_last_layout_does_not_open_by_itself_without_a_license() {
+    let app = TestApp::start("license-startup");
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "restoreLastLayout": true } }),
+    );
+    save_work(&app);
+    app.ok("license_remove", json!({}));
+    let app = app.restart(FakeBackend::with_sample_sources);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(app.ok("overlay_list", json!({})), json!([]));
+    // The choice is kept for the day the license is back.
+    assert_eq!(app.ok("settings_get", json!({}))["restoreLastLayout"], true);
+}
+
+#[test]
+fn the_capture_preview_is_no_part_of_a_layout() {
+    let app = TestApp::start("layout-preview");
+    let (ids, work) = save_work(&app);
+    let request = json!({ "request": {
+        "target": { "kind": "monitor", "id": 1 }, "preview": true,
+    } });
+    let preview = app.ok("overlay_create", request)["id"].clone();
+    let save = json!({ "name": "All", "overlays": [ids[0], preview] });
+    let error = app.invoke("layout_save", save).expect_err("a preview");
+    assert_eq!(error["code"], "invalidInput");
+
+    // It belongs to the capture screen, so a layout does not close it.
+    app.ok("layout_restore", json!({ "id": work["id"] }));
+    let open = app.ok("overlay_list", json!({}));
+    let open = open.as_array().expect("a list");
+    assert_eq!(open.len(), 3);
+    assert!(open.iter().any(|overlay| overlay["id"] == preview));
 }

@@ -1,9 +1,9 @@
 // End-to-end smoke test of the real desktop app on Windows.
 //
 // It starts the app's debug build, drives its window through the WebDriver
-// protocol and walks the main flow against the real capture engine: list the
-// sources, preview a monitor, create an overlay, freeze it, remove it, and
-// check that a setting survives a reload. Screenshots of each stage are
+// protocol and walks the main flow against the real capture engine: unlock Pro
+// with a license key, list the sources, preview a monitor, create an overlay,
+// freeze it, remove it, and check that a setting survives a reload. Screenshots of each stage are
 // written to the output folder.
 //
 // How the pieces fit:
@@ -24,6 +24,7 @@
 // macOS has no WebDriver for WKWebView, so its flows are covered by the
 // command tests in src-tauri/src/ipc_tests.rs.
 import { execFileSync, spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import {
   createReadStream,
   existsSync,
@@ -36,6 +37,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import process from "node:process";
+import { issueLicenseKey, publicKeyText } from "./license-keys.mjs";
 
 const FRONTEND_PORT = 1420;
 const DRIVER_PORT = 4445;
@@ -72,6 +74,13 @@ const DRIVER_URL = `http://127.0.0.1:${DRIVER_PORT}`;
 const STEP_TIMEOUT_MS = 20_000;
 /** What WebDriver calls the id of an element in its answers. */
 const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
+
+/**
+ * The license this run uses, signed with a key pair made just now. A debug
+ * build takes the public half from its environment; a release build does not.
+ */
+const seller = generateKeyPairSync("ed25519");
+const licenseKey = issueLicenseKey({ privateKey: seller.privateKey }).key;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -303,6 +312,10 @@ function find(xpath) {
   });
 }
 
+async function type(xpath, value) {
+  await inSession("POST", `/element/${await find(xpath)}/value`, { text: value });
+}
+
 async function click(xpath) {
   const id = await find(xpath);
   // The element can be replaced between finding and clicking: find it again then.
@@ -347,14 +360,29 @@ function desktopShot(name) {
 async function run() {
   log("the app starts on Home and has talked to the native side");
   await find(heading("Home"));
-  await find("//nav//p[starts-with(normalize-space(), 'Version ')]");
+  await find("//p[starts-with(normalize-space(), 'Version ')]");
   await find(`//*[${text("No overlays yet")}]`);
   await windowShot("1-home");
+
+  log("the free version says that a whole monitor is part of Pro");
+  const wholeMonitor = `//*[@role='radiogroup' and @aria-label='What to capture']//*[${text("Monitor")}]`;
+  await click(navLink("New capture"));
+  await find(heading("New capture"));
+  await click(wholeMonitor);
+  await find("//*[@role='status'][contains(., 'whole monitor is part of Pro')]");
+
+  log("a license key unlocks Pro, checked by the native side");
+  await click("//a[starts-with(normalize-space(), 'License')]");
+  await find(heading("License"));
+  await type("//main//textarea", licenseKey);
+  await click(button("Unlock Pro"));
+  await find("//main//header//p[starts-with(normalize-space(), 'You have Pro')]");
+  await windowShot("1-license");
 
   log("the capture screen lists the real monitors");
   await click(navLink("New capture"));
   await find(heading("New capture"));
-  await click(`//*[@role='radiogroup' and @aria-label='What to capture']//*[${text("Monitor")}]`);
+  await click(wholeMonitor);
   const monitors = "//*[@role='radiogroup'][not(@aria-label)]//button[@role='radio']";
   await click(`(${monitors})[1]`);
 
@@ -446,7 +474,11 @@ async function run() {
 async function startApp() {
   const app = spawn(appPath, [], {
     stdio: ["ignore", "inherit", "inherit"],
-    env: { ...process.env, RUST_BACKTRACE: "1" },
+    env: {
+      ...process.env,
+      RUST_BACKTRACE: "1",
+      ULO_LICENSE_PUBLIC_KEY: publicKeyText(seller.publicKey),
+    },
   });
   let ended = "";
   app.on("error", (error) => {
