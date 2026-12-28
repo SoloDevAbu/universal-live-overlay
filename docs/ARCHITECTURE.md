@@ -41,7 +41,7 @@ costs one swap chain rather than a browser process.
   frontend to match on. `message` is for people and never contains window titles or screen content.
 - Commands: `app_info`; `storage_status`, `storage_acknowledge_recovery`; `settings_get`,
   `settings_update`, `settings_reset`; `capture_status`, `capture_request_permission`,
-  `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`.
+  `input_request_permission`, `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`.
 - Events: `overlays:changed` carries every overlay after any of them changed.
 
 ## Frontend
@@ -391,6 +391,51 @@ and carried out by each backend.
   taskbar, menu bar and Dock leave free, without reading the list of windows, so it works
   without the capture permission. `Engine::bring_on_screen` moves an overlay of which less
   than 48 pixels lie in a free area into the free area of the nearest monitor.
+
+## Interactive mode (Phase 10)
+
+Off until the user turns it on for one overlay. From then on what the pointer does on the picture
+is done to the source: clicks of three buttons, double clicks, drags, scrolling and hovering.
+The keyboard is not forwarded, no window is brought to the front, and the user's own pointer
+stays where it is.
+
+```text
+ overlay window ─► Interaction + SourceMap ─► Forwarder ─► "ulo-input" thread ─► InputInjector
+ (pointer event)   (whose is it, which pixel)  (queue)                            WindowInput (Windows)
+                                                                                 EventInput (macOS)
+ engine ◄─ BackendEvent::InputOutcome { refused } ◄──────────┘
+```
+
+- **State, not configuration.** `interactive` is in `OverlayInfo` and `OverlayPatch`, not in
+  `OverlayConfig`, so no layout can bring it back: the user has to say it again. It ends with
+  another source, a lost source, click-through and emergency recovery. It is held back while the
+  overlay is frozen or hidden, because the user cannot see what a click would hit.
+- **Which pixel.** `ulo_core::forward::SourceMap` turns an overlay pixel into a source pixel
+  with the same `view::layout` the picture is drawn with, through crop, fit, zoom and pan.
+  Border, bars and round corners hit nothing. Property tests hold this against the drawing.
+- **Whose press.** The resize band, the floating controls and everything while Alt (Option) is
+  held stay with the overlay; the gaps between the controls move it. `Interaction` sees to it
+  that every press a source is told of gets exactly one release, whatever happens to the overlay
+  in between, and that a drag goes on beside the overlay.
+- **Never in the way.** Injection runs on a thread of its own, which starts with the first input.
+  Moves are at most one in 8 ms and replace each other in the queue; an app that hangs delays
+  no overlay. Nothing runs while no overlay is interactive.
+- **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
+  with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
+  names no window.
+- **Windows** posts window messages to the deepest child window at the point, found the way the
+  system finds it. `SendInput` is not used: it moves the user's own pointer. Refused:
+  windows of elevated programs (the system blocks them), windows protected from capture,
+  disabled and hung windows, minimized ones, title bars and frames, this app's own windows, and
+  store apps, which ignore posted messages.
+- **macOS** posts `CGEvent`s to the process that owns the window (`CGEventPostToPid`), with the
+  window's number in the event. That needs the Accessibility permission, which the app asks for
+  only after the user turned the mode on and read why. Refused: windows that hide their content
+  from other apps, password and permission prompts, windows that are not on the screen, the menu
+  bar and the Dock. A drag keeps the place of the window it began with, so an app that moves its
+  window along cannot run away from the pointer.
+- **Only public interfaces.** An app that takes input only from the real mouse, or only while it
+  is in front, is told apart where that is possible and otherwise simply does not react.
 
 ## Windows decisions (Phase 1W)
 

@@ -4,6 +4,7 @@ import { isCommandError } from "@/ipc/commands";
 /** What to tell the user for each kind of failure. Never contains a window title. */
 const TEXT: Record<ErrorCode, string | undefined> = {
   permissionDenied: "The app is not allowed to capture the screen yet.",
+  inputPermissionDenied: "The app is not allowed to pass clicks on to other apps yet.",
   sourceUnavailable: "That window or display is no longer there.",
   sourceRefused: "The system does not allow this window or display to be captured.",
   unsupported: "Screen capture is not available on this system.",

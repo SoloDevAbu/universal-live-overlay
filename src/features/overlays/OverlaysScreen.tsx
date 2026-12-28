@@ -20,6 +20,7 @@ import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
 import { OVERLAY_NAME_MAX_LENGTH, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
+import { InteractiveSetting } from "./InteractiveSetting";
 import {
   lostReasonText,
   OverlayStateBadge,
@@ -299,6 +300,7 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
             />
           )}
         </SettingRow>
+        <InteractiveSetting overlay={overlay} change={change} />
         <SettingRow label="Refresh rate" description="Lower rates use less power.">
           {({ labelId }) => (
             <Select

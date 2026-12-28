@@ -100,6 +100,8 @@ export function makeOverlayInfo(
     },
     state: "live",
     frozen: false,
+    interactive: false,
+    inputRefused: null,
     sourceSize: { width: 1280, height: 720 },
     lostReason: null,
     hiddenByPrivacyMode: false,
