@@ -1065,13 +1065,13 @@ impl<B: CaptureBackend> Engine<B> {
         if shared.tuning == tuning {
             return;
         }
-        // A capture that goes on for a hidden overlay is only waste, but
-        // nothing may ask for this again for a long time: it gets a second try.
-        let mut tune = || {
-            catch_unwind(AssertUnwindSafe(|| shared.session.tune(&tuning)))
-                .unwrap_or_else(|_| Err(BackendError::Failed("the session panicked".into())))
-        };
-        match tune().or_else(|_| tune()) {
+        // A panic must not end what the overlays still need done. Unlike a
+        // refusal it says nothing about the session, so it is asked again.
+        let mut tune = || catch_unwind(AssertUnwindSafe(|| shared.session.tune(&tuning)));
+        let tuned = tune()
+            .or_else(|_| tune())
+            .unwrap_or_else(|_| Err(BackendError::Failed("the session panicked".into())));
+        match tuned {
             Ok(()) => shared.tuning = tuning,
             // Not recorded, so the next change tries again.
             Err(error) => tracing::warn!(%error, "could not retune a capture session"),
