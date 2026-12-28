@@ -65,7 +65,7 @@ copy the report from the step's log (see `crates/ulo-bench/baselines/README.md`)
 
 `scripts/e2e-smoke.mjs` starts the real app on the Windows runner and walks the main flow
 against the real capture engine: list the sources, preview a monitor, create an overlay,
-freeze, hide and remove it, and check that a setting survives a reload. It runs as steps of
+freeze and hide it, save it in a layout, remove it and restore the layout, and check that a setting survives a reload. It runs as steps of
 the Windows desktop leg, so the app is not compiled a second time, and costs about a minute.
 
 - The script speaks the WebDriver protocol to Microsoft Edge WebDriver directly. On Windows
