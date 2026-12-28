@@ -17,8 +17,6 @@ on:
           # The checkout as it is. Stops when it is not ready for customers.
           - release
         default: test
-  push:
-    branches: ['claude/project-thread-25he9k']
   pull_request:
     paths:
       - '.github/workflows/installers.yml'
