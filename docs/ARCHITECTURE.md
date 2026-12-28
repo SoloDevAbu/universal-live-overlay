@@ -374,9 +374,9 @@ and carried out by each backend.
 - **Freeze keeps a frame.** A frozen overlay must be able to draw its picture again when its
   size or look changes. Windows takes one more frame when the overlay freezes, draws it and
   copies it, because the capture has only two buffers and a frame held back halves its rate.
-  The copy is dropped when the overlay leaves its source. A source that stands still sends
-  no frame to take (seen on CI: six requests, none answered), so after 300 ms the overlay
-  stops waiting and stays on the picture it shows, without a copy. A later change of its size
+  The copy is dropped when the overlay leaves its source. A source that stands still may
+  need a new capture to send that frame (see "No demand, no work"). If none came after
+  300 ms the overlay stops waiting and stays on the picture it shows, without a copy. A later change of its size
   or look is then not drawn until it runs again: a frame taken later could be newer than the
   freeze. macOS keeps a reference to the
   newest frame at the moment the overlay stops, for at most two frozen overlays per source,
@@ -503,7 +503,12 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   full after two and the system then copies nothing. When demand returns, or an overlay is
   shown, unfrozen, resized, recropped or newly connected while the source stands still, the
   frame pool is given new buffers. That makes Windows deliver the source as it is now
-  without restarting the capture session, which would cost a system handle each time.
+  without restarting the capture session, which would cost a system handle each time. A
+  source that stands still does not always answer that when the pool was already empty (seen
+  on CI). If nothing came after 60 ms, the capture alone is started anew, because a new one
+  always begins with a frame; the engine's session stays the same. That happens at most once
+  a second for one source, unless an overlay has nothing to show without it, and not for a
+  minimized window. `BackendStats::captures_restarted` counts it.
 - **Pacing keeps the last frame.** A frame that arrives before an overlay's next frame is due
   is held and drawn when it is due, unless a newer one replaces it. Dropping it would leave
   an overlay showing the frame before last after its source stops changing. Where the system

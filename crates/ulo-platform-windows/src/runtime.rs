@@ -43,7 +43,7 @@ use ulo_core::{Point, Rect, RefreshRate, Size};
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::UI::WindowsAndMessaging::{
-    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
+    IsIconic, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
 };
 use windows::core::h;
 
@@ -81,9 +81,18 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(50);
 /// How long to wait before asking again after the source could not be made
 /// to deliver a current frame.
 const FRESH_FRAME_RETRY: Duration = Duration::from_secs(1);
+/// How long a source that was asked for a current frame gets to deliver it.
+/// One that stands still sometimes sends nothing, and then only a new
+/// capture of it brings its picture.
+const FRESH_FRAME_ANSWER: Duration = Duration::from_millis(60);
+/// How long after a capture was started anew it is not started again, unless
+/// an overlay has nothing to show without. Windows keeps a small handle for
+/// every capture ever started, and an overlay that is resized by hand is
+/// owed a picture many times a second.
+const RESTART_PAUSE: Duration = Duration::from_secs(1);
 
 /// How long an overlay that was just frozen waits for the frame it stops
-/// on. A source that stands still sends none, however it is asked.
+/// on. A source that stands still may only send one to a new capture.
 const FREEZE_FRAME_WAIT: Duration = Duration::from_millis(300);
 /// How much longer it waits when that frame is here but not drawn yet.
 const FREEZE_FRAME_GRACE: Duration = Duration::from_millis(100);
@@ -227,6 +236,9 @@ pub struct BackendStats {
     /// Times a source was asked for a current frame because an overlay
     /// was owed one and none came.
     pub fresh_frames_asked: u64,
+    /// Times a capture was started anew because its source did not answer
+    /// that. Each costs a small system handle, like a session started.
+    pub captures_restarted: u64,
     /// Frames of a monitor not handed on, because all that changed in them
     /// was an overlay showing its own last frame.
     pub frames_ignored: u64,
@@ -388,12 +400,18 @@ struct SessionState {
     /// Dropped as soon as the session has ended.
     capture: Option<WgcSession>,
     target: SourceTarget,
+    options: CaptureOptions,
     monitor: bool,
     demand: Option<RefreshRate>,
     source_size: Size,
     ended: Arc<AtomicU8>,
     /// When to make the source deliver a current frame, unless one arrived.
     fresh_due: Option<Duration>,
+    /// It was asked already, and `fresh_due` is when to stop waiting for its
+    /// answer and to start the capture anew.
+    fresh_asked: bool,
+    /// When the capture was last started anew for want of an answer.
+    restarted_at: Option<Duration>,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
     /// For a monitor: where its top left corner is on the desktop.
@@ -663,6 +681,7 @@ impl Runtime {
                     changed.as_deref().and_then(|c| c.first().copied());
             }
             session.fresh_due = None;
+            session.fresh_asked = false;
             let size = Size::new(frame.content_size.width, frame.content_size.height);
             if size != session.source_size {
                 session.source_size = size;
@@ -719,6 +738,7 @@ impl Runtime {
     /// Makes sources deliver a current frame where one is owed and none came.
     fn renew_stale_sources(&mut self, now: Duration) {
         let mut lost = false;
+        let mut unanswered = Vec::new();
         let Self {
             sessions,
             surfaces,
@@ -730,10 +750,23 @@ impl Runtime {
                 continue;
             }
             session.fresh_due = None;
+            let asked = std::mem::take(&mut session.fresh_asked);
             let Some(capture) = session.capture.as_mut() else {
                 continue;
             };
-            if session.demand.is_none() && !has_blank(surfaces, *id) {
+            let blank = has_blank(surfaces, *id);
+            if session.demand.is_none() && !blank {
+                continue;
+            }
+            if asked {
+                let again = session.restarted_at.map(|at| at + RESTART_PAUSE);
+                match again.filter(|&again| again > now && !blank) {
+                    Some(again) => {
+                        session.fresh_due = Some(again);
+                        session.fresh_asked = true;
+                    }
+                    None => unanswered.push(*id),
+                }
                 continue;
             }
             match capture.request_fresh_frame() {
@@ -742,6 +775,8 @@ impl Runtime {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
+                    session.fresh_due = Some(now + FRESH_FRAME_ANSWER);
+                    session.fresh_asked = true;
                     forget_textures(surfaces, *id);
                 }
                 Err(PlatformError::DeviceLost) => {
@@ -758,9 +793,57 @@ impl Runtime {
                 }
             }
         }
+        for id in unanswered {
+            lost = lost || !self.restart_capture(id, now);
+        }
         if lost {
             self.device_lost();
         }
+    }
+
+    /// Starts the capture of a session anew, because its source stands still
+    /// and did not send its picture when asked: a new capture always begins
+    /// with one. The session stays the same for the engine. When the system
+    /// refuses, the old capture stays. Returns `false` when the graphics
+    /// device is gone.
+    fn restart_capture(&mut self, id: SessionId, now: Duration) -> bool {
+        let Some(session) = self.sessions.get(&id) else {
+            return true;
+        };
+        // A minimized window has no picture to send. It sends one by itself
+        // when it is shown again.
+        if session.capture.is_none() || is_minimized(session.target) {
+            return true;
+        }
+        let (target, options) = (capture_target(session.target), session.options);
+        let Some(gpu) = self.gpu.as_ref() else {
+            return true;
+        };
+        let started = WgcSession::start_waking(gpu, target, options, Arc::clone(&self.frame_wake));
+        let capture = match started {
+            Ok(capture) => capture,
+            Err(PlatformError::DeviceLost) => return false,
+            Err(error) => {
+                tracing::debug!(%error, "a capture could not be started anew");
+                return true;
+            }
+        };
+        self.stats.captures_restarted += 1;
+        // Frames of the old capture go before it does. What the new one
+        // sends takes their place.
+        for state in self.surfaces.values_mut() {
+            if state.session == Some(id) && state.pending.as_ref().is_some_and(|p| !p.replay) {
+                state.pending = None;
+            }
+        }
+        forget_textures(&mut self.surfaces, id);
+        if let Some(session) = self.sessions.get_mut(&id) {
+            capture.set_min_update_interval(update_interval(session.demand));
+            session.capture = Some(capture);
+            session.accept_all_until = now + ACCEPT_ALL_FOR;
+            session.restarted_at = Some(now);
+        }
+        true
     }
 
     /// Draws every held frame whose overlay is due and whose swap chain is
@@ -922,14 +1005,8 @@ impl Runtime {
         // Whether the source exists is asked first, so that a failure to
         // capture one that does can be told apart: the system refused it.
         self.source_info(key.target)?;
-        let (target, monitor) = match key.target {
-            SourceTarget::Monitor { id } => {
-                (CaptureTarget::Monitor(sources::monitor_handle(id)), true)
-            }
-            SourceTarget::Window { id } => {
-                (CaptureTarget::Window(sources::window_handle(id)), false)
-            }
-        };
+        let target = capture_target(key.target);
+        let monitor = matches!(key.target, SourceTarget::Monitor { .. });
         // Before the capture can see a single frame.
         if monitor {
             self.monitor_sessions += 1;
@@ -982,11 +1059,14 @@ impl Runtime {
             SessionState {
                 capture: Some(capture),
                 target: key.target,
+                options,
                 monitor,
                 demand: tuning.demand,
                 source_size: size,
                 ended: Arc::clone(&ended),
                 fresh_due: None,
+                fresh_asked: false,
+                restarted_at: None,
                 renew_failing: false,
                 origin,
                 accept_all_until,
@@ -1029,7 +1109,8 @@ impl Runtime {
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
-                    session.fresh_due = None;
+                    session.fresh_due = Some(now + FRESH_FRAME_ANSWER);
+                    session.fresh_asked = true;
                     session.renew_failing = false;
                     session.stale = false;
                     forget_textures(&mut self.surfaces, id);
@@ -1041,6 +1122,7 @@ impl Runtime {
                 Err(error) => {
                     // The old frames are held back and the loop asks again.
                     session.stale = true;
+                    session.fresh_asked = false;
                     session.fresh_due = Some(now + FRESH_FRAME_RETRY);
                     return Err(backend_error(error));
                 }
@@ -2252,6 +2334,23 @@ fn forget_textures(surfaces: &mut BTreeMap<u32, SurfaceState>, session: SessionI
         {
             swap.forget_source_textures();
         }
+    }
+}
+
+/// What the system is asked to capture for a source.
+fn capture_target(target: SourceTarget) -> CaptureTarget {
+    match target {
+        SourceTarget::Monitor { id } => CaptureTarget::Monitor(sources::monitor_handle(id)),
+        SourceTarget::Window { id } => CaptureTarget::Window(sources::window_handle(id)),
+    }
+}
+
+/// Whether a source is a window that is minimized now.
+fn is_minimized(target: SourceTarget) -> bool {
+    match target {
+        SourceTarget::Monitor { .. } => false,
+        // SAFETY: a plain call that takes any handle value.
+        SourceTarget::Window { id } => unsafe { IsIconic(sources::window_handle(id)) }.as_bool(),
     }
 }
 
