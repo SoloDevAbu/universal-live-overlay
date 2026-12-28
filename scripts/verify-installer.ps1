@@ -139,6 +139,7 @@ try {
   RunInstaller '/S'
   Assert (Test-Path $program) 'the program is installed for this user'
   Assert (Test-Path $startMenu) 'the Start menu has an entry'
+  Assert (Test-Path (Join-Path (Split-Path $program) 'THIRD_PARTY_NOTICES.txt')) 'the licenses of the libraries are there'
   $entry = Get-ItemProperty $uninstallKey
   Assert ($entry.Publisher -eq $config.bundle.publisher) "Windows lists it with its publisher ($($entry.Publisher))"
   Write-Host "  version $($entry.DisplayVersion), $([math]::Round((Get-Item $Setup).Length / 1MB, 1)) MB installer, $([math]::Round((Get-Item $program).Length / 1MB, 1)) MB program"

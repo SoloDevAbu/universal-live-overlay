@@ -24,6 +24,7 @@ on:
       - '.github/workflows/installers.yml'
       - 'scripts/release.mjs'
       - 'scripts/verify-installer.*'
+      - 'budgets.json'
       - 'src-tauri/tauri.conf.json'
       - 'src-tauri/build.rs'
       - 'src-tauri/icons/**'
@@ -86,6 +87,9 @@ jobs:
           cp target/release/bundle/nsis/*-setup.exe target/release/bundle/dmg/*.dmg installers/ 2> /dev/null || true
           ls -l installers
           [ "$(ls installers/*-setup.exe installers/*.dmg 2> /dev/null | wc -l)" -eq 1 ]
+      - name: Check its size against the budget
+        shell: bash
+        run: node scripts/check-budgets.mjs installer installers/*
       # Before the check, so that a faulty installer can be looked at. Anyone can
       # download these files, so there must be no license key among them.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -258,4 +258,15 @@ describe("Settings", () => {
     await user.click(screen.getByRole("button", { name: "Open folder" }));
     expect(await screen.findByText("It could not be opened.")).toBeInTheDocument();
   });
+
+  it("shows the licenses of the software in the app, and says so when that fails", async () => {
+    const backend = mockBackend();
+    const { user } = renderApp("/settings");
+    await user.click(screen.getByRole("button", { name: "Show licenses" }));
+    expect(backend.callsOf("licenses_open")).toHaveLength(1);
+
+    backend.failNext("licenses_open", { code: "internal", message: "There is no such file." });
+    await user.click(screen.getByRole("button", { name: "Show licenses" }));
+    expect(await screen.findByText("There is no such file.")).toBeInTheDocument();
+  });
 });

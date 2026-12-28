@@ -19,8 +19,10 @@ use ulo_core::engine::{
     UnavailableBackend,
 };
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
+use ulo_storage::Fact;
 
 use crate::licensing::testing::TestSeller;
+use crate::state::AppState;
 use crate::updates::testing::FakeUpdates;
 
 /// What the app asked of the system around it.
@@ -945,6 +947,48 @@ fn the_last_layout_opens_with_the_app_when_the_user_wants_it() {
 }
 
 #[test]
+fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
+    let app = TestApp::start("layout-crash");
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "restoreLastLayout": true } }),
+    );
+    save_work(&app);
+    let opening = |app: &TestApp| {
+        let state = app._app.state::<AppState>();
+        let storage = state.storage();
+        storage.facts().get(Fact::OpeningLastLayout).expect("read")
+    };
+    let open = |app: &TestApp| {
+        let open = app.ok("overlay_list", json!({}));
+        open.as_array().map_or(0, Vec::len)
+    };
+
+    // The start before this one ended while the layout was being opened.
+    app._app
+        .state::<AppState>()
+        .storage()
+        .facts()
+        .set(Fact::OpeningLastLayout, "1")
+        .expect("set");
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert_eq!(opening(&app), None);
+    assert_eq!(app.ok("layouts_left_closed", json!({})), true);
+    assert_eq!(app.ok("layouts_left_closed", json!({})), false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(open(&app), 0);
+
+    // Once is enough: the user may have closed what caused it. A start that
+    // goes well leaves nothing behind.
+    let app = app.restart(FakeBackend::with_sample_sources);
+    wait_until("the layout was not opened", || open(&app) == 2);
+    wait_until("the start still counts as failed", || {
+        opening(&app).is_none()
+    });
+    assert_eq!(app.ok("layouts_left_closed", json!({})), false);
+}
+
+#[test]
 fn a_lost_overlay_is_reconnected_by_itself_or_by_the_user() {
     let mut fake = None;
     let app = TestApp::start_on("reconnect", |events| {
@@ -1507,11 +1551,17 @@ fn the_log_folder_and_the_permission_page_are_opened_by_the_system() {
         assert!(outside.calls().opened.is_empty());
     }
 
+    app.ok("licenses_open", json!({}));
+    let file = outside.calls().opened.pop().expect("opened");
+    assert!(std::path::Path::new(&file).ends_with("THIRD_PARTY_NOTICES.txt"));
+
     outside.calls().refuse_to_open = true;
-    let error = app
-        .invoke("logs_open", json!({}))
-        .expect_err("the system refused");
-    assert_eq!(error["code"], "internal");
+    for command in ["logs_open", "licenses_open"] {
+        let error = app
+            .invoke(command, json!({}))
+            .expect_err("the system refused");
+        assert_eq!(error["code"], "internal", "{command}");
+    }
 }
 
 /// A Mac on which the user has said no: everything that needs the

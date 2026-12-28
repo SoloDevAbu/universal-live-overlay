@@ -83,6 +83,8 @@ ok "the app is sealed"
 others=$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -v -e '^/System/Library/' -e '^/usr/lib/' || true)
 [ -z "$others" ] || fail "the app needs only what macOS has, and not $others"
 ok "it needs only libraries that macOS has"
+[ -s "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt" ] || fail "the licenses of the libraries are there"
+ok "the licenses of the libraries are there"
 
 step "first start"
 before=$(starts)

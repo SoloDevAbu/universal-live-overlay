@@ -3,19 +3,26 @@
 //! ```text
 //! ulo-bench run [--check] [--update] [--out FILE] [--baseline FILE]
 //! ulo-bench compare BASELINE REPORT
+//! ulo-bench soak [--seconds N]
 //! ```
 //!
 //! `run` performs this platform's scenarios and prints the report as JSON.
 //! `--check` then compares it with the committed baseline and exits with a
 //! failure on a regression. When something is worse, the whole run is
 //! repeated up to twice in a process of its own, because hosted machines
-//! stall now and then: a scenario that is worse every time is a regression. `--update` records the run as the new baseline.
+//! stall now and then: a scenario that is worse every time is a regression.
+//! `--update` records the run as the new baseline.
+//!
+//! `soak` opens, changes and closes overlays at random and fails when the
+//! process holds more and more (see `ulo_bench::soak`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ulo_bench::baseline::{Finding, compare, failing_every_time, has_failure, record};
 use ulo_bench::report::Report;
+use ulo_bench::soak::Outcome;
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
@@ -29,12 +36,19 @@ mod platform;
 /// so there is nothing to measure.
 #[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
+    use std::time::Duration;
+
     use ulo_bench::report::Report;
+    use ulo_bench::soak::Outcome;
 
     pub const PLATFORM: &str = "unsupported";
 
     pub fn run() -> Result<Report, String> {
         Ok(Report::new(PLATFORM, "none"))
+    }
+
+    pub fn soak(_time: Duration) -> Result<Outcome, String> {
+        Err("there is no capture on this system to soak".to_owned())
     }
 }
 
@@ -46,7 +60,7 @@ struct RunArgs {
     baseline: Option<PathBuf>,
 }
 
-const USAGE: &str = "usage: ulo-bench run [--check] [--update] [--out FILE] [--baseline FILE]\n       ulo-bench compare BASELINE REPORT";
+const USAGE: &str = "usage: ulo-bench run [--check] [--update] [--out FILE] [--baseline FILE]\n       ulo-bench compare BASELINE REPORT\n       ulo-bench soak [--seconds N]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -57,6 +71,11 @@ fn main() -> ExitCode {
                 .and_then(|b| Ok((b, read_report(Path::new(report))?)))
                 .map(|(b, r)| check(&b, &r))
         }
+        Some((command, [])) if command == "soak" => soak(SOAK_TIME),
+        Some((command, [option, seconds])) if command == "soak" && option == "--seconds" => seconds
+            .parse()
+            .map_err(|_| USAGE.to_owned())
+            .and_then(|seconds| soak(Duration::from_secs(seconds))),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -67,6 +86,35 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Long enough for a leak of one thing per overlay to stand out.
+const SOAK_TIME: Duration = Duration::from_secs(40);
+
+/// Returns whether nothing grew and nothing failed.
+fn soak(time: Duration) -> Result<bool, String> {
+    let Outcome {
+        rounds,
+        overlays_opened,
+        changes,
+        slowest_call,
+        gauges,
+        problems,
+    } = platform::soak(time)?;
+    eprintln!(
+        "{rounds} rounds, {overlays_opened} overlays opened, {changes} changes, \
+         slowest engine call {} ms",
+        slowest_call.as_millis()
+    );
+    for (name, start, end, may_grow) in gauges {
+        eprintln!("{name}: {start:.1} at the start, {end:.1} at the end (may grow by {may_grow})");
+    }
+    for problem in &problems {
+        eprintln!("PROBLEM  {problem}");
+    }
+    let passed = problems.is_empty();
+    eprintln!("soak test {}", if passed { "passed" } else { "FAILED" });
+    Ok(passed)
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {

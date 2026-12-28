@@ -7,6 +7,10 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      soak-seconds:
+        description: How long the soak test runs, in seconds (at most 2400)
+        default: '40'
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -49,6 +53,7 @@ jobs:
               - 'src/**'
               - 'scripts/**'
               - 'index.html'
+              - 'budgets.json'
               - 'package.json'
               - 'pnpm-lock.yaml'
               - 'tsconfig.json'
@@ -76,6 +81,8 @@ jobs:
               - 'vite.config.ts'
               - 'scripts/e2e-smoke.mjs'
               - 'scripts/license-keys.mjs'
+              - 'scripts/third-party-notices.mjs'
+              - 'budgets.json'
       # Rust changes need both systems. A change to the interface alone needs
       # only the Windows leg, for the end-to-end test.
       - name: Choose the desktop systems
@@ -110,6 +117,7 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      - run: node scripts/check-budgets.mjs interface dist
       - run: pnpm check:licenses
 
   rust-lint:
@@ -136,7 +144,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.desktop-matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.soak-seconds && 60 || 30 }}
     # When only the interface changed, the Rust steps have nothing new to
     # check and only the end-to-end test runs. (No job-level variable for
     # this: rust-cache hashes every RUST_* and CARGO_* variable into its key.)
@@ -171,6 +179,14 @@ jobs:
         run: |
           cargo build --workspace --bin ulo-bench --locked
           target/debug/ulo-bench run --check
+      # Opens, changes and closes overlays at random and fails when the process
+      # holds more and more. Run by hand it can last much longer.
+      - name: Soak test
+        if: needs.changes.outputs.desktop == 'true'
+        shell: bash
+        env:
+          SECONDS_TO_RUN: ${{ inputs.soak-seconds || '40' }}
+        run: target/debug/ulo-bench soak --seconds "$SECONDS_TO_RUN"
       - name: Check that the TypeScript bindings match the Rust types
         if: needs.changes.outputs.desktop == 'true'
         shell: bash
@@ -193,6 +209,10 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec vite build --outDir e2e-dist
+      # Here because the crates of this system are already downloaded.
+      - name: Check the third-party notices
+        if: runner.os == 'Windows'
+        run: node scripts/third-party-notices.mjs --check
       # Same feature resolution as the steps above, so only the app is linked.
       # The test build opens the webview's debugging port for the driver.
       - name: Build the app for the end-to-end test

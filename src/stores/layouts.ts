@@ -17,6 +17,7 @@ import {
   restoreLayout,
   saveLayout,
   updateLayout,
+  wereLayoutsLeftClosed,
 } from "@/ipc/commands";
 import { onIpcEvent } from "@/ipc/events";
 import { describeError, errorCode } from "@/lib/errors";
@@ -105,6 +106,19 @@ export const useLayoutsStore = create<LayoutsStore>()((set, get) => {
           if (heardEvent) return;
           set({ unreadable: true });
           showToast({ tone: "error", title: "The saved layouts could not be read" });
+        },
+      );
+      wereLayoutsLeftClosed().then(
+        (leftClosed) => {
+          if (!leftClosed) return;
+          showToast({
+            title: "Your last layout was left closed",
+            description:
+              "The app ended unexpectedly while opening it the last time. You can open it under Saved layouts.",
+          });
+        },
+        () => {
+          // Outside the desktop app there is nobody to ask.
         },
       );
       return () => {

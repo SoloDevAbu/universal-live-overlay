@@ -3,7 +3,9 @@
 //! service, and the documents to the database. Which window belongs to a
 //! saved overlay is decided in `ulo_core::engine`, not here.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ulo_core::engine::OverlayId;
 use ulo_core::ipc::{CommandError, ErrorCode};
@@ -11,7 +13,7 @@ use ulo_core::layout::{
     LayoutDetails, LayoutInfo, LayoutItemInfo, LayoutRestoreResult, SavedOverlay,
 };
 use ulo_core::shortcuts::{Accelerator, ShortcutAction};
-use ulo_storage::{Layout, LayoutSummary, MAX_LAYOUT_NAME_CHARS, Storage, StorageError};
+use ulo_storage::{Fact, Layout, LayoutSummary, MAX_LAYOUT_NAME_CHARS, Storage, StorageError};
 
 use crate::overlays::OverlayService;
 use crate::shortcuts::{ShortcutService, WithStorage};
@@ -30,6 +32,10 @@ pub struct LayoutService {
     order: Mutex<()>,
     /// Held while a list is read and sent to the frontend.
     announcing: Mutex<()>,
+    /// The last layout is open and [`Fact::OpeningLastLayout`] is still set.
+    settling: AtomicBool,
+    /// The last layout was left closed at this start, and nobody was told.
+    left_closed: AtomicBool,
 }
 
 impl std::fmt::Debug for LayoutService {
@@ -108,6 +114,8 @@ impl LayoutService {
             notify,
             order: Mutex::new(()),
             announcing: Mutex::new(()),
+            settling: AtomicBool::new(false),
+            left_closed: AtomicBool::new(false),
         }
     }
 
@@ -340,24 +348,73 @@ impl LayoutService {
             .map(|layout| self.restore(layout.id, true))
             .transpose()
     }
+
+    /// Notes that the last layout is about to be opened. `false` when the
+    /// app ended the last time while it did that: a layout that brings the
+    /// app or its graphics driver down must not do so at every start.
+    fn may_open_last(&self) -> bool {
+        let interrupted = self.stored(|storage| {
+            let facts = storage.facts();
+            let interrupted = facts.take(Fact::OpeningLastLayout)?.is_some();
+            if !interrupted {
+                facts.set(Fact::OpeningLastLayout, "1")?;
+            }
+            Ok(interrupted)
+        });
+        !interrupted.unwrap_or(false)
+    }
+
+    /// The app is still well, or ends the way it should, after it opened the
+    /// last layout. Does nothing while the layout is still being opened: an
+    /// app that hangs there is closed by the user, too.
+    pub fn last_layout_is_fine(&self) {
+        if self.settling.swap(false, Ordering::AcqRel)
+            && let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout))
+        {
+            tracing::warn!(code = ?error.code, "could not note that the last layout is fine");
+        }
+    }
+
+    /// Whether the last layout was left closed at this start. Says so once.
+    pub fn take_left_closed(&self) -> bool {
+        self.left_closed.swap(false, Ordering::AcqRel)
+    }
 }
+
+/// How long the app has to run with the last layout open before the layout
+/// counts as harmless.
+pub const SETTLE_TIME: Duration = Duration::from_secs(10);
 
 /// Opens the last layout once the app runs, on a thread of its own: the
 /// engine may need the main thread, which is still busy starting the app.
-pub fn restore_last_in_background(layouts: Arc<LayoutService>) -> std::io::Result<()> {
+/// Not after a start that ended while it did that.
+pub fn restore_last_in_background(
+    layouts: Arc<LayoutService>,
+    settle_time: Duration,
+) -> std::io::Result<()> {
+    if !layouts.may_open_last() {
+        tracing::warn!("the app ended while it opened the last layout; it stays closed this time");
+        layouts.left_closed.store(true, Ordering::Release);
+        return Ok(());
+    }
     std::thread::Builder::new()
         .name("ulo-restore-layout".into())
-        .spawn(move || match layouts.restore_last() {
-            Ok(None) => {}
-            Ok(Some(result)) => tracing::info!(
-                connected = result.connected,
-                waiting = result.waiting,
-                failed = result.failed,
-                "opened the last layout"
-            ),
-            Err(error) => {
-                tracing::warn!(code = ?error.code, "could not open the last layout");
+        .spawn(move || {
+            match layouts.restore_last() {
+                Ok(None) => {}
+                Ok(Some(result)) => tracing::info!(
+                    connected = result.connected,
+                    waiting = result.waiting,
+                    failed = result.failed,
+                    "opened the last layout"
+                ),
+                Err(error) => {
+                    tracing::warn!(code = ?error.code, "could not open the last layout");
+                }
             }
+            layouts.settling.store(true, Ordering::Release);
+            std::thread::sleep(settle_time);
+            layouts.last_layout_is_fine();
         })
         .map(|_| ())
 }

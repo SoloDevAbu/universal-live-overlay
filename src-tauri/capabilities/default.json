@@ -1,7 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions for the main window. Add only what a feature needs.",
+  "description": "What the main window may ask of Tauri besides the app's own commands. Add only what src/ipc uses.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-inner-position",
+    "core:window:allow-is-focused",
+    "core:window:allow-scale-factor"
+  ]
 }

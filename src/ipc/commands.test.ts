@@ -26,6 +26,7 @@ import {
   isOnboardingNeeded,
   listOverlays,
   listSources,
+  openLicenses,
   openLogs,
   openPermissionSettings,
   requestCapturePermission,
@@ -35,6 +36,7 @@ import {
   setPrivacyMode,
   updateOverlay,
   updateSettings,
+  wereLayoutsLeftClosed,
 } from "./commands";
 
 const settings: Settings = {
@@ -244,21 +246,25 @@ describe("capture commands", () => {
 describe("first start, help and update commands", () => {
   it("sends each under its own name", async () => {
     const calls = recordCalls(null);
+    await wereLayoutsLeftClosed();
     await isOnboardingNeeded();
     await finishOnboarding();
     await openPermissionSettings("screenRecording");
     await restartApp();
     await openLogs();
+    await openLicenses();
     await getUpdateStatus();
     await checkForUpdate();
     await downloadUpdate();
     await installUpdate();
     expect(calls).toEqual([
+      ["layouts_left_closed", {}],
       ["onboarding_needed", {}],
       ["onboarding_finish", {}],
       ["permission_settings_open", { permission: "screenRecording" }],
       ["app_restart", {}],
       ["logs_open", {}],
+      ["licenses_open", {}],
       ["update_status", {}],
       ["update_check", {}],
       ["update_download", {}],

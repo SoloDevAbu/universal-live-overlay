@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager, Runtime, State};
 use ulo_core::engine::{
     CaptureTarget, CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState,
@@ -493,6 +494,14 @@ pub fn layout_restore(
     layouts.restore(id, keep_open.unwrap_or(false))
 }
 
+/// Whether the last layout was left closed at this start, although the user
+/// wants it opened, because the app ended while it opened it the last time.
+/// True once: whoever asks tells the user.
+#[tauri::command]
+pub fn layouts_left_closed(layouts: Layouts<'_>) -> bool {
+    layouts.take_left_closed()
+}
+
 // First start, help and updates.
 
 /// Whether to show the introduction. Not on a database that only stands in
@@ -573,6 +582,29 @@ pub fn logs_open<R: Runtime>(
         "The folder with the log could not be opened.",
     ))
 }
+
+/// Shows the licenses of the software the app contains, a text file that is
+/// installed with it.
+#[tauri::command(async)]
+pub fn licenses_open<R: Runtime>(
+    app: AppHandle<R>,
+    opener: State<'_, SystemOpener>,
+) -> CommandResult<()> {
+    let opened = app
+        .path()
+        .resolve(THIRD_PARTY_NOTICES, BaseDirectory::Resource)
+        .is_ok_and(|file| (opener.0)(file.as_os_str()));
+    if opened {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorCode::Internal,
+        "The file with the licenses could not be opened.",
+    ))
+}
+
+/// Written by `scripts/third-party-notices.mjs` and bundled with the app.
+const THIRD_PARTY_NOTICES: &str = "THIRD_PARTY_NOTICES.txt";
 
 type Updates<'a> = State<'a, Arc<UpdateService>>;
 
