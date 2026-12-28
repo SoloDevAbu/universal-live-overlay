@@ -112,12 +112,20 @@ impl OverlaySource {
 
     /// Whether `crop` shows in `found` what it showed in this source.
     pub(crate) fn keeps_part(&self, found: &SourceInfo, crop: Option<Rect>) -> bool {
+        let Some(crop) = crop else {
+            return true;
+        };
         let about = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE;
         let now = found.size();
-        crop.is_none()
-            || holds(found, crop)
-                && self.size.is_some_and(|then| {
-                    about(then.width, now.width) && about(then.height, now.height)
+        let same_size = self
+            .size
+            .is_some_and(|then| about(then.width, now.width) && about(then.height, now.height));
+        // A little of it may be cut off by the difference in size.
+        same_size
+            && crop
+                .clamped_to(Rect::new(0, 0, now.width, now.height))
+                .is_some_and(|rest| {
+                    about(rest.width, crop.width) && about(rest.height, crop.height)
                 })
     }
 
@@ -496,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shown_part_must_lie_inside_what_was_found() {
+    fn the_shown_part_must_be_in_what_was_found() {
         let list = windows([window(9, "Tutorial", CHROME)]);
         let fits = |crop| {
             find_with(
@@ -508,7 +516,9 @@ mod tests {
             )
         };
         assert_eq!(fits(Rect::new(0, 0, 1200, 800)), Some(9));
-        assert_eq!(fits(Rect::new(1000, 0, 201, 100)), None);
+        // The window can come back a little smaller.
+        assert_eq!(fits(Rect::new(1000, 0, 201, 100)), Some(9));
+        assert_eq!(fits(Rect::new(1000, 0, 300, 100)), None);
         assert_eq!(fits(Rect::new(5000, 0, 10, 10)), None);
     }
 

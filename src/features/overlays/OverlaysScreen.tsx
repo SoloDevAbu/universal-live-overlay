@@ -28,7 +28,6 @@ import {
   lostReasonText,
   OverlayStateBadge,
   REFRESH_RATE_OPTIONS,
-  reconnectsItself,
   SOURCE_KIND_ICONS,
   SOURCE_KIND_LABELS,
   sourceKindOf,
@@ -215,7 +214,7 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
               {overlay.lostReason === "notRestored"
                 ? "The overlay stays off the screen until then."
                 : "The overlay keeps its last picture."}{" "}
-              {reconnectsItself(overlay)
+              {overlay.looksForSource
                 ? "It reconnects by itself once its source is back, or choose one now."
                 : "Reconnect it when the source is back."}
             </p>

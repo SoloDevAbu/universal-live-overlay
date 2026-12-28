@@ -100,8 +100,9 @@ pub struct Engine<B: CaptureBackend> {
     desktop_changed: bool,
     /// How often following that change has failed.
     desktop_failures: u8,
-    /// The monitors as they were when nothing had changed since: tells
-    /// whether an overlay was put where it can hardly be reached on purpose.
+    /// The monitors as they were when the overlays last followed a change,
+    /// or at first: tells whether an overlay was put where it can hardly be
+    /// reached on purpose.
     seen_desktop: Option<DesktopLayout>,
     /// Counts the reasons to look for lost sources, see
     /// [`Engine::recovery_wanted`].
@@ -673,9 +674,9 @@ impl<B: CaptureBackend> Engine<B> {
     /// Where the monitors are now.
     fn desktop(&mut self) -> Result<DesktopLayout, BackendError> {
         let layout = self.read_desktop()?;
-        // Before the overlays have followed a change, the monitors they were
-        // placed on are still wanted.
-        if !self.desktop_changed && !layout.displays().is_empty() {
+        // Once known it only changes when the overlays follow: a change is
+        // reported some time after it can be seen here.
+        if self.seen_desktop.is_none() && !self.desktop_changed && !layout.displays().is_empty() {
             self.seen_desktop = Some(layout.clone());
         }
         Ok(layout)
@@ -1007,6 +1008,7 @@ impl<B: CaptureBackend> Engine<B> {
             frozen: entry.lifecycle.is_frozen(),
             source_size: self.source_size(entry.session),
             lost_reason: entry.lost,
+            looks_for_source: entry.wants_source(),
             hidden_by_privacy_mode: entry.config.visible
                 && !entry.config.shown(self.privacy_mode)
                 && !entry.privacy_unapplied,

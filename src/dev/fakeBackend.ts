@@ -239,7 +239,16 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       ...overlay,
       hiddenByPrivacyMode: privacyMode && overlay.config.sensitive && overlay.config.visible,
     };
-    return { ...next, state: stateOf(next) };
+    const state = stateOf(next);
+    const { stableKey, ambiguous } = next.config.source;
+    // The engine looks for a source only where it can be sure of it.
+    const looksForSource =
+      state === "sourceLost" &&
+      next.lostReason !== "stoppedBySystem" &&
+      !next.frozen &&
+      !ambiguous &&
+      stableKey !== "";
+    return { ...next, state, looksForSource };
   }
 
   function requireFeature(feature: Feature, message: string) {
@@ -298,6 +307,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       frozen: false,
       sourceSize: source.size,
       lostReason: null,
+      looksForSource: false,
       hiddenByPrivacyMode: false,
       preview: request.preview ?? false,
     };
@@ -563,6 +573,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
             frozen: false,
             sourceSize: target ? describe(target).size : null,
             lostReason: target ? null : "notRestored",
+            looksForSource: false,
             hiddenByPrivacyMode: false,
             preview: false,
           };
@@ -676,7 +687,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     loseSource: async (overlayId) => {
       overlays = overlays.map((overlay) =>
         overlay.id === overlayId
-          ? { ...overlay, state: "sourceLost", lostReason: "sourceClosed", sourceSize: null }
+          ? settled({ ...overlay, lostReason: "sourceClosed", sourceSize: null })
           : overlay,
       );
       await changed();

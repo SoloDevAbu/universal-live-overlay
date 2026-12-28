@@ -96,22 +96,23 @@ impl Recovery {
 
 /// The part of `source`, which the user picked, that stands for `crop` of
 /// the source they had. Of a monitor with a lower resolution the rest of the
-/// area will do. A window that is too small is shown whole, unless it is only
+/// area will do, and so it will of a window that is hardly smaller than
+/// before. A window that is too small is shown whole, unless it is only
 /// minimized: then its size says nothing, and the part is there again when
 /// the window is opened.
-fn crop_on(source: &SourceInfo, crop: Option<Rect>) -> Option<Rect> {
+fn crop_on(source: &SourceInfo, lost: &OverlaySource, crop: Option<Rect>) -> Option<Rect> {
     let size = source.size();
+    let limited = crop?.clamped_to(Rect::new(0, 0, size.width, size.height));
     match source {
-        SourceInfo::Monitor(_) => {
-            crop.and_then(|area| area.clamped_to(Rect::new(0, 0, size.width, size.height)))
-        }
-        SourceInfo::Window(window) => crop.filter(|_| window.minimized || holds(source, crop)),
+        SourceInfo::Window(window) if window.minimized || holds(source, crop) => crop,
+        SourceInfo::Window(_) if !lost.keeps_part(source, crop) => None,
+        _ => limited,
     }
 }
 
 impl<S> Entry<S> {
     /// Whether looking for the source can lead anywhere.
-    fn wants_source(&self) -> bool {
+    pub(super) fn wants_source(&self) -> bool {
         let Some(reason) = self.lost else {
             return false;
         };
@@ -242,12 +243,11 @@ impl<B: CaptureBackend> Engine<B> {
             return Err(EngineError::NotFound(*missing));
         }
         let sources = self.backend.list_sources().ok();
-        let now = self.desktop().ok();
-        // Until the overlays have followed a change, their places are those
-        // on the monitors before it.
-        let layout = match self.desktop_changed {
-            true => self.seen_desktop.clone().or(now),
-            false => now,
+        // The monitors the overlays were placed on. These can have changed a
+        // moment ago without anyone having followed yet.
+        let layout = match &self.seen_desktop {
+            Some(seen) => Some(seen.clone()),
+            None => self.desktop().ok(),
         };
         let mut configs = Vec::with_capacity(ids.len());
         for id in ids {
@@ -275,8 +275,9 @@ impl<B: CaptureBackend> Engine<B> {
                 if let Some(now) = &now {
                     let known = std::mem::replace(&mut config.source, now.into());
                     // Some windows do not say whose they are while they are
-                    // minimized. It is still the same window.
-                    if config.source.stable_key.reveal().is_empty() {
+                    // minimized. It is still the same window. A monitor that
+                    // has lost its key has a twin, and must not keep it.
+                    if !target.is_monitor() && config.source.stable_key.reveal().is_empty() {
                         config.source.stable_key = known.stable_key;
                         config.source.app_name = known.app_name;
                     }
@@ -412,7 +413,7 @@ impl<B: CaptureBackend> Engine<B> {
             }
         };
         let mut changed = false;
-        let had_source = self.count_with_source();
+        let before = self.count_found_and_looking();
         // What failed for one overlay would fail, and start a capture, for
         // every other one of the same source.
         let mut failed: BTreeMap<CaptureTarget, bool> = BTreeMap::new();
@@ -444,15 +445,17 @@ impl<B: CaptureBackend> Engine<B> {
             }
         }
         // A failed attempt can find that a running capture has died, which
-        // takes the source from other overlays.
-        changed || self.count_with_source() != had_source
+        // takes the source from other overlays. It can also be the last one.
+        changed || self.count_found_and_looking() != before
     }
 
-    fn count_with_source(&self) -> usize {
-        self.overlays
-            .values()
-            .filter(|entry| entry.session.is_some())
-            .count()
+    /// How many overlays have a source, and how many are looking for one.
+    fn count_found_and_looking(&self) -> (usize, usize) {
+        let entries = || self.overlays.values();
+        (
+            entries().filter(|entry| entry.session.is_some()).count(),
+            entries().filter(|entry| entry.wants_source()).count(),
+        )
     }
 
     /// The source of a lost overlay, if it is there beyond doubt. `sources`
@@ -469,7 +472,10 @@ impl<B: CaptureBackend> Engine<B> {
             )
         );
         // Then the source was there all along, under the id it has. The list
-        // may leave it out, for example on another virtual desktop.
+        // may leave it out, for example on another virtual desktop. Its title
+        // may have changed since. That the id now names another window of
+        // the same application is as good as impossible: macOS counts window
+        // ids up, and Windows changes a part of the handle with every reuse.
         if only_the_capture_died && let Ok(found) = self.backend.source_info(source.target) {
             let now = OverlaySource::from(&found);
             let same = !source.stable_key.reveal().is_empty()
@@ -506,7 +512,7 @@ impl<B: CaptureBackend> Engine<B> {
                 .config
                 .patched(&OverlayPatch::default(), Some(source), Some(source.size()))?;
         // Under its new id it is the same source, so the crop stays.
-        config.crop = crop_on(source, crop);
+        config.crop = crop_on(source, &entry.config.source, crop);
         // The source it had, under its new id, is nothing new, also when the
         // part that was shown no longer exists. Another monitor is.
         let known = &entry.config.source.stable_key;
@@ -550,8 +556,11 @@ impl<B: CaptureBackend> Engine<B> {
             recovery.ended(reason);
             let source = &mut entry.config.source;
             let Some(sources) = &sources else {
-                // There may have been a double, and nobody can tell any more.
-                source.ambiguous = true;
+                // There may have been a double, and nobody can tell any
+                // more. A monitor is looked for by its hardware, and that it
+                // has a twin shows when both are there again. Its loss is
+                // also when a list fails most: displays go to sleep.
+                source.ambiguous |= !target.is_monitor();
                 continue;
             };
             source.ambiguous |= source.has_double_in(sources);
@@ -577,7 +586,7 @@ impl<B: CaptureBackend> Engine<B> {
             Ok(_) => return false,
             Err(error) => {
                 tracing::warn!(%error, "could not read the monitors after they changed");
-                self.follow_again(before);
+                self.follow_again();
                 return false;
             }
         };
@@ -621,23 +630,23 @@ impl<B: CaptureBackend> Engine<B> {
                 }
             }
         }
-        if failed {
-            self.follow_again(before);
-        } else {
+        // Until all of them have followed, the next attempt needs to know
+        // the monitors before the change.
+        if !(failed && self.follow_again()) {
             self.desktop_failures = 0;
+            self.seen_desktop = Some(layout);
         }
         moved
     }
 
     /// Has [`Engine::recover`] follow the changed desktop once more, a few
-    /// times at most. `before` is what the monitors were before the change.
-    fn follow_again(&mut self, before: Option<DesktopLayout>) {
-        self.desktop_failures += 1;
-        if self.desktop_failures <= MAX_FAILURES {
-            self.desktop_changed = true;
-            self.seen_desktop = before;
-        } else {
-            self.desktop_failures = 0;
-        }
+    /// times at most. Returns whether it will.
+    fn follow_again(&mut self) -> bool {
+        self.desktop_changed = self.desktop_failures < MAX_FAILURES;
+        self.desktop_failures = match self.desktop_changed {
+            true => self.desktop_failures + 1,
+            false => 0,
+        };
+        self.desktop_changed
     }
 }

@@ -420,6 +420,67 @@ fn a_part_of_a_source_of_another_size_is_left_to_the_user() {
 }
 
 #[test]
+fn a_part_at_the_edge_of_a_window_survives_a_few_pixels() {
+    let slightly_smaller = |id| WindowInfo {
+        bounds: Rect::new(0, 0, 1278, 719),
+        ..window(id, "Sample video")
+    };
+    for by_hand in [false, true] {
+        let (mut engine, fake) = setup();
+        let overlay = engine
+            .create_overlay(&CreateOverlay {
+                crop: Some(Rect::new(1000, 600, 280, 120)),
+                ..CreateOverlay::of(WINDOW)
+            })
+            .expect("create");
+        close_window(&mut engine, &fake, vec![]);
+        fake.set_sources(with_player_windows([slightly_smaller(900)]));
+        if by_hand {
+            let target = CaptureTarget::window(900);
+            engine
+                .reconnect_overlay_to(overlay.id, target)
+                .expect("choose");
+        } else {
+            assert!(engine.recover());
+        }
+        assert_eq!(
+            info(&engine, overlay.id).config.crop,
+            Some(Rect::new(1000, 600, 278, 119))
+        );
+    }
+}
+
+#[test]
+fn a_monitor_that_turns_out_to_have_a_twin_is_saved_without_its_key() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, OTHER_MONITOR);
+    // The backend takes the key away once it has seen two with the same.
+    let mut sources = sample_sources();
+    sources.monitors[1].stable_key = String::new();
+    fake.set_sources(sources);
+    let layout = saved(&mut engine, &[overlay.id]);
+    assert_eq!(layout[0].source.stable_key.reveal(), "");
+    let (_engine, _fake, opened) = restore(layout, sample_sources());
+    assert_eq!(opened[0].state, OverlayState::SourceLost);
+    assert!(!opened[0].looks_for_source);
+}
+
+#[test]
+fn a_monitor_comes_back_although_nothing_could_be_listed_when_it_went() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, OTHER_MONITOR);
+    fake.fail_next(FakeCall::ListSources, BackendError::Failed("asleep".into()));
+    end(
+        &mut engine,
+        &fake,
+        OTHER_MONITOR,
+        SessionEndReason::SourceClosed,
+    );
+    assert!(engine.recover());
+    assert_eq!(info(&engine, overlay.id).state, OverlayState::Live);
+}
+
+#[test]
 fn picking_a_minimized_window_does_not_uncover_the_rest_of_it() {
     let (mut engine, fake) = setup();
     let crop = Rect::new(100, 100, 400, 300);
@@ -565,11 +626,14 @@ fn a_capture_that_keeps_failing_is_not_restarted_forever() {
     fake.refuse(WINDOW);
     let mut attempts = 0;
     while engine.recovery_wanted().is_some() {
-        assert!(!engine.recover());
+        assert!(info(&engine, overlay.id).looks_for_source);
+        // That it has given up is something the screens show.
+        assert_eq!(engine.recover(), attempts == 2);
         attempts += 1;
         assert!(attempts < 10, "it never gives up");
     }
     assert_eq!(attempts, 3);
+    assert!(!info(&engine, overlay.id).looks_for_source);
 
     // A changed desktop is worth another try.
     engine.handle_event(BackendEvent::DesktopChanged);
@@ -1137,6 +1201,29 @@ fn an_overlay_pushed_aside_by_a_new_resolution_comes_within_reach() {
     // Only a strip of 30 pixels would be left, which nobody asked for.
     let small = Rect::new(0, 0, 1280, 720);
     assert!(desktop_becomes(&mut engine, &fake, &[(1, small)]));
+    assert_eq!(
+        info(&engine, overlay.id).config.frame,
+        Rect::new(880, 100, 400, 300)
+    );
+}
+
+#[test]
+fn a_layout_saved_before_a_change_was_reported_does_not_hide_the_change() {
+    let (mut engine, fake, overlay) = on_the_right();
+    engine.handle_event(BackendEvent::SurfaceMoved {
+        overlay: overlay.id,
+        frame: Rect::new(1250, 100, 400, 300),
+    });
+    // The system has changed the resolution and nobody has said so yet.
+    let small = [(1, Rect::new(0, 0, 1280, 720))];
+    fake.set_desktop_layout(desktop(&small));
+    assert!(!saved(&mut engine, &[overlay.id])[0].tucked);
+    engine.bring_on_screen().expect("bring");
+    engine.handle_event(BackendEvent::SurfaceMoved {
+        overlay: overlay.id,
+        frame: Rect::new(1250, 100, 400, 300),
+    });
+    assert!(desktop_becomes(&mut engine, &fake, &small));
     assert_eq!(
         info(&engine, overlay.id).config.frame,
         Rect::new(880, 100, 400, 300)

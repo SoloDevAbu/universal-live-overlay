@@ -79,20 +79,6 @@ export function lostReasonText(overlay: OverlayInfo): string {
 }
 
 /**
- * Whether the app reconnects the overlay by itself once its source is back.
- * It does not where it could pick the wrong one, where a frozen picture
- * would be lost, and where the capture was stopped on purpose.
- */
-export function reconnectsItself(overlay: OverlayInfo): boolean {
-  return (
-    overlay.state === "sourceLost" &&
-    overlay.lostReason !== "stoppedBySystem" &&
-    !overlay.frozen &&
-    !overlay.config.source.ambiguous
-  );
-}
-
-/**
  * On Windows an overlay inside its own source would repeat itself, so the
  * engine keeps every overlay out of all captures while a monitor is captured.
  */

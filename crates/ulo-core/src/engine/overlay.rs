@@ -689,6 +689,9 @@ pub struct OverlayInfo {
     pub source_size: Option<Size>,
     /// Why the source was lost. Present exactly when `state` is `sourceLost`.
     pub lost_reason: Option<SessionEndReason>,
+    /// The overlay lost its source and gets it back by itself once it is
+    /// there again. Otherwise the user has to reconnect it.
+    pub looks_for_source: bool,
     /// The overlay is off the screen because privacy mode is on, not
     /// because the user hid it. It comes back when privacy mode ends.
     pub hidden_by_privacy_mode: bool,

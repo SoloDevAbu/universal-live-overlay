@@ -107,6 +107,7 @@ export function makeOverlayInfo(
     frozen: false,
     sourceSize: { width: 1280, height: 720 },
     lostReason: null,
+    looksForSource: false,
     hiddenByPrivacyMode: false,
     preview: false,
   };
