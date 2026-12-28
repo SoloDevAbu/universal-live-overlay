@@ -196,8 +196,12 @@ impl Capabilities {
             |crop: Rect, size: Size| crop.clamped_to(Rect::new(0, 0, size.width, size.height));
         let covers =
             |seen: Rect, size: Size| seen.width >= size.width && seen.height >= size.height;
-        // Only the same monitor is something the overlay already had.
-        let same_source = before.filter(|config| config.source.target == after.source.target);
+        // Only the same monitor is something the overlay already had, and not
+        // another one that has got its id.
+        let same_source = before.filter(|config| {
+            config.source.target == after.source.target
+                && config.source.stable_key == after.source.stable_key
+        });
 
         // It had what it shows if it covered the monitor, or if its region is
         // the one it already had, whatever has become of the monitor.
@@ -577,6 +581,13 @@ mod tests {
         let mut moved = beyond.clone();
         moved.frame.x += 10;
         assert_eq!(FREE.check_overlay(Some(&beyond), &moved, SIZE), Ok(()));
+        let mut another = region.clone();
+        another.source.stable_key = "another-monitor".into();
+        assert_eq!(
+            FREE.check_overlay(Some(&region), &another, SIZE),
+            refused,
+            "it only has the id of the one before"
+        );
         // All of a window is free.
         let mut mirrored = window();
         mirrored.crop = region.crop;
