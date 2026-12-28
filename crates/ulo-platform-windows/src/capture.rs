@@ -99,7 +99,7 @@ pub(crate) fn ask_to_capture_without_border() {
     });
 }
 
-/// Switches the border off again for the captures that did so too early.
+/// Switches the border off for the captures that started before the answer.
 fn border_answered() {
     let waiting = {
         let mut answer = border_answer();
@@ -119,7 +119,10 @@ fn remove_border(session: &GraphicsCaptureSession) {
     {
         let mut answer = border_answer();
         if !answer.answered {
+            // Not switched off yet: Windows might take the second attempt for
+            // no change after ignoring the first.
             answer.waiting.push(session.clone());
+            return;
         }
     }
     let _ = session.SetIsBorderRequired(false);
