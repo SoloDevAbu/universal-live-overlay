@@ -86,6 +86,21 @@ function Screenshot([string] $file) {
   }
 }
 
+# Whether Windows draws its frame around the captured screen: a yellow line
+# along the left edge.
+function HasYellowFrame {
+  $line = New-Object System.Drawing.Bitmap 8, 1
+  $canvas = [System.Drawing.Graphics]::FromImage($line)
+  $middle = [int] ([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height / 2)
+  $canvas.CopyFromScreen(0, $middle, 0, 0, $line.Size)
+  $canvas.Dispose()
+  foreach ($x in 0..7) {
+    $color = $line.GetPixel($x, 0)
+    if ($color.R -gt 180 -and $color.G -gt 150 -and $color.B -lt 120) { return $true }
+  }
+  return $false
+}
+
 function MainWindow {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
   $byName = New-Object System.Windows.Automation.PropertyCondition(
@@ -150,9 +165,8 @@ try {
   Assert (-not ($bytes -match '(?i)vcruntime140|msvcp140')) 'the program needs no C++ runtime of its own'
 
   # Where Windows 11 keeps the answers under Settings, Privacy & security,
-  # Screenshot borders. This machine refuses desktop programs; a normal
-  # computer allows them.
-  Step 'allow captures without the yellow frame, as on a normal computer'
+  # Screenshot borders. Without one, this machine refuses.
+  Step 'allow captures without the yellow frame'
   $borders = 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureWithoutBorder'
   foreach ($key in "HKLM:\$borders", "HKCU:\$borders", "HKCU:\$borders\NonPackaged") {
     if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
@@ -215,6 +229,7 @@ try {
   WaitForElement '^Opacity$' | Out-Null
   Start-Sleep -Seconds 2
   Screenshot '5-overlay'
+  Assert (-not (HasYellowFrame)) 'the captured screen has no yellow frame'
 
   Step 'closing the window leaves the app in the tray, a second start brings it back'
   $first = @(AppProcesses)[0].Id

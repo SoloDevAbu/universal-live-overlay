@@ -23,7 +23,8 @@ One short entry per phase, newest first. Details are in the pull requests.
   (`DrawCropLayer.tsx`). The preview lets the mouse through, so no native code was needed.
 - **The yellow frame on Windows 11.** The app now asks for the right to capture without it, as
   Windows wants, and writes a refusal to the log. Whether Windows grants it is a setting of the
-  computer (Privacy & security, Screenshot borders).
+  computer (Privacy & security, Screenshot borders). Checked on the runner: refused as it is set
+  up, gone once allowed.
 - **Documents:** [RELEASE.md](RELEASE.md) for the owner, [USER_GUIDE.md](USER_GUIDE.md) for
   customers, [DEVICE_TESTS.md](DEVICE_TESTS.md) for real computers.
 
