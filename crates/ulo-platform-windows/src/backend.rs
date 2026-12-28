@@ -38,6 +38,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ulo_core::Size;
 use ulo_core::desktop::DesktopLayout;
@@ -160,6 +161,13 @@ impl Drop for WindowsBackend {
 impl CaptureBackend for WindowsBackend {
     type Session = WindowsSession;
     type Surface = WindowsSurface;
+
+    fn finish_input(&mut self, timeout: Duration) {
+        // Without a thread there never was any input.
+        if let Some(link) = &self.link {
+            let _ = link.call(move |runtime| runtime.finish_input(timeout));
+        }
+    }
 
     fn capabilities(&self) -> BackendCapabilities {
         self.capabilities

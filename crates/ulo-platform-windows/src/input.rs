@@ -105,6 +105,10 @@ pub(crate) struct WindowInput {
 struct Held {
     overlay: OverlayId,
     window: HWND,
+    /// Where the source was at the press. An application that moves its
+    /// window along with a drag would otherwise take the pointer along too,
+    /// and move on and on.
+    source: Rect,
     buttons: Vec<PointerButton>,
 }
 
@@ -116,11 +120,12 @@ impl WindowInput {
         Self::default()
     }
 
-    fn held_for(&self, target: &InputTarget) -> Option<HWND> {
+    /// The window that has the press of an overlay, and where the source was.
+    fn held_for(&self, target: &InputTarget) -> Option<(HWND, Rect)> {
         self.held
             .as_ref()
             .filter(|held| held.overlay == target.overlay)
-            .map(|held| held.window)
+            .map(|held| (held.window, held.source))
     }
 
     fn buttons(&self) -> &[PointerButton] {
@@ -132,9 +137,9 @@ impl WindowInput {
             return Ok(());
         }
         let (window, place) = match self.held_for(target) {
-            Some(window) => (window, place_of(target, at)?),
+            Some((window, source)) => (window, place_in(source, target, at)),
             None => match find(target, at, Purpose::Point) {
-                Ok(found) => found,
+                Ok((window, _, place)) => (window, place),
                 Err(refusal) => {
                     self.leave();
                     return Err(refusal);
@@ -156,8 +161,8 @@ impl WindowInput {
         button: PointerButton,
         clicks: u8,
     ) -> Result<(), InputRefusal> {
-        let (window, place) = match self.held_for(target) {
-            Some(window) => (window, place_of(target, at)?),
+        let (window, source, place) = match self.held_for(target) {
+            Some((window, source)) => (window, source, place_in(source, target, at)),
             None => find(target, at, Purpose::Point)?,
         };
         let mut buttons = self.buttons().to_vec();
@@ -185,6 +190,7 @@ impl WindowInput {
         self.held = Some(Held {
             overlay: target.overlay,
             window,
+            source,
             buttons,
         });
         Ok(())
@@ -212,14 +218,12 @@ impl WindowInput {
             PointerButton::Right => WM_RBUTTONUP,
             PointerButton::Middle => WM_MBUTTONUP,
         };
-        let window = held.window;
+        let (window, source) = (held.window, held.source);
         let keys = self::held(target, &held.buttons);
         if !held.buttons.is_empty() {
             self.held = Some(held);
         }
-        // The window must hear of the release even when its place cannot
-        // be read any more, or it would think the button is still down.
-        let client = place_of(target, at).map_or(POINT::default(), |place| place.in_client(window));
+        let client = place_in(source, target, at).in_client(window);
         post(window, message, keys, client)
     }
 
@@ -234,8 +238,11 @@ impl WindowInput {
             return Ok(());
         }
         let (window, place) = match self.held_for(target) {
-            Some(window) => (window, place_of(target, at)?),
-            None => find(target, at, Purpose::Scroll)?,
+            Some((window, source)) => (window, place_in(source, target, at)),
+            None => {
+                let (window, _, place) = find(target, at, Purpose::Scroll)?;
+                (window, place)
+            }
         };
         // Unlike every other mouse message, these carry a place on the screen.
         let screen = place.for_window(window);
@@ -334,8 +341,8 @@ impl Drop for DpiOf {
     }
 }
 
-/// Where a pixel of the source is on the screen right now.
-fn place_of(target: &InputTarget, at: Point) -> Result<Place, InputRefusal> {
+/// Where the source is on the screen right now, in physical pixels.
+fn bounds_of(target: &InputTarget) -> Result<Rect, InputRefusal> {
     let bounds = match target.source {
         CaptureTarget::Window { id } => sources::window_bounds(sources::window_handle(id), false),
         CaptureTarget::Monitor { id } => {
@@ -347,20 +354,30 @@ fn place_of(target: &InputTarget, at: Point) -> Result<Place, InputRefusal> {
     if bounds.is_empty() {
         return Err(InputRefusal::Failed);
     }
+    Ok(bounds)
+}
+
+/// Where a pixel of the source is on the screen while the source is at `bounds`.
+fn place_in(bounds: Rect, target: &InputTarget, at: Point) -> Place {
     let (x, y) = target.place(
         at,
         (f64::from(bounds.x), f64::from(bounds.y)),
         (f64::from(bounds.width), f64::from(bounds.height)),
     );
-    Ok(Place(POINT {
+    Place(POINT {
         x: x.floor() as i32,
         y: y.floor() as i32,
-    }))
+    })
 }
 
 /// The window that a real pointer at this pixel of the source would reach,
 /// if nothing covered the source.
-fn find(target: &InputTarget, at: Point, purpose: Purpose) -> Result<(HWND, Place), InputRefusal> {
+/// Says also where the source is.
+fn find(
+    target: &InputTarget,
+    at: Point,
+    purpose: Purpose,
+) -> Result<(HWND, Rect, Place), InputRefusal> {
     let top = match target.source {
         CaptureTarget::Window { id } => {
             let window = sources::window_handle(id);
@@ -375,7 +392,8 @@ fn find(target: &InputTarget, at: Point, purpose: Purpose) -> Result<(HWND, Plac
         }
         CaptureTarget::Monitor { .. } => None,
     };
-    let place = place_of(target, at)?;
+    let source = bounds_of(target)?;
+    let place = place_in(source, target, at);
     let top = match top {
         Some(window) => window,
         None => top_window_at(place).ok_or(InputRefusal::Failed)?,
@@ -404,7 +422,7 @@ fn find(target: &InputTarget, at: Point, purpose: Purpose) -> Result<(HWND, Plac
     if REAL_INPUT_ONLY.contains(&class.as_str()) {
         return Err(InputRefusal::NotAccepted);
     }
-    Ok((window, place))
+    Ok((window, source, place))
 }
 
 /// The topmost window at a place of the desktop that the user sees in an

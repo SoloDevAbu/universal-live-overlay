@@ -647,6 +647,10 @@ impl CaptureBackend for MacBackend {
         }
     }
 
+    fn finish_input(&mut self, timeout: Duration) {
+        lock(&self.forwarder).finish(timeout);
+    }
+
     fn request_input_permission(&mut self) -> PermissionState {
         if self.input_permission() == PermissionState::Denied {
             input::request_permission();

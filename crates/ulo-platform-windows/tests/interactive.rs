@@ -32,10 +32,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SW_FORCEMINIMIZE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_MONITOR, WDA_NONE, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, WDA_MONITOR, WDA_NONE, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WNDCLASSEXW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -480,6 +480,32 @@ fn clicks_drags_and_scrolling_reach_the_matching_point_of_a_window() {
         (helper.control, WM_LBUTTONUP, 0)
     );
     assert_eq!(rig.probe(id).frame, FRAME, "the overlay did not move");
+
+    // An application that moves its window along with a drag measures from
+    // where the window is by then.
+    send(&rig, id, WM_LBUTTONDOWN, MIDDLE, 1);
+    assert_eq!(helper.next_deed(&mut rig).message, WM_LBUTTONDOWN);
+    let place = |by: i32| {
+        // SAFETY: a plain call on a live window.
+        unsafe {
+            SetWindowPos(
+                helper.hwnd(),
+                None,
+                WINDOW.x + by,
+                WINDOW.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+            )
+        }
+        .expect("move the helper");
+    };
+    place(30);
+    send(&rig, id, WM_LBUTTONUP, MIDDLE, 0);
+    let up = helper.next_deed(&mut rig);
+    assert_eq!(up.message, WM_LBUTTONUP);
+    assert!(near(up, middle_x - 30, middle_y), "{up:?}");
+    place(0);
 
     // The second press of a double click, the other button, the wheel.
     send(&rig, id, WM_LBUTTONDBLCLK, MIDDLE, 1);

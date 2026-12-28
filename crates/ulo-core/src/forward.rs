@@ -373,6 +373,8 @@ enum Job {
 #[derive(Debug, Default)]
 struct Queue {
     jobs: VecDeque<Job>,
+    /// The thread is handing something over right now.
+    busy: bool,
     closed: bool,
 }
 
@@ -380,6 +382,8 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
+    /// Everything queued has been handed over.
+    done: Condvar,
 }
 
 impl Shared {
@@ -474,6 +478,20 @@ impl Forwarder {
         self.withdraw(overlay);
         self.shared.lock().jobs.push_back(Job::Forget(overlay));
         self.shared.changed.notify_one();
+    }
+
+    /// Waits until everything queued has been handed over, but no longer
+    /// than `timeout`. For the end of the process, which does not wait for
+    /// the thread and would leave a button down in a source that is behind.
+    pub fn finish(&self, timeout: Duration) {
+        if self.thread.is_some() {
+            let _ = self
+                .shared
+                .done
+                .wait_timeout_while(self.shared.lock(), timeout, |queue| {
+                    queue.busy || !queue.jobs.is_empty()
+                });
+        }
     }
 
     fn start(&mut self) {
@@ -571,6 +589,10 @@ fn run(shared: &Shared, events: &EventSink, injector: &mut dyn InputInjector) {
 /// `None` when the forwarder is gone and everything is handed over.
 fn next_job(shared: &Shared, last_move: Option<Instant>) -> Option<Job> {
     let mut queue = shared.lock();
+    queue.busy = false;
+    if queue.jobs.is_empty() {
+        shared.done.notify_all();
+    }
     loop {
         let lone_move = queue.jobs.len() == 1
             && matches!(
@@ -590,6 +612,7 @@ fn next_job(shared: &Shared, last_move: Option<Instant>) -> Option<Job> {
             continue;
         }
         if let Some(job) = queue.jobs.pop_front() {
+            queue.busy = true;
             return Some(job);
         }
         if queue.closed {
@@ -1133,8 +1156,29 @@ mod tests {
     }
 
     #[test]
+    fn finishing_waits_for_a_slow_source_but_not_forever() {
+        const UP: PointerInput = PointerInput::Up { button: LEFT };
+        let (open, gate) = mpsc::channel();
+        let mut bench = bench(Some(gate));
+        bench.forwarder.send(TARGET, input(0, DOWN));
+        bench.forwarder.send(TARGET, input(0, UP));
+        let begun = Instant::now();
+        bench.forwarder.finish(Duration::from_millis(50));
+        assert!(begun.elapsed() >= Duration::from_millis(50));
+        assert!(bench.got.try_recv().is_err(), "the source still thinks");
+
+        drop(open);
+        bench.forwarder.finish(WAIT);
+        assert_eq!(bench.got.try_iter().count(), 2);
+        let begun = Instant::now();
+        bench.forwarder.finish(WAIT);
+        assert!(begun.elapsed() < WAIT, "there is nothing to wait for");
+    }
+
+    #[test]
     fn a_forwarder_that_is_never_used_has_no_thread() {
         let mut bench = bench(None);
+        bench.forwarder.finish(WAIT);
         bench.forwarder.forget(TARGET.overlay);
         assert!(bench.forwarder.thread.is_none());
         drop(bench.forwarder);

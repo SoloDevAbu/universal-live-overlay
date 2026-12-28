@@ -457,7 +457,8 @@ stays where it is.
   Moves are at most one in 8 ms and replace each other in the queue; an app that hangs delays
   no overlay. When an overlay stops forwarding, what a slow source has not been given yet is
   taken back, except the releases of presses it did get. The keys held with an input are noted
-  when it happens, and presses only count as a double click when one window got both. Nothing runs while no overlay is interactive.
+  when it happens, and presses only count as a double click when one window got both.
+  Quitting waits up to two seconds for the releases. Nothing runs while no overlay is interactive.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.

@@ -2,6 +2,7 @@
 //! and the only code that drives a [`CaptureBackend`].
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use crate::controls::OverlayControl;
 use crate::desktop::DesktopLayout;
@@ -504,6 +505,13 @@ impl<B: CaptureBackend> Engine<B> {
             let _ = self.close_overlay(*id);
         }
         ids.len()
+    }
+
+    /// Closes every overlay before the process ends, and sees to it that no
+    /// button stays down in a source, unless that takes longer than `timeout`.
+    pub fn shut_down(&mut self, timeout: Duration) {
+        self.close_all();
+        self.backend.finish_input(timeout);
     }
 
     /// Takes in something the backend reported. Returns whether any overlay

@@ -5,6 +5,7 @@
 use crate::desktop::DesktopLayout;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -294,6 +295,12 @@ pub trait CaptureBackend: Send {
     /// Called only when the user has asked for interactive mode.
     fn request_input_permission(&mut self) -> PermissionState {
         self.input_permission()
+    }
+
+    /// Waits until the sources got the input they were still to get, for at
+    /// most `timeout`. Called before the process ends.
+    fn finish_input(&mut self, timeout: Duration) {
+        let _ = timeout;
     }
 
     /// Where the monitors are in desktop pixels and which part of each the

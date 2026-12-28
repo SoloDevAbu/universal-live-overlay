@@ -5,6 +5,7 @@
 
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use ulo_core::Settings;
 use ulo_core::engine::{
@@ -61,6 +62,10 @@ pub trait OverlayService: Send + Sync {
     /// Called before the process exits, so that captures end cleanly.
     fn shutdown(&self);
 }
+
+/// How long quitting waits for a source that is slow to take the end of a
+/// click on an interactive overlay.
+const INPUT_GRACE: Duration = Duration::from_secs(2);
 
 /// The engine and what connects it to the rest of the app.
 pub struct EngineHost<B: CaptureBackend> {
@@ -294,7 +299,7 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
     }
 
     fn shutdown(&self) {
-        self.engine().close_all();
+        self.engine().shut_down(INPUT_GRACE);
     }
 }
 

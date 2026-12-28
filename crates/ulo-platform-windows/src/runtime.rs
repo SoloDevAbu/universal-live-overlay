@@ -2317,6 +2317,10 @@ impl Runtime {
         recorded
     }
 
+    pub(crate) fn finish_input(&self, timeout: Duration) {
+        self.forwarder.finish(timeout);
+    }
+
     pub(crate) fn quit(&mut self) {
         self.quit = true;
     }
