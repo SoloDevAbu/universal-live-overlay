@@ -2,6 +2,49 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 11: Onboarding, permissions, updates, accessibility, polish (done)
+
+- First start: an introduction with the privacy promise, the macOS permission, the emergency
+  shortcut and the two choices that matter (checking for updates, opening at login). It can be
+  skipped and shown again.
+- The macOS permission has one guide with every way to recover, in the introduction, on the
+  capture screen and in the settings. The home screen says when it is missing.
+- Update check with its off switch, signed packages only, one step at a time, never without the
+  user. Builds have it switched off until the owner has made the key.
+- A log file for support, without titles, names or screen content, and a button that opens its folder.
+- Accessibility: every screen passes axe, tokens have the contrast of WCAG AA, contrast themes of
+  Windows and "reduce motion" are respected, and the keyboard can skip the navigation.
+- Tests: permission denied, refused and granted later, with a stand-in for the system; the core
+  commands with a network that fails; the real updater against a local server with
+  genuine, forged, damaged and older packages; the Windows end-to-end test runs with the app and
+  its webview blocked by the firewall.
+- The design is in
+  [ARCHITECTURE.md](ARCHITECTURE.md#onboarding-permissions-updates-and-accessibility-phase-11).
+
+**Known limits:**
+- Replacing the installed app has only been tested up to the installer's start. The real thing
+  needs an installer and two versions.
+- Screen readers were not listened to. Names, roles, order and announcements are tested, but
+  Narrator and VoiceOver need a person.
+- Whether macOS reports a permission without a restart depends on its version. The guide offers both.
+
+**For later phases:**
+- Phase 12: the content security policy is unchanged; the update check runs in Rust and needs no
+  exception in it. The updater brings reqwest and rustls into the binary: count them in the size
+  budget. The log file is the place to look after a forced kill.
+- Phase 13, before a release can update itself, together with the owner:
+  1. Make the key with `pnpm tauri signer generate`. The private half and its password go to the
+     owner's password store and the CI secrets, never into the repository. Whoever loses it can
+     never update the copies that are out there.
+  2. Put the public half and the address of `latest.json` into `plugins.updater`, and set
+     `bundle.createUpdaterArtifacts`.
+  3. Sign with the version recorded (`requireSignedVersion` refuses packages without it), and
+     check it by updating from one build to the next on both systems.
+  4. The first public version must already have the key, or its users have to update by hand.
+- Phase 13, on real machines: the introduction on a Mac that has never seen the app, the
+  permission given and taken away while it runs, an update from an older installed version
+  with overlays open, Narrator and VoiceOver through the main flow, and a contrast theme.
+
 ## Phase 8: Saved layouts and source recovery (done)
 
 - Layouts can be saved, restored (in place of the open overlays or beside them), renamed,

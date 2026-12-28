@@ -34,6 +34,7 @@ function failureMessage(error: unknown): string {
 export function ShortcutsScreen() {
   const bindings = useShortcutsStore((store) => store.bindings);
   const statuses = useShortcutsStore((store) => store.statuses);
+  const unreadable = useShortcutsStore((store) => store.unreadable);
   const follow = useShortcutsStore((store) => store.follow);
   const assign = useShortcutsStore((store) => store.assign);
   const reset = useShortcutsStore((store) => store.reset);
@@ -74,6 +75,7 @@ export function ShortcutsScreen() {
         }
         title={action.label}
         description={description}
+        wrapDescription
         actions={
           <>
             {unavailable ? <Badge tone="warning">Not working</Badge> : null}
@@ -148,6 +150,18 @@ export function ShortcutsScreen() {
         description="These work from any app, even when this window is closed."
         actions={<Button onClick={() => setConfirmingReset(true)}>Reset to defaults</Button>}
       />
+
+      {unreadable ? (
+        <p
+          role="alert"
+          className="mb-6 rounded-lg border border-border bg-surface-raised px-3.5 py-2.5 text-sm"
+        >
+          <span className="font-medium">Your shortcuts could not be read. </span>
+          <span className="text-muted">
+            What you see are the defaults. Yours may be different. Open this screen again to retry.
+          </span>
+        </p>
+      ) : null}
 
       <Section title="Everywhere">
         <List label="Global shortcuts">{GLOBAL_ACTIONS.map(renderRow)}</List>

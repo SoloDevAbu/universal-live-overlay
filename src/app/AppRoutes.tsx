@@ -4,12 +4,19 @@ import { HomeScreen } from "@/features/home/HomeScreen";
 import { LayoutsScreen } from "@/features/layouts/LayoutsScreen";
 import { LicenseScreen } from "@/features/license/LicenseScreen";
 import { ProScreen } from "@/features/license/ProScreen";
+import { Introduction } from "@/features/onboarding/Introduction";
 import { OverlaysScreen } from "@/features/overlays/OverlaysScreen";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
 import { ShortcutsScreen } from "@/features/shortcuts/ShortcutsScreen";
+import { useOnboardingStore } from "@/stores/onboarding";
 import { AppShell } from "./AppShell";
 
 export function AppRoutes() {
+  const introduction = useOnboardingStore((store) => store.state);
+  // Only at the very first start, for the moment until the native side has
+  // answered: neither the app nor the introduction should flash by.
+  if (introduction === "unknown") return null;
+  if (introduction === "needed") return <Introduction />;
   return (
     <Routes>
       <Route element={<AppShell />}>

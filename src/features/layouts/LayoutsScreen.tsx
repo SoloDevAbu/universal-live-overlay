@@ -7,6 +7,7 @@ import {
   Pencil,
   RefreshCw,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import { type FormEvent, useRef, useState } from "react";
 import {
@@ -39,6 +40,8 @@ type OpenDialog =
 
 export function LayoutsScreen() {
   const layouts = useLayoutsStore((store) => store.layouts);
+  const unreadable = useLayoutsStore((store) => store.unreadable);
+  const reload = useLayoutsStore((store) => store.reload);
   const save = useLayoutsStore((store) => store.save);
   const rename = useLayoutsStore((store) => store.rename);
   const remove = useLayoutsStore((store) => store.remove);
@@ -65,7 +68,15 @@ export function LayoutsScreen() {
         actions={saveButton}
       />
 
-      {layouts.length === 0 ? (
+      {unreadable && layouts.length === 0 ? (
+        <EmptyState
+          tone="error"
+          icon={<TriangleAlert />}
+          title="Your saved layouts could not be read"
+          description="They have not been changed. Try again, or restart the app."
+          action={<Button onClick={() => void reload()}>Try again</Button>}
+        />
+      ) : layouts.length === 0 ? (
         <EmptyState
           icon={<LayoutGrid />}
           title="No saved layouts"

@@ -29,6 +29,10 @@ export const LAYOUT_NAME_MAX_LENGTH = 80;
 interface LayoutsStore {
   /** In the user's order. */
   layouts: LayoutInfo[];
+  /** The list could not be read, so an empty one says nothing. */
+  unreadable: boolean;
+  /** Asks for the list again after that. */
+  reload: () => Promise<void>;
   replaceAll: (layouts: LayoutInfo[]) => void;
   /** Asks for the list and follows later changes. Returns a function that stops following. */
   follow: () => () => void;
@@ -76,7 +80,13 @@ export const useLayoutsStore = create<LayoutsStore>()((set, get) => {
 
   return {
     layouts: [],
-    replaceAll: (layouts) => set({ layouts }),
+    unreadable: false,
+    replaceAll: (layouts) => set({ layouts, unreadable: false }),
+    reload: async () => {
+      await attempt("The saved layouts could not be read", async () => {
+        get().replaceAll(await listLayouts());
+      });
+    },
     follow: () => {
       // An event that arrives before the answer is newer than it and wins.
       let current = true;
@@ -92,6 +102,8 @@ export const useLayoutsStore = create<LayoutsStore>()((set, get) => {
         (error) => {
           // Outside the desktop app there is nobody to ask, which is no news.
           if (!current || errorCode(error) === undefined) return;
+          if (heardEvent) return;
+          set({ unreadable: true });
           showToast({ tone: "error", title: "The saved layouts could not be read" });
         },
       );

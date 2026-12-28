@@ -18,6 +18,7 @@ const TEXT: Record<ErrorCode, string | undefined> = {
   invalidInput: undefined,
   needsPro: undefined,
   licenseInvalid: undefined,
+  updatesOff: undefined,
   internal: undefined,
 };
 

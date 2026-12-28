@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { CommandError, ShortcutInfo } from "@/ipc/commands";
 import { useOverlaysStore } from "@/stores/overlays";
 import { defaultBindings, overlayActionId, useShortcutsStore } from "@/stores/shortcuts";
-import { APP_INFO, makeOverlayInfo, renderApp } from "@/test/render";
+import { APP_INFO, makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 
 const bindings = () => useShortcutsStore.getState().bindings;
 
@@ -299,5 +299,11 @@ describe("Keyboard shortcuts", () => {
 
     await waitFor(() => expect(bindings()).toEqual(defaultBindings()));
     expect(await screen.findByText("Shortcuts reset to defaults")).toBeInTheDocument();
+  });
+
+  it("says that the defaults on screen are a guess when the shortcuts cannot be read", async () => {
+    mockBackend().failNext("shortcuts_list", { code: "storage", message: "Unreadable." });
+    renderApp("/shortcuts");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your shortcuts could not be read");
   });
 });

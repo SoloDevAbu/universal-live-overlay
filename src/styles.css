@@ -18,6 +18,8 @@
   --ulo-surface-hover: #e9ebef;
   --ulo-border: #e1e4e9;
   --ulo-border-strong: #c5cad3;
+  /* The edge or track of something to operate: it has to stand out on its own. */
+  --ulo-control: #7f8794;
   --ulo-text: #14161a;
   --ulo-muted: #5a616d;
   --ulo-accent: #3451e6;
@@ -41,6 +43,7 @@
     --ulo-surface-hover: #2a2d33;
     --ulo-border: #2d3037;
     --ulo-border-strong: #454a54;
+    --ulo-control: #737a87;
     --ulo-text: #f1f2f4;
     --ulo-muted: #a0a7b3;
     --ulo-accent: #8a9dff;
@@ -70,6 +73,7 @@
   --ulo-surface-hover: #2a2d33;
   --ulo-border: #2d3037;
   --ulo-border-strong: #454a54;
+  --ulo-control: #737a87;
   --ulo-text: #f1f2f4;
   --ulo-muted: #a0a7b3;
   --ulo-accent: #8a9dff;
@@ -84,6 +88,16 @@
   --ulo-shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.5);
 }
 
+/* Asked for in the system settings: no quiet greys. */
+@media (prefers-contrast: more) {
+  :root:root:root {
+    --ulo-border: var(--ulo-control);
+    --ulo-border-strong: var(--ulo-text);
+    --ulo-control: var(--ulo-text);
+    --ulo-muted: var(--ulo-text);
+  }
+}
+
 @theme inline {
   --color-surface: var(--ulo-surface);
   --color-surface-raised: var(--ulo-surface-raised);
@@ -91,6 +105,7 @@
   --color-surface-hover: var(--ulo-surface-hover);
   --color-border: var(--ulo-border);
   --color-border-strong: var(--ulo-border-strong);
+  --color-control: var(--ulo-control);
   --color-text: var(--ulo-text);
   --color-muted: var(--ulo-muted);
   --color-accent: var(--ulo-accent);
@@ -160,9 +175,90 @@ h1:focus {
   outline: none;
 }
 
+.ulo-progress {
+  appearance: none;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ulo-border-strong);
+}
+
+.ulo-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.ulo-progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--ulo-accent);
+}
+
+/*
+ * No motion for people who ask for none. The durations stay above zero so
+ * that code waiting for the end of an animation still hears of it.
+ */
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *,
+  ::before,
+  ::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/*
+ * Windows contrast themes replace every background. What shows its state by
+ * colour alone needs the theme's own colours to show it at all.
+ */
+@media (forced-colors: active) {
+  [role="switch"],
+  [role="slider"] {
+    border-color: ButtonText !important;
+  }
+
+  [role="switch"] > span,
+  .ulo-slider-track {
+    background: ButtonText !important;
+  }
+
+  [role="switch"][data-state="checked"],
+  .ulo-slider-range,
+  .ulo-progress::-webkit-progress-value {
+    background: Highlight !important;
+  }
+
+  [role="switch"][data-state="checked"] > span {
+    background: HighlightText !important;
+  }
+
+  [role="radio"][aria-checked="true"],
+  [role="option"][data-highlighted],
+  [role="menuitem"][data-highlighted],
+  a[aria-current="page"] {
+    background: Highlight !important;
+    color: HighlightText !important;
+    forced-color-adjust: none;
+  }
+
+  a[aria-current="page"] *,
+  [role="radio"][aria-checked="true"] * {
+    color: inherit !important;
+  }
+
+  /* The filled buttons lose their fill: an edge shows where they are. */
+  button:not([role]) {
+    border: 1px solid ButtonBorder;
+  }
+
+  :disabled,
+  [data-disabled] {
+    color: GrayText !important;
+    opacity: 1 !important;
+  }
+
+  :focus-visible {
+    outline-color: Highlight !important;
   }
 }

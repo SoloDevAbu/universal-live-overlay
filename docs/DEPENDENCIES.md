@@ -27,9 +27,11 @@ needs a line here saying why it is safe to sell with.
 | tauri-plugin-global-shortcut | Global keyboard shortcuts (wraps global-hotkey, same project) | MIT OR Apache-2.0 |
 | auto-launch | Launch at sign-in (registry entry on Windows, launch agent on macOS) | MIT |
 | tauri-plugin-single-instance | A second start shows the running app instead | MIT OR Apache-2.0 |
+| tauri-plugin-updater | Asks the update server, checks signatures, runs the installer | MIT OR Apache-2.0 |
+| open | Opens the log folder and the system's privacy settings | MIT |
 | serde, serde_json | Serialization | MIT OR Apache-2.0 |
 | thiserror | Error types | MIT OR Apache-2.0 |
-| tracing | Logging | MIT |
+| tracing, tracing-subscriber | Logging, and the log file | MIT |
 | ts-rs | TypeScript types generated from Rust | MIT |
 | rusqlite | SQLite access | MIT |
 | SQLite (bundled by rusqlite) | Database engine | Public domain |
@@ -55,5 +57,7 @@ is generated for the installers in Phase 12.
 
 Vite, Vitest, TypeScript, Tailwind CSS, Biome, Testing Library, jsdom, Tauri CLI, cargo-deny,
 proptest (property tests of the snapping, drag and zoom arithmetic in `ulo-core`; MIT or Apache-2.0),
-getrandom (throwaway signing keys in tests; MIT or Apache-2.0).
+getrandom (throwaway signing keys in tests; MIT or Apache-2.0),
+minisign (signs the update packages that tests offer; MIT),
+axe-core (accessibility rules in the frontend tests; MPL-2.0, unmodified and not shipped).
 `ulo-bench` (the benchmark harness) is a development tool and is not shipped.

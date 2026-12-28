@@ -45,10 +45,12 @@ costs one swap chain rather than a browser process.
   `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`;
   `license_status`, `license_activate`, `license_remove`; `overlay_recovery_candidates`,
   `overlay_reconnect`; `layouts_list`, `layout_save`, `layout_update`, `layout_rename`,
-  `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`.
+  `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`;
+  `onboarding_needed`, `onboarding_finish`, `permission_settings_open`, `app_restart`,
+  `logs_open`; `update_status`, `update_check`, `update_download`, `update_install`.
   The shortcut and privacy commands are in their phases' sections.
-- Events: `overlays:changed` carries every overlay after any of them changed, and
-  `layouts:changed` every layout.
+- Events: `overlays:changed` carries every overlay after any of them changed, 
+  `layouts:changed` every layout, and `updates:changed` how far an update is.
 
 ## Frontend
 
@@ -161,6 +163,14 @@ edited, and a test pins the content of each one. Only configuration is stored, n
 
 Library crates return typed errors (`thiserror`). Commands map them to `CommandError` and log
 the detail with `tracing`. Logs must not contain window titles, screen content or personal data.
+A log message is a fixed sentence plus codes, numbers and ids. Never log a source, an overlay's
+or layout's name, a path, an address, or the text of an error that comes from outside.
+
+The log file (`logging.rs`) is `app.log` in the app's log directory, at most 512 KB with one older
+file beside it. It hears only the app's own crates, replaces the home directory with `~`, keeps
+only the place of a panic and not its message, and stops a message after 20 repeats in ten
+minutes. `nothing_personal_reaches_the_log` in `ipc_tests.rs` runs the commands with marked names
+and searches the log for them; add new commands to it.
 
 ## macOS decisions (Phase 1M)
 
@@ -665,3 +675,41 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   is opened in the background at startup.
 - **Locks.** The database is never locked while the engine or the shortcuts are asked:
   `LayoutService` reads, lets go, works, and writes.
+
+## Onboarding, permissions, updates and accessibility (Phase 11)
+
+- **The introduction** (`features/onboarding/`) is shown instead of the app until the user has
+  finished or skipped it. The database remembers that (`Fact::IntroductionDone`); a hint in the
+  webview only avoids an empty first moment. Its steps are the welcome, on macOS the
+  permission, the way out of a click-through overlay, and two choices. A tray entry or shortcut
+  that opens a screen ends it. After a restart in the middle, which the permission needs, it goes
+  on at the same step. The settings can show it again.
+- **Permissions** are asked for when the user presses a button that says so, never by themselves.
+  `ScreenRecordingGuide` is the one place that explains the macOS permission, with the request,
+  the way through System Settings, the restart and a new look whenever the window gets the focus
+  back. The capture screen, the settings, the home screen and the introduction use or link to it.
+  The introduction asks only for what every overlay needs.
+- **`permission_settings_open`** takes a permission, not an address, so the webview cannot make
+  the app open anything else.
+- **Updates** are the only thing that goes online (`updates.rs`, `updater.rs`).
+  - `UpdateService` holds the state and the rules, `UpdateSource` the network and installer, so the
+    rules are tested with a stand-in and the real plugin against a local server.
+  - With "Check for updates" off, a check is refused and one under way is broken off. The app looks
+    30 seconds after its start when the last look is a day old, and never before the introduction,
+    which has the switch. It downloads and installs only when the user says so.
+  - `requireSignedVersion` is on: a package has to be signed for the version the server
+    announced, so an old version cannot be offered as a new one.
+  - The key and the server address in `tauri.conf.json` (`plugins.updater`) are empty until the
+    owner has made the key. A build without them says that it never goes online.
+  - Failures the user did not ask for are not shown. After the restart the app says whether the
+    update worked, by comparing its version with `Fact::UpdatingFrom`.
+- **Restarting** (`app_restart`, and installing an update) is `Job::Restart`: overlays are closed
+  the way "Quit" closes them, then the app starts again with its window in front.
+- **Accessibility.** `test/accessibility.test.tsx` runs axe over every screen, state and dialog,
+  and `test/contrast.test.ts` computes the contrast of the tokens in `styles.css`. Edges that show
+  what a control is use `border-control` (3 to 1); `border-border` is decoration. `styles.css`
+  also answers "reduce motion", "more contrast" and the contrast themes of Windows. The first tab
+  stop skips the navigation.
+- **Empty and failed are different.** A list that could not be read says so and offers to try
+  again; it never looks like an empty one (`unreadable` in the layout and shortcut stores).
+  `WindowErrorBoundary` is the last resort when the shell itself fails.

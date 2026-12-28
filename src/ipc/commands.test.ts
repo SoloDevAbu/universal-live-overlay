@@ -11,17 +11,26 @@ import type {
 import {
   acknowledgeStorageRecovery,
   bringOverlaysOnScreen,
+  checkForUpdate,
   closeOverlay,
   createOverlay,
+  downloadUpdate,
+  finishOnboarding,
   getCaptureStatus,
   getPrivacyMode,
   getSettings,
   getStorageStatus,
+  getUpdateStatus,
+  installUpdate,
   isCommandError,
+  isOnboardingNeeded,
   listOverlays,
   listSources,
+  openLogs,
+  openPermissionSettings,
   requestCapturePermission,
   resetSettings,
+  restartApp,
   setPrivacyMode,
   updateOverlay,
   updateSettings,
@@ -217,6 +226,32 @@ describe("capture commands", () => {
     const calls = recordCalls(sources);
     await expect(listSources()).resolves.toEqual(sources);
     expect(calls).toEqual([["sources_list", {}]]);
+  });
+});
+
+describe("first start, help and update commands", () => {
+  it("sends each under its own name", async () => {
+    const calls = recordCalls(null);
+    await isOnboardingNeeded();
+    await finishOnboarding();
+    await openPermissionSettings("screenRecording");
+    await restartApp();
+    await openLogs();
+    await getUpdateStatus();
+    await checkForUpdate();
+    await downloadUpdate();
+    await installUpdate();
+    expect(calls).toEqual([
+      ["onboarding_needed", {}],
+      ["onboarding_finish", {}],
+      ["permission_settings_open", { permission: "screenRecording" }],
+      ["app_restart", {}],
+      ["logs_open", {}],
+      ["update_status", {}],
+      ["update_check", {}],
+      ["update_download", {}],
+      ["update_install", {}],
+    ]);
   });
 });
 

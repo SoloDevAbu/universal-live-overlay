@@ -8,6 +8,7 @@ import {
   SOURCE_KIND_LABELS,
   type SourceKind,
 } from "@/features/overlays/presentation";
+import { ScreenRecordingGuide } from "@/features/permission/ScreenRecordingGuide";
 import type { CaptureTarget } from "@/ipc/bindings/CaptureTarget";
 import type { Rect } from "@/ipc/bindings/Rect";
 import type { Size } from "@/ipc/bindings/Size";
@@ -385,50 +386,19 @@ function PreviewText({ selected, status, message }: PreviewTextProps) {
 
 /** Shown in place of the list while the system has not allowed screen capture (macOS). */
 function PermissionNeeded() {
-  const refused = useCaptureStore((store) => store.permissionRefused);
-  const requestPermission = useCaptureStore((store) => store.requestPermission);
   const refreshSources = useCaptureStore((store) => store.refreshSources);
-  const [asking, setAsking] = useState(false);
-
-  async function run(action: () => Promise<void>) {
-    setAsking(true);
-    try {
-      await action();
-    } finally {
-      setAsking(false);
-    }
-  }
-
   return (
-    <EmptyState
-      icon={<ShieldAlert />}
-      title="Allow screen recording to continue"
-      description={
-        refused ? (
-          <>
-            Open System Settings, then Privacy &amp; Security, then Screen &amp; System Audio
-            Recording, and turn on Universal Live Overlay. macOS applies the change only after you
-            quit the app and open it again.
-          </>
-        ) : (
-          <>
-            The system needs your permission before the app can show your windows and displays.
-            Everything stays on this computer: nothing is recorded, saved or sent anywhere.
-          </>
-        )
-      }
-      action={
-        refused ? (
-          <Button disabled={asking} onClick={() => void run(refreshSources)}>
-            Check again
-          </Button>
-        ) : (
-          <Button variant="primary" disabled={asking} onClick={() => void run(requestPermission)}>
-            Allow screen recording
-          </Button>
-        )
-      }
-    />
+    <div className="mx-auto max-w-xl rounded-xl border border-border border-dashed px-6 py-8">
+      <h2 className="flex items-center gap-2 font-medium">
+        <ShieldAlert className="size-5 text-muted" aria-hidden="true" />
+        Allow screen recording to continue
+      </h2>
+      <p className="mt-1 mb-4 text-muted text-sm">
+        The system needs your permission before the app can show your windows and displays.
+        Everything stays on this computer: nothing is recorded, saved or sent anywhere.
+      </p>
+      <ScreenRecordingGuide onCheck={refreshSources} />
+    </div>
   );
 }
 
@@ -627,7 +597,7 @@ function CropInput({ id, label, min, disabled, value, onChange }: CropInputProps
           if (Number.isFinite(typed)) onChange(Math.max(0, Math.round(typed)));
         }}
         onBlur={() => setDraft(undefined)}
-        className="h-8 w-full cursor-text rounded-md border border-border-strong bg-surface px-2 text-sm disabled:opacity-50"
+        className="h-8 w-full cursor-text rounded-md border border-control bg-surface px-2 text-sm disabled:opacity-50"
       />
     </div>
   );

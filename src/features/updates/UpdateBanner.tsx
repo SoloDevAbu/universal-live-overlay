@@ -1,0 +1,63 @@
+import { ArrowDownToLine } from "lucide-react";
+import { useLocation } from "react-router";
+import { Button } from "@/components/ui";
+import type { UpdateStatus } from "@/ipc/commands";
+import { bannerKey, useUpdatesStore } from "@/stores/updates";
+import { InstallUpdateButton } from "./InstallUpdateButton";
+
+function bannerText({ stage, update, progressPercent }: UpdateStatus): string | undefined {
+  if (!update) return undefined;
+  switch (stage) {
+    case "available":
+      return `Version ${update.version} is available.`;
+    case "downloading":
+      return progressPercent === null
+        ? "Downloading the update…"
+        : `Downloading the update: ${progressPercent}%`;
+    case "ready":
+      return `Version ${update.version} is ready to install.`;
+    default:
+      return undefined;
+  }
+}
+
+/** Says at the top of every screen that there is a new version, until the user puts it off. */
+export function UpdateBanner() {
+  const status = useUpdatesStore((store) => store.status);
+  const putOff = useUpdatesStore((store) => store.putOff);
+  const putOffCurrent = useUpdatesStore((store) => store.putOffCurrent);
+  const download = useUpdatesStore((store) => store.download);
+  // The settings say the same in more detail.
+  const onSettings = useLocation().pathname === "/settings";
+
+  const text = status && !onSettings ? bannerText(status) : undefined;
+  const shown = status && text && bannerKey(status) !== putOff ? text : undefined;
+  // The percentage is seen, but only the start of the download is read out.
+  const spoken = status?.stage === "downloading" && shown ? "Downloading the update…" : shown;
+
+  return (
+    <>
+      <p role="status" className="sr-only">
+        {spoken}
+      </p>
+      {status && shown ? (
+        <section
+          aria-label="App update"
+          className="flex items-center gap-2.5 border-border border-b bg-surface-raised px-8 py-2 text-sm"
+        >
+          <ArrowDownToLine className="size-4 shrink-0 text-accent" aria-hidden="true" />
+          <p className="min-w-0 flex-1">{shown}</p>
+          {status.stage === "available" ? (
+            <Button size="sm" variant="primary" onClick={() => void download()}>
+              Download
+            </Button>
+          ) : null}
+          {status.stage === "ready" ? <InstallUpdateButton size="sm" /> : null}
+          <Button size="sm" variant="ghost" onClick={putOffCurrent}>
+            {status.stage === "downloading" ? "Hide" : "Later"}
+          </Button>
+        </section>
+      ) : null}
+    </>
+  );
+}

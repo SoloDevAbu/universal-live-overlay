@@ -39,7 +39,7 @@ export function ColorField({ labelId, value, onSend }: ColorFieldProps) {
         // Back to the engine's value, unless another colour was picked meanwhile.
         setPicked((current) => (current === hex ? undefined : current));
       }}
-      className="h-7 w-11 rounded-md border border-border-strong bg-surface p-0.5"
+      className="h-7 w-11 rounded-md border border-control bg-surface p-0.5"
     />
   );
 }

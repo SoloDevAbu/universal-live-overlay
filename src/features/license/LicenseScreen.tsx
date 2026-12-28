@@ -236,7 +236,7 @@ function EnterKey({ devices }: { devices: number }) {
           }}
           className={cn(
             "block w-full cursor-text resize-none rounded-md border bg-surface px-2.5 py-2 font-mono text-xs leading-relaxed placeholder:text-muted",
-            error ? "border-danger" : "border-border-strong",
+            error ? "border-danger" : "border-control",
           )}
         />
         {error ? (

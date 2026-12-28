@@ -86,6 +86,8 @@ interface ShortcutsStore {
    * native side has answered.
    */
   statuses: Record<string, ShortcutStatus>;
+  /** The shortcuts could not be read: the defaults on screen are a guess. */
+  unreadable: boolean;
   /** Takes over the list the native side sent. */
   replaceAll: (shortcuts: ShortcutInfo[]) => void;
   /**
@@ -112,8 +114,10 @@ function hasNativeSide(): boolean {
 export const useShortcutsStore = create<ShortcutsStore>()((set, get) => ({
   bindings: defaultBindings(),
   statuses: {},
+  unreadable: false,
   replaceAll: (shortcuts) =>
     set({
+      unreadable: false,
       bindings: Object.fromEntries(shortcuts.map((info) => [info.action, info.accelerator])),
       statuses: Object.fromEntries(shortcuts.map((info) => [info.action, info.status])),
     }),
@@ -131,7 +135,8 @@ export const useShortcutsStore = create<ShortcutsStore>()((set, get) => ({
         if (current && !heardEvent) get().replaceAll(shortcuts);
       },
       () => {
-        // The defaults stay on screen; a change will report the real problem.
+        // The defaults stay on screen, with a word that they may be wrong.
+        if (current && !heardEvent) set({ unreadable: true });
       },
     );
     return () => {

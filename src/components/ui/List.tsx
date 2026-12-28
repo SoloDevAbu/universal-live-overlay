@@ -28,18 +28,31 @@ export interface ListItemProps {
   leading?: ReactNode;
   title: ReactNode;
   description?: ReactNode;
+  /** Show a long description in full, on several lines, instead of cutting it off. */
+  wrapDescription?: boolean;
   /** Controls at the end of the row. */
   actions?: ReactNode;
   className?: string;
 }
 
-export function ListItem({ leading, title, description, actions, className }: ListItemProps) {
+export function ListItem({
+  leading,
+  title,
+  description,
+  wrapDescription = false,
+  actions,
+  className,
+}: ListItemProps) {
   return (
     <li className={cn("flex min-h-13 items-center gap-3 px-3.5 py-2.5", className)}>
       {leading ? <div className="shrink-0 text-muted">{leading}</div> : null}
       <div className="min-w-0 flex-1">
         <div className="truncate font-medium">{title}</div>
-        {description ? <div className="truncate text-muted text-xs">{description}</div> : null}
+        {description ? (
+          <div className={cn("text-muted text-xs", !wrapDescription && "truncate")}>
+            {description}
+          </div>
+        ) : null}
       </div>
       {actions ? <div className="flex shrink-0 items-center gap-1">{actions}</div> : null}
     </li>

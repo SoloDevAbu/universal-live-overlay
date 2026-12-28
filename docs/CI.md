@@ -64,10 +64,12 @@ copy the report from the step's log (see `crates/ulo-bench/baselines/README.md`)
 ## End-to-end test
 
 `scripts/e2e-smoke.mjs` starts the real app on the Windows runner and walks the main flow
-against the real capture engine: unlock Pro with a license key made for the run
+against the real capture engine, with the app cut off from the network by firewall rules:
+step through the introduction, unlock Pro with a license key made for the run
 (the debug build reads the public half from `ULO_LICENSE_PUBLIC_KEY`), list the sources,
 preview a monitor, create an overlay, freeze and hide it, save it in a layout, remove it and
-restore the layout, and check that a setting survives a reload. It runs as steps of
+restore the layout, check that a setting survives a reload, and that the update check says it cannot reach its
+server. It runs as steps of
 the Windows desktop leg, so the app is not compiled a second time, and costs about a minute.
 
 - The script speaks the WebDriver protocol to Microsoft Edge WebDriver directly. On Windows
@@ -79,6 +81,9 @@ the Windows desktop leg, so the app is not compiled a second time, and costs abo
   runner's own when it does and downloads the matching one otherwise.
 - The debug build loads its interface from `localhost:1420`, where the script serves the
   production bundle, built into `e2e-dist` so that `dist` (and with it the Rust build) is untouched.
+- The firewall rules cover the app and its webview, are made only when `CI` is set, and are
+  removed at the end. The test build has an update server under `.invalid` and a throwaway
+  update key, because a build without them offers no updates.
 - Screenshots of the window and of the whole desktop are kept as the `e2e-screenshots`
   artifact of the run, also when the test fails.
 - macOS has no WebDriver for its webview. Its flows are covered by the command tests in

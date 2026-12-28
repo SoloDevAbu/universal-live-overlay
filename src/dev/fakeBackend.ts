@@ -27,6 +27,7 @@ import type {
   SourceCandidate,
   SourceList,
   StorageStatus,
+  UpdateStatus,
 } from "@/ipc/commands";
 import { DEFAULT_SETTINGS } from "@/stores/settings";
 
@@ -92,6 +93,10 @@ export interface FakeBackendOptions {
   tier?: Tier;
   /** Other parts of the license answer, such as a free version with other limits. */
   license?: Partial<LicenseStatus>;
+  /** Whether the user has been through the introduction. They have unless told otherwise. */
+  introduced?: boolean;
+  /** How far an update is. By default nothing newer is known. */
+  updates?: Partial<UpdateStatus>;
 }
 
 /** A saved layout with the overlays in it, as they were when it was saved. */
@@ -114,6 +119,10 @@ export interface FakeBackend {
   hold: (command: string) => () => void;
   setSources: (sources: SourceList) => void;
   setPermission: (permission: PermissionState) => void;
+  introduced: () => boolean;
+  updates: () => UpdateStatus;
+  /** Plays the update service getting on: the status changes, and an event follows. */
+  setUpdates: (status: Partial<UpdateStatus>) => Promise<void>;
   /** Plays the system closing a source: its overlays lose it, and an event follows. */
   loseSource: (overlayId: number) => Promise<void>;
   /** Where the main window's content area is, in desktop pixels. */
@@ -173,7 +182,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     platform: "windows",
     arch: "x86_64",
     captureSupported: true,
-    schemaVersion: 5,
+    schemaVersion: 6,
     ...options.appInfo,
   };
   let settings: Settings = { ...DEFAULT_SETTINGS, ...options.settings };
@@ -189,6 +198,17 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let clock = 1_800_000_000;
   let privacyMode = false;
   let license: LicenseStatus = { ...licenseStatus(options.tier ?? "pro"), ...options.license };
+  let introduced = options.introduced ?? true;
+  let updates: UpdateStatus = {
+    supported: true,
+    stage: "idle",
+    update: null,
+    progressPercent: null,
+    problem: null,
+    checkedAt: null,
+    updatedFrom: null,
+    ...options.updates,
+  };
   const failures = new Map<string, CommandError[]>();
   let shortcuts: Record<string, string | null> = { ...SHORTCUT_DEFAULTS };
   const holds = new Map<string, Promise<void>>();
@@ -204,6 +224,21 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
 
   async function changed() {
     await emit("overlays:changed", overlays);
+  }
+
+  async function setUpdates(status: Partial<UpdateStatus>): Promise<UpdateStatus> {
+    updates = { ...updates, ...status };
+    await emit("updates:changed", updates);
+    return updates;
+  }
+
+  /** The next step of an update. How it ends is for the test to play, with `setUpdates`. */
+  function advance(stage: UpdateStatus["stage"], needsNetwork: boolean): Promise<UpdateStatus> {
+    if (!updates.supported) fail("unsupported", "This build of the app does not look for updates.");
+    if (needsNetwork && !settings.checkForUpdates) {
+      fail("updatesOff", "Checking for updates is switched off in the settings.");
+    }
+    return setUpdates({ stage, problem: null });
   }
 
   function describe(target: CreateOverlay["target"]) {
@@ -454,6 +489,9 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           fail("invalidInput", "resolutionScalePercent must be between 25 and 100.");
         }
         settings = { ...settings, ...patch };
+        if (patch.checkForUpdates === false && updates.stage !== "ready") {
+          await setUpdates({ stage: "idle", update: null, progressPercent: null, problem: null });
+        }
         return settings;
       }
       case "settings_reset":
@@ -643,6 +681,27 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           });
         await changed();
         return undefined;
+      case "onboarding_needed":
+        return !introduced;
+      case "onboarding_finish":
+        introduced = true;
+        return undefined;
+      case "permission_settings_open":
+        if (appInfo.platform !== "macos") {
+          fail("unsupported", "This system does not ask for this permission.");
+        }
+        return undefined;
+      case "app_restart":
+      case "logs_open":
+        return undefined;
+      case "update_status":
+        return updates;
+      case "update_check":
+        return advance("checking", true);
+      case "update_download":
+        return advance("downloading", true);
+      case "update_install":
+        return advance("installing", false);
       // The window calls the capture preview makes to find its place on screen.
       case "plugin:window|inner_position":
         return { x: windowGeometry.x, y: windowGeometry.y };
@@ -683,6 +742,11 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     },
     setPermission: (next) => {
       permission = next;
+    },
+    introduced: () => introduced,
+    updates: () => updates,
+    setUpdates: async (status) => {
+      await setUpdates(status);
     },
     loseSource: async (overlayId) => {
       overlays = overlays.map((overlay) =>

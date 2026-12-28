@@ -13,11 +13,15 @@ import {
 } from "@/components/ui";
 import { ProSettingRow } from "@/features/license/ProSettingRow";
 import { REFRESH_RATE_OPTIONS, WINDOWS_EXCLUSION_NOTE } from "@/features/overlays/presentation";
+import { ScreenRecordingGuide } from "@/features/permission/ScreenRecordingGuide";
+import { UpdateRow } from "@/features/updates/UpdateRow";
 import type { Appearance } from "@/ipc/bindings/Appearance";
 import type { Feature } from "@/ipc/bindings/Feature";
-import type { Settings } from "@/ipc/commands";
+import { openLogs, type Settings } from "@/ipc/commands";
+import { describeError } from "@/lib/errors";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
+import { useOnboardingStore } from "@/stores/onboarding";
 import { DEFAULT_SETTINGS, useSettingsStore } from "@/stores/settings";
 import { useStorageStore } from "@/stores/storage";
 import { showToast } from "@/stores/toasts";
@@ -276,9 +280,14 @@ export function SettingsScreen() {
           {toggleRow(
             "checkForUpdates",
             "Check for updates",
-            "The only time the app goes online. Turn it off to stay fully offline.",
+            "The app looks once a day and tells you. It is the only time it goes online. Turn it off to stay fully offline.",
           )}
+          <UpdateRow />
         </Rows>
+      </Section>
+
+      <Section title="Help">
+        <Help />
       </Section>
 
       <Section title="About">
@@ -320,46 +329,80 @@ function Rows({ children }: { children: React.ReactNode }) {
 function PermissionStatus() {
   const appInfo = useAppInfoStore((store) => store.state);
   const capture = useCaptureStore((store) => store.status);
-  const refused = useCaptureStore((store) => store.permissionRefused);
-  const requestPermission = useCaptureStore((store) => store.requestPermission);
-  const [asking, setAsking] = useState(false);
+  const loadStatus = useCaptureStore((store) => store.loadStatus);
 
   if (appInfo.status !== "ready" || !capture) {
     return <p className="text-muted text-sm">Checking…</p>;
   }
-  const supported = capture.capabilities.captureSupported;
-  const denied = supported && capture.permission === "denied";
-  const text = !supported ? "Not available on this system" : denied ? "Not allowed" : "Allowed";
+  const { captureSupported, needsPermission } = capture.capabilities;
+  const denied = captureSupported && capture.permission === "denied";
+  const text = !captureSupported
+    ? "Not available on this system"
+    : denied
+      ? "Not allowed"
+      : "Allowed";
 
   return (
     <Rows>
       <li className="px-3.5 py-2.5">
         <div className="flex items-center justify-between gap-6">
           <span className="font-medium">Screen capture</span>
-          <span className="flex items-center gap-3">
-            <span className={supported && !denied ? "text-success" : "text-danger"}>{text}</span>
-            {denied && !refused ? (
-              <Button
-                size="sm"
-                disabled={asking}
-                onClick={() => {
-                  setAsking(true);
-                  void requestPermission().finally(() => setAsking(false));
-                }}
-              >
-                Allow screen recording
-              </Button>
-            ) : null}
+          <span className={captureSupported && !denied ? "text-success" : "text-danger"}>
+            {text}
           </span>
         </div>
-        {capture.capabilities.needsPermission ? (
+        {needsPermission && denied ? (
+          <div className="mt-3">
+            <ScreenRecordingGuide onCheck={loadStatus} />
+          </div>
+        ) : needsPermission ? (
           <p className="mt-1 text-muted text-xs">
-            {denied
-              ? "Open System Settings, then Privacy & Security, then Screen & System Audio Recording, and turn on Universal Live Overlay. macOS applies the change only after you quit the app and open it again."
-              : "To change this, open System Settings, then Privacy & Security, then Screen & System Audio Recording."}
+            To change this, open System Settings, then Privacy & Security, then Screen & System
+            Audio Recording.
           </p>
         ) : null}
       </li>
+    </Rows>
+  );
+}
+
+/** Getting help: the introduction once more, and the log for whoever helps. */
+function Help() {
+  const showAgain = useOnboardingStore((store) => store.showAgain);
+  return (
+    <Rows>
+      <SettingRow
+        label="Introduction"
+        description="What the app does, the way out of any situation, and the first choices."
+      >
+        {({ descriptionId }) => (
+          <Button size="sm" aria-describedby={descriptionId} onClick={showAgain}>
+            Show again
+          </Button>
+        )}
+      </SettingRow>
+      <SettingRow
+        label="Log file"
+        description="Notes what went wrong, for when you ask for help. It holds no window titles and nothing from your screen, and it is never sent anywhere by the app."
+      >
+        {({ descriptionId }) => (
+          <Button
+            size="sm"
+            aria-describedby={descriptionId}
+            onClick={() => {
+              openLogs().catch((error: unknown) =>
+                showToast({
+                  tone: "error",
+                  title: "The log could not be shown",
+                  description: describeError(error),
+                }),
+              );
+            }}
+          >
+            Open folder
+          </Button>
+        )}
+      </SettingRow>
     </Rows>
   );
 }

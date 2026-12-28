@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { applyTheme } from "./lib/theme";
+import { useOnboardingStore } from "./stores/onboarding";
 import { useSettingsStore } from "./stores/settings";
 import "./styles.css";
 
@@ -19,6 +20,7 @@ async function start(container: HTMLElement) {
     const { loadDemoData } = await import("./dev/demo");
     loadDemoData();
   }
+  useOnboardingStore.getState().prepare();
   createRoot(container).render(
     <StrictMode>
       <App />

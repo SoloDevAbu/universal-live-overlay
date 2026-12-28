@@ -23,7 +23,7 @@ export function TextField({ label, error, className, ...props }: TextFieldProps)
         aria-describedby={error ? errorId : undefined}
         className={cn(
           "h-8 w-full cursor-text rounded-md border bg-surface px-2.5 text-sm placeholder:text-muted",
-          error ? "border-danger" : "border-border-strong",
+          error ? "border-danger" : "border-control",
         )}
         {...props}
       />

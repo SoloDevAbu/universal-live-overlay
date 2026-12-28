@@ -27,6 +27,7 @@ describe("Settings", () => {
       "Permissions",
       "Startup",
       "Updates",
+      "Help",
       "About",
       "Reset",
     ]) {
@@ -245,5 +246,16 @@ describe("Settings", () => {
     expect(await screen.findByText(/Your saved settings could not be read/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
     expect(screen.getByRole("switch", { name: "Open at login" })).toBeEnabled();
+  });
+
+  it("opens the folder of the log file, and says so when that fails", async () => {
+    const backend = mockBackend();
+    const { user } = renderApp("/settings");
+    await user.click(screen.getByRole("button", { name: "Open folder" }));
+    expect(backend.callsOf("logs_open")).toHaveLength(1);
+
+    backend.failNext("logs_open", { code: "internal", message: "It could not be opened." });
+    await user.click(screen.getByRole("button", { name: "Open folder" }));
+    expect(await screen.findByText("It could not be opened.")).toBeInTheDocument();
   });
 });
