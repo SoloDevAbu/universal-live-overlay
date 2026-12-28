@@ -124,6 +124,21 @@ describe("Update banner", () => {
     );
   });
 
+  it("comes back to say that the download failed, also when it was hidden", async () => {
+    const backend = mockBackend({ updates: { stage: "available", update: UPDATE } });
+    const { user } = renderApp("/");
+    await user.click(await screen.findByRole("button", { name: "Download" }));
+    await user.click(await screen.findByRole("button", { name: "Hide" }));
+    expect(screen.queryByRole("region", { name: "App update" })).toBeNull();
+
+    await act(() => backend.setUpdates({ stage: "available", problem: "notGenuine" }));
+    const banner = await screen.findByRole("region", { name: "App update" });
+    expect(banner).toHaveTextContent(/could not be confirmed as genuine/);
+    expect(within(banner).getByRole("button", { name: "Download" })).toBeEnabled();
+    await user.click(within(banner).getByRole("button", { name: "Later" }));
+    expect(screen.queryByRole("region", { name: "App update" })).toBeNull();
+  });
+
   it("does not repeat what the settings screen says", async () => {
     mockBackend({ updates: { stage: "available", update: UPDATE } });
     renderApp("/settings");

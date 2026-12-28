@@ -30,11 +30,14 @@ interface UpdatesStore {
   putOffCurrent: () => void;
 }
 
-/** What "Later" applies to: this version, and once it is downloaded that again. */
+/**
+ * What "Later" applies to: this version, once it is downloaded that again,
+ * and a failure of what the user asked for, which they have to hear about.
+ */
 export function bannerKey(status: UpdateStatus): string | undefined {
   if (!status.update) return undefined;
   const ready = status.stage === "ready" || status.stage === "installing";
-  return `${status.update.version}:${ready ? "ready" : "available"}`;
+  return [status.update.version, ready ? "ready" : "available", status.problem].join(":");
 }
 
 /** Said once, in the first moments after an update. */

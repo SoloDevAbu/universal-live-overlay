@@ -4,6 +4,7 @@ import { Button } from "@/components/ui";
 import type { UpdateStatus } from "@/ipc/commands";
 import { bannerKey, useUpdatesStore } from "@/stores/updates";
 import { InstallUpdateButton } from "./InstallUpdateButton";
+import { PROBLEM_TEXT } from "./problemText";
 
 function bannerText({ stage, update, progressPercent }: UpdateStatus): string | undefined {
   if (!update) return undefined;
@@ -34,11 +35,12 @@ export function UpdateBanner() {
   const shown = status && text && bannerKey(status) !== putOff ? text : undefined;
   // The percentage is seen, but only the start of the download is read out.
   const spoken = status?.stage === "downloading" && shown ? "Downloading the update…" : shown;
+  const problem = status?.problem && shown ? PROBLEM_TEXT[status.problem] : undefined;
 
   return (
     <>
       <p role="status" className="sr-only">
-        {spoken}
+        {spoken} {problem}
       </p>
       {status && shown ? (
         <section
@@ -46,7 +48,10 @@ export function UpdateBanner() {
           className="flex items-center gap-2.5 border-border border-b bg-surface-raised px-8 py-2 text-sm"
         >
           <ArrowDownToLine className="size-4 shrink-0 text-accent" aria-hidden="true" />
-          <p className="min-w-0 flex-1">{shown}</p>
+          <p className="min-w-0 flex-1">
+            {shown}
+            {problem ? <span className="block text-danger">{problem}</span> : null}
+          </p>
           {status.stage === "available" ? (
             <Button size="sm" variant="primary" onClick={() => void download()}>
               Download

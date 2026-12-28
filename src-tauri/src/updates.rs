@@ -58,13 +58,17 @@ impl CancelToken {
         }
     }
 
+    /// From now on the token counts as cancelled. Returns what breaks off the
+    /// work, for a caller that holds a lock and wants to let go of it first.
+    fn mark(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut state = self.state();
+        state.cancelled = true;
+        state.abort.take()
+    }
+
+    #[cfg(test)]
     pub fn cancel(&self) {
-        let abort = {
-            let mut state = self.state();
-            state.cancelled = true;
-            state.abort.take()
-        };
-        if let Some(abort) = abort {
+        if let Some(abort) = self.mark() {
             abort();
         }
     }
@@ -239,7 +243,7 @@ impl UpdateService {
     /// way. An update that is already downloaded can still be installed,
     /// because that needs no network.
     pub fn set_allowed(&self, allowed: bool) {
-        let cancelled = self.change(|state| {
+        let abort = self.change(|state| {
             if state.allowed == allowed {
                 return None;
             }
@@ -256,10 +260,12 @@ impl UpdateService {
             state.status.update = None;
             state.status.progress_percent = None;
             state.status.problem = None;
-            state.running.take()
+            // Marked under the lock, so work that ends at this moment sees it
+            // and leaves the status alone.
+            state.running.take()?.mark()
         });
-        if let Some(token) = cancelled {
-            token.cancel();
+        if let Some(abort) = abort {
+            abort();
         }
         self.wake(Wake::Look);
     }
@@ -535,6 +541,8 @@ pub mod testing {
         online: Vec<&'static str>,
         /// While set, a request waits until it is cancelled or this is unset.
         held: bool,
+        /// The request that is waiting because of that.
+        waiting: Option<CancelToken>,
     }
 
     /// An update server in memory. Without a scripted answer it is offline,
@@ -580,10 +588,18 @@ pub mod testing {
             let shared = self.0.clone();
             cancel.on_cancel(move || shared.1.notify_all());
             let mut script = self.script();
+            script.waiting = Some(cancel.clone());
             while script.held && !cancel.is_cancelled() {
                 let waited = self.0.1.wait_timeout(script, Duration::from_millis(5));
                 script = waited.unwrap_or_else(PoisonError::into_inner).0;
             }
+            script.waiting = None;
+        }
+
+        /// Whether a request is under way that nobody has cancelled.
+        pub fn is_busy(&self) -> bool {
+            let waiting = self.script().waiting.clone();
+            waiting.is_some_and(|token| !token.is_cancelled())
         }
     }
 
@@ -665,6 +681,7 @@ mod tests {
         ) -> Self {
             let (sender, announced) = mpsc::channel();
             let sender = Mutex::new(sender);
+            let online = source.clone();
             let closed = Arc::new(AtomicUsize::new(0));
             let restarted = Arc::new(AtomicUsize::new(0));
             let count = |counter: &Arc<AtomicUsize>| {
@@ -676,6 +693,11 @@ mod tests {
             let hooks = UpdateHooks {
                 storage: storage_hook(storage.clone()),
                 announce: Box::new(move |status| {
+                    // Work that could still end after this would change it back.
+                    assert!(
+                        status.stage != UpdateStage::Idle || !online.is_busy(),
+                        "idle while a request may still answer"
+                    );
                     let _ = sender.lock().expect("sender").send(status.clone());
                 }),
                 close: Arc::new(count(&closed)),

@@ -1,19 +1,11 @@
 import { Button } from "@/components/ui";
-import type { UpdateProblem } from "@/ipc/bindings/UpdateProblem";
 import type { UpdateStatus } from "@/ipc/commands";
 import { formatDate } from "@/lib/format";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useSettingsStore } from "@/stores/settings";
 import { useUpdatesStore } from "@/stores/updates";
 import { InstallUpdateButton } from "./InstallUpdateButton";
-
-const PROBLEM_TEXT: Record<UpdateProblem, string> = {
-  offline: "The update server could not be reached. Check your internet connection and try again.",
-  badAnswer: "The update server gave an answer the app does not understand. Try again later.",
-  notGenuine:
-    "The download could not be confirmed as genuine, so it was thrown away. Nothing was installed. Try again later.",
-  installFailed: "The update could not be installed. You still have the version from before.",
-};
+import { PROBLEM_TEXT } from "./problemText";
 
 function stateText(status: UpdateStatus, allowed: boolean): string {
   const version = status.update?.version;

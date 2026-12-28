@@ -229,7 +229,9 @@ impl LogFile {
         let path = self.directory.join(FILE);
         // Copied and emptied, not renamed: Windows does not rename an open file.
         std::fs::copy(&path, self.directory.join(PREVIOUS_FILE))?;
-        self.file.set_len(0)?;
+        // Through a handle of its own: on Windows one for appending may not empty
+        // the file. What is appended after this starts at the beginning.
+        OpenOptions::new().write(true).truncate(true).open(&path)?;
         self.written = 0;
         Ok(())
     }

@@ -24,7 +24,7 @@ export function Switch({ className, ...props }: SwitchProps) {
       )}
       {...props}
     >
-      <RadixSwitch.Thumb className="block size-4 rounded-full bg-white shadow-sm transition-transform data-[state=checked]:translate-x-4" />
+      <RadixSwitch.Thumb className="block size-4 rounded-full bg-surface shadow-sm data-[state=checked]:bg-accent-contrast transition-transform data-[state=checked]:translate-x-4" />
     </RadixSwitch.Root>
   );
 }

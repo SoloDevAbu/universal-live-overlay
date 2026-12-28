@@ -1349,14 +1349,13 @@ fn switched_off_in_the_introduction_the_app_never_looks_for_updates() {
 
 #[test]
 fn a_database_that_was_damaged_does_not_bring_the_introduction_back() {
-    let app = TestApp::start("damaged");
-    let (directory, seller, updates) = (app.directory.clone(), app.seller(), app.updates());
-    let mut app = app;
-    app.directory = std::path::PathBuf::new();
-    drop(app);
-    for file in std::fs::read_dir(&directory).expect("read directory") {
-        std::fs::write(file.expect("entry").path(), "no database").expect("damage");
-    }
+    // A folder of its own: Windows does not let anyone write over the
+    // database of an app that ran in this process.
+    let other = TestApp::start("damaged");
+    let (seller, updates) = (other.seller(), other.updates());
+    let directory = other.directory.join("damaged");
+    std::fs::create_dir(&directory).expect("create directory");
+    std::fs::write(directory.join(crate::DATABASE_FILE), "no database").expect("damage");
     let start = || {
         TestApp::start_in(
             directory.clone(),
