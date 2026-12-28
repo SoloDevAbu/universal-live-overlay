@@ -490,6 +490,23 @@ fn a_part_that_a_smaller_window_cuts_off_does_not_keep_it_from_coming_back() {
     end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
     assert!(engine.recover());
     assert_eq!(info(&engine, overlay.id).config.crop, Some(strip));
+
+    // Narrower still, and picked by hand: the same window never shows more
+    // than the part that was chosen.
+    fake.set_sources(with_player_windows([WindowInfo {
+        bounds: Rect::new(0, 0, 1215, 720),
+        ..window(101, "Another title")
+    }]));
+    end(
+        &mut engine,
+        &fake,
+        WINDOW,
+        SessionEndReason::StoppedBySystem,
+    );
+    let back = engine
+        .reconnect_overlay_to(overlay.id, WINDOW)
+        .expect("choose");
+    assert_eq!(back.config.crop, Some(strip));
 }
 
 #[test]

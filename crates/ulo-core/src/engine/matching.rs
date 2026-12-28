@@ -34,7 +34,7 @@ use crate::engine::overlay::OverlaySource;
 use crate::engine::source::{
     CaptureTarget, MonitorInfo, SensitiveText, SourceInfo, SourceList, WindowInfo,
 };
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Size};
 
 /// How close a source comes to the one an overlay lost, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
@@ -115,23 +115,24 @@ impl OverlaySource {
         let Some(crop) = crop else {
             return true;
         };
-        let about = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE;
+        let Some(then) = self.size else {
+            return false;
+        };
         let now = found.size();
-        let same_size = self
-            .size
-            .is_some_and(|then| about(then.width, now.width) && about(then.height, now.height));
-        // Some of it may be cut off, by this difference or by a window that
-        // was made smaller earlier. What is left has to be at least half of
-        // what the user chose, and more than the border that a picture can
-        // lack: a crop outside the picture would show all of it.
-        let enough =
-            |rest: u32, all: u32| rest == all || rest >= SIZE_TOLERANCE && rest >= all.div_ceil(2);
-        same_size
-            && crop
-                .clamped_to(Rect::new(0, 0, now.width, now.height))
-                .is_some_and(|rest| {
-                    enough(rest.width, crop.width) && enough(rest.height, crop.height)
-                })
+        let about = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE;
+        let Some(rest) = visible_part(crop, now) else {
+            return false;
+        };
+        let last = visible_part(crop, then);
+        // Some of it may be cut off: no more than when it was last seen, or
+        // up to half of what the user chose.
+        let enough = |rest: u32, all: u32, last: Option<u32>| {
+            rest >= all.div_ceil(2) || last.is_some_and(|last| rest >= last)
+        };
+        about(then.width, now.width)
+            && about(then.height, now.height)
+            && enough(rest.width, crop.width, last.map(|part| part.width))
+            && enough(rest.height, crop.height, last.map(|part| part.height))
     }
 
     /// Whether another source in the list fits this description as well as
@@ -236,6 +237,15 @@ impl OverlaySource {
 
 /// How alike two titles must be to be listed as similar, in percent.
 const SIMILAR_PERCENT: u32 = 50;
+
+/// What can be seen of `crop` in a source of this size. A narrow rest at the
+/// edge does not count: a picture can lack a border that is listed, and where
+/// a crop lies outside the picture all of the source is shown.
+pub(crate) fn visible_part(crop: Rect, size: Size) -> Option<Rect> {
+    let rest = crop.clamped_to(Rect::new(0, 0, size.width, size.height))?;
+    let enough = |rest: u32, all: u32| rest == all || rest > SIZE_TOLERANCE;
+    (enough(rest.width, crop.width) && enough(rest.height, crop.height)).then_some(rest)
+}
 
 /// How much a source may differ in size, in pixels, for a crop to mean the
 /// same area. The listed size of a window and that of its picture are not
@@ -530,9 +540,12 @@ mod tests {
         assert_eq!(fits(1180, edge), Some(9));
         assert_eq!(fits(1180, Rect::new(1160, 0, 24, 24)), None);
         assert_eq!(fits(1180, Rect::new(1190, 0, 10, 10)), None);
-        // Some of it was cut off before, up to half of it.
-        assert_eq!(fits(1200, Rect::new(1000, 0, 400, 100)), Some(9));
-        assert_eq!(fits(1200, Rect::new(1000, 0, 402, 100)), None);
+        // What was cut off when it was last seen is no reason, more is.
+        assert_eq!(fits(1200, Rect::new(1000, 0, 900, 100)), Some(9));
+        assert_eq!(fits(1190, Rect::new(1000, 0, 380, 100)), Some(9));
+        assert_eq!(fits(1190, Rect::new(1000, 0, 382, 100)), None);
+        // So little may be a border that the picture lacks.
+        assert_eq!(fits(1200, Rect::new(1168, 0, 64, 100)), None);
         assert_eq!(fits(1200, Rect::new(5000, 0, 10, 10)), None);
         // All of it is there again.
         assert_eq!(fits(1230, Rect::new(1202, 0, 24, 24)), Some(9));

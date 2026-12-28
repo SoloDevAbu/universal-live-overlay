@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::desktop::DesktopLayout;
 use crate::engine::backend::{BackendError, CaptureBackend, SessionEndReason};
 use crate::engine::lifecycle::Lifecycle;
-use crate::engine::matching::{Search, SourceCandidate, holds};
+use crate::engine::matching::{Search, SourceCandidate, holds, visible_part};
 use crate::engine::overlay::{OverlayConfig, OverlayId, OverlayInfo, OverlayPatch, OverlaySource};
 use crate::engine::runtime::{Engine, EngineError, Entry};
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
@@ -98,11 +98,15 @@ impl Recovery {
 /// stays as the user chose it where only a little of it is missing: the
 /// backends limit it to the picture, and the source may well be as large as
 /// before the next time. Of a monitor with a lower resolution the rest of
-/// the area will do. A window that is too small is shown whole, unless it is
-/// only minimized: then its size says nothing, and the part is there again
-/// when the window is opened.
+/// the area will do. Another window that is too small is shown whole, unless
+/// it is only minimized: then its size says nothing, and the part is there
+/// again when the window is opened.
 fn crop_on(source: &SourceInfo, lost: &OverlaySource, crop: Option<Rect>) -> Option<Rect> {
-    if holds(source, crop) || lost.keeps_part(source, crop) {
+    let same = lost.target == source.target();
+    if holds(source, crop)
+        || lost.keeps_part(source, crop)
+        || same && crop.is_some_and(|area| visible_part(area, source.size()).is_some())
+    {
         return crop;
     }
     match source {

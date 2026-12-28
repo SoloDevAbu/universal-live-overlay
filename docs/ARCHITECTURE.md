@@ -627,9 +627,9 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
     unplugged.
   - An overlay of a part of a source needs the source in about the size it had
     (`OverlaySource::size`). In another size the same rectangle shows something else, perhaps
-    what it was chosen to leave out. A few pixels less
-    may cut off some of a part at the edge, up to half of it; the chosen crop is kept. So a screen region waits for its resolution, unless the
-    user reconnects it.
+    what it was chosen to leave out. So a screen region waits for its resolution, unless the
+    user reconnects it. A few pixels less may cut off some of a part at the edge: up to half of
+    it, or as much as was cut off when it was last seen. The crop stays as the user chose it.
 - **Everything else is the user's.** The overlay opens as `sourceLost` with the reason
   `notRestored`, and its window stays off the screen: there is no picture to show.
   `overlay_recovery_candidates` ranks the sources, and `overlay_reconnect` with a target takes

@@ -191,29 +191,34 @@ impl Capabilities {
     ) -> Result<(), NeedsPro> {
         let is_monitor =
             |config: &OverlayConfig| matches!(config.source.target, CaptureTarget::Monitor { .. });
-        // A crop can reach beyond a source that has become smaller. One that
-        // lies outside altogether is not applied: the whole source is shown.
-        let covers = |crop: Rect, size: Size| {
-            crop.clamped_to(Rect::new(0, 0, size.width, size.height))
-                .is_none_or(|seen| seen.width >= size.width && seen.height >= size.height)
-        };
+        // A crop can reach beyond a source that has become smaller.
+        let seen =
+            |crop: Rect, size: Size| crop.clamped_to(Rect::new(0, 0, size.width, size.height));
+        let covers =
+            |seen: Rect, size: Size| seen.width >= size.width && seen.height >= size.height;
         // Only the same monitor is something the overlay already had.
         let same_source = before.filter(|config| config.source.target == after.source.target);
 
-        let was_whole = same_source.is_some_and(|config| {
-            config
-                .crop
-                .is_none_or(|crop| sizes.before.is_some_and(|size| covers(crop, size)))
+        // It had what it shows if it covered the monitor, or if its region is
+        // the one it already had, whatever has become of the monitor.
+        let had_it = same_source.is_some_and(|config| {
+            config.crop == after.crop
+                || config.crop.is_none_or(|crop| match sizes.before {
+                    Some(size) => seen(crop, size).is_some_and(|part| covers(part, size)),
+                    None => false,
+                })
         });
         let is_whole = after.crop.is_none_or(|crop| match sizes.after {
-            Some(size) => covers(crop, size),
+            // One that lies outside altogether is not applied: the whole
+            // monitor is shown.
+            Some(size) => seen(crop, size).is_none_or(|part| covers(part, size)),
             // The monitor is away, so nobody knows whether the region covers
             // it. One no larger than before is certainly nothing new.
             None => !same_source
                 .and_then(|config| config.crop)
                 .is_some_and(|was| crop.width <= was.width && crop.height <= was.height),
         });
-        if is_monitor(after) && is_whole && !was_whole {
+        if is_monitor(after) && is_whole && !had_it {
             self.require(Feature::MonitorCapture)?;
         }
 
@@ -565,6 +570,13 @@ mod tests {
         assert_eq!(FREE.check_overlay(None, &beyond, SIZE), Ok(()));
         beyond.crop = Some(Rect::new(1920, 0, 100, 100));
         assert_eq!(FREE.check_overlay(None, &beyond, SIZE), refused);
+        // That is not a whole monitor the user had before.
+        let whole = overlay(CaptureTarget::monitor(1));
+        assert_eq!(FREE.check_overlay(Some(&beyond), &whole, SIZE), refused);
+        // And it does not keep them from changing something else.
+        let mut moved = beyond.clone();
+        moved.frame.x += 10;
+        assert_eq!(FREE.check_overlay(Some(&beyond), &moved, SIZE), Ok(()));
         // All of a window is free.
         let mut mirrored = window();
         mirrored.crop = region.crop;
