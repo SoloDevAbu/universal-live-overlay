@@ -420,6 +420,11 @@ impl OverlayView {
         hands.scale_percent = scale_percent;
         if !manner.forwards_input() {
             interrupt(hands);
+            if before.forwards_input()
+                && let Some(binding) = &hands.binding
+            {
+                lock(&binding.forwarder).withdraw(binding.overlay);
+            }
         }
         if before.interactive
             && !manner.interactive

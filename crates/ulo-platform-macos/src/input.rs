@@ -98,6 +98,8 @@ pub(crate) trait InputSystem {
     fn display(&mut self, id: u32) -> Option<PointRect>;
     /// Whether a process shows password and permission prompts.
     fn is_security_prompt(&mut self, process: i32) -> bool;
+    /// Whether a process is the Dock.
+    fn is_dock(&mut self, process: i32) -> bool;
     fn post(&mut self, process: i32, event: &CGEvent);
 }
 
@@ -125,6 +127,10 @@ impl InputSystem for WindowServer {
     fn is_security_prompt(&mut self, process: i32) -> bool {
         // A process that cannot be named is not trusted to be harmless.
         program_name(process).is_none_or(|name| SECURITY_PROMPTS.contains(&name.as_str()))
+    }
+
+    fn is_dock(&mut self, process: i32) -> bool {
+        program_name(process).is_some_and(|name| name == "Dock")
     }
 
     fn post(&mut self, process: i32, event: &CGEvent) {
@@ -265,8 +271,9 @@ impl<S: InputSystem> EventInput<S> {
             }
             if window.layer >= SYSTEM_LAYERS && window.layer != MENU_LAYER {
                 // The Dock keeps a clear window over the whole display. Any
-                // other one here is the system's own and really in the way.
-                if covers(window.bounds, display) {
+                // other one here is really in the way, such as a screen
+                // that an application shows a presentation on.
+                if covers(window.bounds, display) && self.system.is_dock(window.process) {
                     continue;
                 }
                 break;
@@ -334,7 +341,17 @@ impl<S: InputSystem> EventInput<S> {
             PointerButton::Right => NSEventType::RightMouseDown,
             PointerButton::Middle => NSEventType::OtherMouseDown,
         };
-        self.mouse(target, input, receiver, kind, Some(press))
+        let posted = self.mouse(target, input, receiver, kind, Some(press));
+        if posted.is_err()
+            && let Some(press) = self
+                .presses
+                .get_mut(&target.overlay)
+                .and_then(|presses| presses.last_mut())
+        {
+            // What belongs to a press that never came goes nowhere either.
+            press.receiver = None;
+        }
+        posted
     }
 
     fn up(
@@ -423,9 +440,16 @@ impl<S: InputSystem> EventInput<S> {
         x: i32,
         y: i32,
     ) -> Result<(), InputRefusal> {
+        // Looked up afresh like a press: on a display another window can be
+        // in front at this point than where the pointer was a moment ago.
         let receiver = match self.pressed(target).and_then(|press| press.receiver) {
             Some(receiver) => receiver,
-            None => self.find_hovered(target, input)?,
+            None if !self.system.is_permitted() => return Err(InputRefusal::PermissionMissing),
+            None => {
+                let found = self.find(target, input)?;
+                self.hovered = Some(found);
+                found.receiver
+            }
         };
         let at = place(target, input, receiver.source);
         // There is no way to make a scroll event for a window. One that says
@@ -526,9 +550,17 @@ fn event_in_window(
         return Some(event);
     }
     // While the displays are being rearranged it can still have the height
-    // from before. A click at a wrong place is worse than none.
+    // from before. A click at a wrong place is worse than none, but a button
+    // that never comes up is worse than one that does so at a wrong place.
     let made = CGEvent::location(Some(&event));
-    make(height + made.y - inside.1).filter(|event| is_there(event))
+    let releases = [
+        NSEventType::LeftMouseUp,
+        NSEventType::RightMouseUp,
+        NSEventType::OtherMouseUp,
+    ];
+    make(height + made.y - inside.1)
+        .filter(|again| is_there(again))
+        .or_else(|| releases.contains(&kind).then_some(event))
 }
 
 /// Where an input is in global points, on a source that is at `source`.
@@ -586,6 +618,7 @@ mod tests {
 
     const PROCESS: i32 = 4242;
     const OTHER: i32 = 4343;
+    const DOCK: i32 = 4444;
     const DISPLAY: PointRect = PointRect {
         x: 0.0,
         y: 0.0,
@@ -609,6 +642,7 @@ mod tests {
         permitted: bool,
         windows: Vec<WindowRecord>,
         prompts: Vec<i32>,
+        dock: Option<i32>,
         posted: Vec<(i32, objc2_core_foundation::CFRetained<CGEvent>)>,
     }
 
@@ -631,6 +665,9 @@ mod tests {
         }
         fn is_security_prompt(&mut self, process: i32) -> bool {
             self.prompts.contains(&process)
+        }
+        fn is_dock(&mut self, process: i32) -> bool {
+            self.dock == Some(process)
         }
         fn post(&mut self, process: i32, event: &CGEvent) {
             let event = CGEvent::new_copy(Some(event)).expect("copy");
@@ -842,7 +879,7 @@ mod tests {
         let everything = DISPLAY;
         let mut injector = injector(vec![
             // The Dock's clear window and one of the app's own overlays.
-            window(1, OTHER, 20, everything),
+            window(1, DOCK, 20, everything),
             window(2, own, 3, rect(0.0, 0.0, 600.0, 600.0)),
             // The menu bar.
             window(3, OTHER, 24, rect(0.0, 0.0, 1512.0, 24.0)),
@@ -851,6 +888,7 @@ mod tests {
             window(6, OTHER, 0, rect(0.0, 24.0, 900.0, 700.0)),
             window(8, OTHER, -2_147_483_603, everything),
         ]);
+        injector.system.dock = Some(DOCK);
         let mut hit = |x: i32, y: i32| {
             let target = on_display();
             let result = injector.inject(&target, input(x, y, down(PointerButton::Left, 1)));
@@ -879,6 +917,34 @@ mod tests {
             Err(InputRefusal::NotAccepted),
             "the desktop"
         );
+        // Another application's screen over everything is what the user
+        // sees, not what is behind it.
+        injector
+            .system
+            .windows
+            .insert(0, window(9, OTHER, 25, everything));
+        let target = on_display();
+        assert_eq!(
+            injector.inject(&target, input(20, 60, down(PointerButton::Left, 1))),
+            Err(InputRefusal::NotAccepted)
+        );
+    }
+
+    #[test]
+    fn scrolling_goes_to_the_window_in_front_right_away() {
+        let mut injector = injector(vec![
+            window(4, OTHER, 0, rect(100.0, 100.0, 50.0, 50.0)),
+            window(5, PROCESS, 0, rect(0.0, 24.0, 900.0, 700.0)),
+        ]);
+        let target = on_display();
+        for (at, expected) in [(100, 5), (250, 4)] {
+            for step in [PointerInput::Move, PointerInput::Scroll { x: 0, y: 5 }] {
+                injector
+                    .inject(&target, input(at, at, step))
+                    .expect("accepted");
+            }
+            assert_eq!(posted(&injector).last().expect("an event").window, expected);
+        }
     }
 
     #[test]

@@ -88,8 +88,8 @@ const FRESH_FRAME_ANSWER: Duration = Duration::from_millis(60);
 /// How long after a capture was started anew it is not started again, unless
 /// an overlay has nothing to show without. Windows keeps a small handle for
 /// every capture ever started, and an overlay that is resized by hand is
-/// owed a picture many times a second.
-const RESTART_PAUSE: Duration = Duration::from_secs(1);
+/// owed a picture many times a second. Until then the picture is stretched.
+const RESTART_PAUSE: Duration = Duration::from_millis(300);
 
 /// How long an overlay that was just frozen waits for the frame it stops
 /// on. A source that stands still may only send one to a new capture.
@@ -825,6 +825,9 @@ impl Runtime {
             Err(PlatformError::DeviceLost) => return false,
             Err(error) => {
                 tracing::debug!(%error, "a capture could not be started anew");
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.fresh_due = Some(now + FRESH_FRAME_RETRY);
+                }
                 return true;
             }
         };
@@ -1522,11 +1525,14 @@ impl Runtime {
             // The pointer may rest where it is; its shape tells at once.
             show_forwarding_cursor(spec.input_refused);
         }
-        if old.interactive && !spec.interactive {
-            self.forwarder.forget(state.overlay);
-        }
+        let overlay = state.overlay;
         if !forwards {
             self.interrupt(key);
+            if old.interactive && !spec.interactive {
+                self.forwarder.forget(overlay);
+            } else if forwards_input(&old) {
+                self.forwarder.withdraw(overlay);
+            }
         }
 
         if wants_frame {
@@ -1612,6 +1618,15 @@ impl Runtime {
             }
             PointerAction::Wheel { x, y } => self.forward_wheel(key, event.at, x, y),
             PointerAction::CaptureLost => {
+                // Said late, about an earlier press: the window took the
+                // pointer again for one that came right behind it.
+                if self
+                    .surfaces
+                    .get(&key)
+                    .is_some_and(|state| state.native.window.has_captured_pointer())
+                {
+                    return;
+                }
                 if self
                     .surfaces
                     .get(&key)
@@ -2078,6 +2093,9 @@ impl Runtime {
 
     pub(crate) fn disconnect(&mut self, session: SessionId, key: u32) {
         self.interrupt(key);
+        if let Some(state) = self.surfaces.get(&key) {
+            self.forwarder.withdraw(state.overlay);
+        }
         if let Some(state) = self.surfaces.get_mut(&key)
             && state.session == Some(session)
         {

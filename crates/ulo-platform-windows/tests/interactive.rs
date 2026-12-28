@@ -506,6 +506,26 @@ fn clicks_drags_and_scrolling_reach_the_matching_point_of_a_window() {
     assert!(near(wheel, desktop.x, desktop.y), "{wheel:?}");
     refusal(&mut rig, id, None);
 
+    // All at once, as when the overlay's thread was busy meanwhile: a double
+    // click that ends in a drag. The second press must live until its release.
+    let there = (MIDDLE.0 + 40, MIDDLE.1);
+    for (message, at, held) in [
+        (WM_LBUTTONDOWN, MIDDLE, 1),
+        (WM_LBUTTONUP, MIDDLE, 0),
+        (WM_LBUTTONDBLCLK, MIDDLE, 1),
+        (WM_MOUSEMOVE, there, 1),
+        (WM_LBUTTONUP, there, 0),
+    ] {
+        send(&rig, id, message, at, held);
+    }
+    for expected in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK] {
+        assert_eq!(helper.next_deed(&mut rig).message, expected);
+    }
+    let up = helper.next_deed(&mut rig);
+    assert_eq!(up.message, WM_LBUTTONUP);
+    let moved = 40 * CONTROL.width as i32 / FRAME.width as i32;
+    assert!(near(up, middle_x + moved, middle_y), "{up:?}");
+
     // Magnified four times and looking at the top left corner.
     rig.update(
         id,

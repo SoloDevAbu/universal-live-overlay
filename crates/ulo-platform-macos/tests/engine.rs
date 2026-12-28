@@ -1753,7 +1753,6 @@ mod macos {
             (121, 241),
         );
         let let_go = [
-            down,
             (
                 PointerInput::Up {
                     button: PointerButton::Left,
@@ -1763,16 +1762,18 @@ mod macos {
             (PointerInput::Leave, (121, 241)),
         ];
         rig.pointer(id, DOWN, at);
+        assert_eq!(forwarded(&rig, 1), [down]);
         set_interactive(&mut rig, id, false);
-        assert_eq!(forwarded(&rig, 3), let_go, "turned off during a press");
+        assert_eq!(forwarded(&rig, 2), let_go, "turned off during a press");
         rig.pointer(id, UP, at);
         assert!(forwarded(&rig, 1).is_empty());
         assert!(!rig.probe(id).dragging);
 
         set_interactive(&mut rig, id, true);
         rig.pointer(id, DOWN, at);
+        assert_eq!(forwarded(&rig, 1), [down]);
         rig.close(id);
-        assert_eq!(forwarded(&rig, 3), let_go, "closed during a press");
+        assert_eq!(forwarded(&rig, 2), let_go, "closed during a press");
         Ok(())
     }
 

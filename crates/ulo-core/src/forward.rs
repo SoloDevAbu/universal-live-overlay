@@ -447,13 +447,24 @@ impl Forwarder {
         self.shared.changed.notify_one();
     }
 
-    /// Interactive mode of the overlay was turned off, or its source
-    /// changed: the outcome of its next input is reported whatever the
-    /// last one was.
+    /// The overlay stops forwarding: what its source has not been given yet
+    /// is not given any more. A source that is behind must not go on being
+    /// clicked after the user turned that off. Only the releases of presses
+    /// it did get still come, so call this after they were sent.
+    pub fn withdraw(&mut self, overlay: OverlayId) {
+        if self.thread.is_some() {
+            withdraw(&mut self.shared.lock().jobs, |other| other == overlay);
+        }
+    }
+
+    /// Interactive mode of the overlay was turned off, or the overlay was
+    /// closed. Like [`Self::withdraw`], and the outcome of its next input is
+    /// reported whatever the last one was.
     pub fn forget(&mut self, overlay: OverlayId) {
         if self.thread.is_none() {
             return;
         }
+        self.withdraw(overlay);
         self.shared.lock().jobs.push_back(Job::Forget(overlay));
         self.shared.changed.notify_one();
     }
@@ -475,15 +486,48 @@ impl Forwarder {
 }
 
 impl Drop for Forwarder {
-    /// Hands over what is queued, so no button stays down in a source, and
-    /// ends the thread.
+    /// Hands over the releases that are queued, so no button stays down in
+    /// a source, and ends the thread.
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
+        {
+            let mut queue = self.shared.lock();
+            withdraw(&mut queue.jobs, |_| true);
+            queue.closed = true;
+        }
         self.shared.changed.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+/// Takes out what the sources of some overlays have not been given yet,
+/// except the releases of presses they did get.
+fn withdraw(jobs: &mut VecDeque<Job>, of: impl Fn(OverlayId) -> bool) {
+    // The presses taken out whose releases have not been met yet.
+    let mut taken: Vec<(OverlayId, PointerButton)> = Vec::new();
+    jobs.retain(|job| {
+        let Job::Input(target, input) = job else {
+            return true;
+        };
+        if !of(target.overlay) {
+            return true;
+        }
+        match input.input {
+            PointerInput::Down { button, .. } => {
+                taken.push((target.overlay, button));
+                false
+            }
+            PointerInput::Up { button } => {
+                let press = taken
+                    .iter()
+                    .position(|press| *press == (target.overlay, button));
+                press.map(|press| taken.swap_remove(press)).is_none()
+            }
+            PointerInput::Leave => true,
+            PointerInput::Move | PointerInput::Scroll { .. } => false,
+        }
+    });
 }
 
 fn run(shared: &Shared, events: &EventSink, injector: &mut dyn InputInjector) {
@@ -973,8 +1017,9 @@ mod tests {
                 .send(TARGET, input(21, PointerInput::Scroll { x: 1, y: -120 }));
         }
         drop(open);
-        drop(bench.forwarder);
-        let got: Vec<SourceInput> = bench.got.iter().collect();
+        let got: Vec<SourceInput> = (0..4)
+            .map(|_| bench.got.recv_timeout(WAIT).expect("an input"))
+            .collect();
         assert_eq!(
             got,
             [
@@ -984,6 +1029,62 @@ mod tests {
                 input(21, PointerInput::Scroll { x: 3, y: -360 }),
             ]
         );
+    }
+
+    #[test]
+    fn what_a_slow_source_was_not_given_yet_is_withdrawn() {
+        const UP: PointerInput = PointerInput::Up { button: LEFT };
+        const OTHER: InputTarget = InputTarget {
+            overlay: OverlayId(4),
+            ..TARGET
+        };
+        // By turning it off, and by quitting the app.
+        for quit in [false, true] {
+            let (open, gate) = mpsc::channel();
+            let mut bench = bench(Some(gate));
+            bench.forwarder.send(TARGET, input(0, DOWN));
+            std::thread::sleep(Duration::from_millis(50));
+            for (x, step) in [
+                (1, PointerInput::Move),
+                (2, UP),
+                // Impatient clicks and scrolling, and one more press that
+                // is still held when it all ends.
+                (3, DOWN),
+                (3, UP),
+                (4, PointerInput::Scroll { x: 0, y: 120 }),
+                (5, DOWN),
+                (6, PointerInput::Move),
+                (6, UP),
+                (6, PointerInput::Leave),
+            ] {
+                bench.forwarder.send(TARGET, input(x, step));
+            }
+            let mut expected = vec![input(0, DOWN), input(2, UP), input(6, PointerInput::Leave)];
+            if !quit {
+                // Another overlay's clicks are not touched.
+                bench.forwarder.send(OTHER, input(7, DOWN));
+                bench.forwarder.withdraw(TARGET.overlay);
+                expected.push(input(7, DOWN));
+            }
+            let forwarder = bench.forwarder;
+            let quitting = std::thread::spawn(move || {
+                if quit {
+                    drop(forwarder);
+                    None
+                } else {
+                    Some(forwarder)
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            drop(open);
+            let got: Vec<SourceInput> = expected
+                .iter()
+                .map(|_| bench.got.recv_timeout(WAIT).expect("an input"))
+                .collect();
+            assert_eq!(got, expected);
+            drop(quitting.join().expect("the forwarder ends"));
+            assert!(bench.got.recv().is_err(), "nothing else comes");
+        }
     }
 
     #[test]

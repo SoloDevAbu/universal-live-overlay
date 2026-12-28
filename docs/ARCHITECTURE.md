@@ -455,7 +455,8 @@ stays where it is.
   in between, and that a drag goes on beside the overlay.
 - **Never in the way.** Injection runs on a thread of its own, which starts with the first input.
   Moves are at most one in 8 ms and replace each other in the queue; an app that hangs delays
-  no overlay. Nothing runs while no overlay is interactive.
+  no overlay. When an overlay stops forwarding, what a slow source has not been given yet is
+  taken back, except the releases of presses it did get. Nothing runs while no overlay is interactive.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.
@@ -549,8 +550,8 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   without restarting the capture session, which would cost a system handle each time. A
   source that stands still does not always answer that when the pool was already empty (seen
   on CI). If nothing came after 60 ms, the capture alone is started anew, because a new one
-  always begins with a frame; the engine's session stays the same. That happens at most once
-  a second for one source, unless an overlay has nothing to show without it, and not for a
+  always begins with a frame; the engine's session stays the same. That happens at most every
+  300 ms for one source, unless an overlay has nothing to show without it, and not for a
   minimized window. `BackendStats::captures_restarted` counts it.
 - **Pacing keeps the last frame.** A frame that arrives before an overlay's next frame is due
   is held and drawn when it is due, unless a newer one replaces it. Dropping it would leave

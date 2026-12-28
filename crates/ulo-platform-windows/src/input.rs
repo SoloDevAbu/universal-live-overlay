@@ -42,7 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTRANSPARENT, IsHungAppWindow, IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TRANSPARENT,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::sources;
@@ -393,8 +394,10 @@ fn top_window_at(place: Place) -> Option<HWND> {
             if !IsWindowVisible(*window).as_bool() || IsIconic(*window).as_bool() {
                 return false;
             }
-            // Windows the mouse passes through.
-            if GetWindowLongPtrW(*window, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+            // The mouse passes through windows with both styles. One of them
+            // alone is about how a window is painted.
+            let passes = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0;
+            if GetWindowLongPtrW(*window, GWL_EXSTYLE) as u32 & passes == passes {
                 return false;
             }
             let mut cloaked = 0u32;

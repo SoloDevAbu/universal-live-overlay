@@ -288,6 +288,12 @@ impl OverlayWindow {
         unsafe { SetCapture(self.hwnd) };
     }
 
+    /// Whether [`OverlayWindow::capture_pointer`] holds right now.
+    pub(crate) fn has_captured_pointer(&self) -> bool {
+        // SAFETY: a plain call without arguments.
+        unsafe { GetCapture() == self.hwnd }
+    }
+
     /// Ends [`OverlayWindow::capture_pointer`], if this window has the pointer.
     pub(crate) fn release_pointer(&self) {
         // SAFETY: plain calls; releasing affects only this thread's capture.
