@@ -30,12 +30,13 @@ export function PrivacyMode() {
     try {
       setOn(await setPrivacyMode(next));
     } catch (error) {
-      setOn(!next);
       showToast({
         tone: "error",
-        title: "Privacy mode could not be changed",
+        title: "Privacy mode did not work as it should",
         description: describeError(error),
       });
+      // It may be on all the same, with an overlay that could not be hidden.
+      setOn(await getPrivacyMode().catch(() => !next));
     }
   }
 

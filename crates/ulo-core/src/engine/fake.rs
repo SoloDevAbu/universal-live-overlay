@@ -32,6 +32,8 @@ pub enum FakeCall {
     StartSession,
     CreateSurface,
     Connect,
+    /// Only for [`FakeHandle::panic_next`]: it cannot fail.
+    Disconnect,
     Tune,
     Apply,
 }
@@ -112,6 +114,7 @@ struct State {
     input_permission: PermissionState,
     capabilities: BackendCapabilities,
     failures: BTreeMap<FakeCall, VecDeque<BackendError>>,
+    panics: BTreeSet<FakeCall>,
     sessions: BTreeMap<SessionId, SessionState>,
     /// Windows on loan, by native window number.
     surfaces: BTreeMap<u32, SurfaceState>,
@@ -122,6 +125,7 @@ struct State {
 
 impl State {
     fn fail(&mut self, call: FakeCall) -> Result<(), BackendError> {
+        assert!(!self.panics.remove(&call), "the backend panics");
         match self.failures.get_mut(&call).and_then(VecDeque::pop_front) {
             Some(error) => Err(error),
             None => Ok(()),
@@ -196,6 +200,7 @@ impl FakeBackend {
                     input_needs_permission: false,
                 },
                 failures: BTreeMap::new(),
+                panics: BTreeSet::new(),
                 sessions: BTreeMap::new(),
                 surfaces: BTreeMap::new(),
                 pool: SurfacePool::default(),
@@ -337,6 +342,11 @@ impl FakeHandle {
             .entry(call)
             .or_default()
             .push_back(error);
+    }
+
+    /// Makes the next `call` panic.
+    pub fn panic_next(&self, call: FakeCall) {
+        lock(&self.shared).panics.insert(call);
     }
 
     pub fn stats(&self) -> FakeStats {
@@ -632,6 +642,7 @@ impl CaptureBackend for FakeBackend {
 
     fn disconnect(&mut self, session: &mut FakeSession, surface: &mut FakeSurface) {
         let mut state = lock(&self.shared);
+        let _ = state.fail(FakeCall::Disconnect);
         if let Some(surface) = state.surfaces.get_mut(&surface.native_window)
             && surface.session == Some(session.id)
         {

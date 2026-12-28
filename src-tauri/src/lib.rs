@@ -337,7 +337,9 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
             }
         }),
         close: Arc::new(move || {
-            desktop::close_overlays(&closing);
+            if desktop::close_overlays(&closing) {
+                closing_layouts.engine_answered();
+            }
             // The installer ends the process without a word to the app.
             closing_layouts.last_layout_is_fine();
         }),

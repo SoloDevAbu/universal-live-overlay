@@ -553,7 +553,8 @@ impl UpdateService {
                 close();
             })
         };
-        match self.source.install(close) {
+        let installed = catch_unwind(AssertUnwindSafe(|| self.source.install(close)));
+        match installed.unwrap_or(Err(UpdateProblem::InstallFailed)) {
             Ok(()) => (self.hooks.restart)(),
             Err(problem) => {
                 tracing::warn!(?problem, "could not install the update");
@@ -861,6 +862,7 @@ mod tests {
         rig.service.install().expect("install");
         let status = rig.wait_for(UpdateStage::Ready);
         assert_eq!(status.problem, Some(UpdateProblem::InstallFailed));
+        assert_eq!(rig.fact(Fact::UpdatingFrom), None);
     }
 
     #[test]

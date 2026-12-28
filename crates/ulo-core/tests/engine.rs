@@ -1712,6 +1712,45 @@ fn privacy_mode_hides_what_it_can_when_a_window_refuses() {
 }
 
 #[test]
+fn a_window_that_panics_does_not_keep_the_others_on_the_screen() {
+    let (mut engine, fake) = setup();
+    let overlays = [WINDOW, MONITOR].map(|target| create(&mut engine, target).id);
+    for id in overlays {
+        patch(&mut engine, id, sensitive(true));
+    }
+    let on_screen =
+        |fake: &FakeHandle| overlays.map(|id| fake.surface(id).expect("surface").spec.visible);
+    // It panics, and refuses when it is asked a second time.
+    fake.panic_next(FakeCall::Apply);
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    assert!(engine.set_privacy_mode(true));
+    assert_eq!(on_screen(&fake), [true, false]);
+    assert!(!engine.privacy_mode_settled());
+    // Still broken, but other overlays can be changed.
+    fake.panic_next(FakeCall::Apply);
+    patch(&mut engine, overlays[1], rate(RefreshRate::Fps60));
+    assert_eq!(on_screen(&fake), [true, false]);
+    assert!(engine.set_privacy_mode(true));
+    assert_eq!(on_screen(&fake), [false, false]);
+}
+
+#[test]
+fn an_overlay_that_was_hidden_since_does_not_count_as_refusing() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    // Refused twice by the switch and once more before the next change.
+    for _ in 0..3 {
+        fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    }
+    assert!(engine.set_privacy_mode(true));
+    assert!(!engine.privacy_mode_settled());
+    patch(&mut engine, overlay.id, hide());
+    assert!(engine.privacy_mode_settled());
+    assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
+}
+
+#[test]
 fn a_window_that_refuses_privacy_mode_once_is_asked_again_at_once() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);

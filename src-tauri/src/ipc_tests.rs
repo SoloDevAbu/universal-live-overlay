@@ -21,6 +21,7 @@ use ulo_core::engine::{
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 use ulo_storage::Fact;
 
+use crate::layouts::{LayoutService, restore_last_in_background};
 use crate::licensing::testing::TestSeller;
 use crate::state::AppState;
 use crate::updates::testing::FakeUpdates;
@@ -282,7 +283,13 @@ fn commands_reject_what_they_cannot_use_with_a_stable_code() {
 /// and brings them back.
 #[test]
 fn privacy_mode_hides_sensitive_overlays_and_says_so() {
-    let app = TestApp::start("privacy");
+    let mut fake = None;
+    let app = TestApp::start_on("privacy", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    let fake = fake.expect("backend was created");
     assert_eq!(app.ok("privacy_mode_get", json!({})), json!(false));
     let request = json!({ "request": {
         "target": { "kind": "window", "id": 101 },
@@ -319,6 +326,23 @@ fn privacy_mode_hides_sensitive_overlays_and_says_so() {
     );
     assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], false);
     assert_eq!(app.ok("privacy_mode_get", json!({})), json!(false));
+
+    // The mode is on, but the window did not follow, not even when it was
+    // asked twice: the user has to know.
+    for _ in 0..2 {
+        let refusal = BackendError::Failed("busy".into());
+        fake.fail_next(FakeCall::Apply, refusal);
+    }
+    let error = app
+        .invoke("privacy_mode_set", json!({ "on": true }))
+        .expect_err("it is still on the screen");
+    assert_eq!(error["code"], "internal");
+    assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], false);
+    assert_eq!(app.ok("privacy_mode_get", json!({})), json!(true));
+    app.ok("privacy_mode_set", json!({ "on": true }));
+    assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], true);
+    app.ok("privacy_mode_set", json!({ "on": false }));
+    app.next_announcement();
 
     // Nothing is off screen, so nothing moves.
     assert_eq!(app.ok("overlays_bring_on_screen", json!({})), json!(false));
@@ -953,7 +977,7 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
         "settings_update",
         json!({ "patch": { "restoreLastLayout": true } }),
     );
-    save_work(&app);
+    let saved = save_work(&app).1["id"].clone();
     let opening = |app: &TestApp| {
         let state = app._app.state::<AppState>();
         let storage = state.storage();
@@ -969,7 +993,7 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
         .state::<AppState>()
         .storage()
         .facts()
-        .set(Fact::OpeningLastLayout, "1")
+        .set(Fact::OpeningLastLayout, &saved.to_string())
         .expect("set");
     let app = app.restart(FakeBackend::with_sample_sources);
     assert_eq!(opening(&app), None);
@@ -986,6 +1010,71 @@ fn a_layout_that_brought_the_app_down_stays_closed_at_the_next_start() {
         opening(&app).is_none()
     });
     assert_eq!(app.ok("layouts_left_closed", json!({})), false);
+
+    // Opening it goes wrong without ending the app: not again next time,
+    // however well the app ends.
+    let broken_backend = |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        backend.handle().panic_next(FakeCall::CreateSurface);
+        backend
+    };
+    let app = app.restart(broken_backend);
+    let layouts = app._app.state::<Arc<LayoutService>>().inner().clone();
+    std::thread::sleep(Duration::from_millis(300));
+    layouts.engine_answered();
+    layouts.last_layout_is_fine();
+    assert_eq!(opening(&app), Some(saved.to_string()));
+    let app = app.restart(broken_backend);
+    assert_eq!(app.ok("layouts_left_closed", json!({})), true);
+
+    // The note is about that layout alone, and only until it opens again.
+    let app = app.restart(broken_backend);
+    wait_until("the layout was not tried", || opening(&app).is_some());
+    std::thread::sleep(Duration::from_millis(300));
+    app.ok("layout_restore", json!({ "id": saved }));
+    assert_eq!(opening(&app), None);
+}
+
+#[test]
+fn what_is_open_when_the_app_goes_down_after_a_start_stays_closed() {
+    let app = TestApp::start("layout-watch");
+    let (ids, first) = save_work(&app);
+    let layouts = app._app.state::<Arc<LayoutService>>().inner().clone();
+    // A start that is watched for longer than this test takes.
+    restore_last_in_background(layouts, Duration::from_secs(3600)).expect("start");
+    let noted = || {
+        let state = app._app.state::<AppState>();
+        let storage = state.storage();
+        storage.facts().get(Fact::OpeningLastLayout).expect("read")
+    };
+    assert_eq!(noted(), Some(first["id"].to_string()));
+    // The user saves it under another name, which is then the last one.
+    wait_until("the layout was not opened", || {
+        let open = app.ok("overlay_list", json!({}));
+        open.as_array().is_some_and(|open| open.len() == 4)
+    });
+    let second = app.ok("layout_save", json!({ "name": "Copy", "overlays": ids }));
+    wait_until("the note is about the old one", || {
+        noted() == Some(second["id"].to_string())
+    });
+}
+
+#[test]
+fn a_command_that_goes_wrong_is_answered() {
+    let mut fake = None;
+    let app = TestApp::start_on("command-panic", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    fake.expect("backend was created")
+        .panic_next(FakeCall::CreateSurface);
+    let request = json!({ "request": { "target": { "kind": "window", "id": 101 } } });
+    let error = app
+        .invoke("overlay_create", request.clone())
+        .expect_err("the panic");
+    assert_eq!(error["code"], "internal");
+    app.ok("overlay_create", request);
 }
 
 #[test]
@@ -1551,6 +1640,13 @@ fn the_log_folder_and_the_permission_page_are_opened_by_the_system() {
         assert!(outside.calls().opened.is_empty());
     }
 
+    if cfg!(target_os = "macos") {
+        // An app on a Mac looks beside its own folder, as in a bundle, and
+        // that place has to exist.
+        let program = std::env::current_exe().expect("path of the test");
+        let folder = program.parent().expect("its folder").join("../Resources");
+        std::fs::create_dir_all(folder).expect("create the folder");
+    }
     app.ok("licenses_open", json!({}));
     let file = outside.calls().opened.pop().expect("opened");
     assert!(std::path::Path::new(&file).ends_with("THIRD_PARTY_NOTICES.txt"));

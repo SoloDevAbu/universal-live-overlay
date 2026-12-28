@@ -178,6 +178,8 @@ backend's events catch it, log it and go on, and a lock held by it is taken over
 thread on Windows cannot go on without its windows, so it ends the app instead; so does a panic
 inside a call from the system. Nothing of the app outlives its process: windows, captures and
 the webview's processes end with it, which the end-to-end test checks after a forced kill.
+Every command runs in `guarded` (`commands.rs`), which answers a panic with the error `internal`:
+Tauri would never answer at all.
 
 ## What the window may do
 
@@ -506,6 +508,9 @@ stays where it is.
   window is gone by then, the click goes nowhere. A drag keeps the place and size of the source
   it began with, in `Interaction` and in the injector, so an app that moves or resizes its
   window along cannot run away from the pointer.
+- **Moved overlays.** When something other than the user's hand moves an overlay, a press that
+  goes through it ends: the button comes up where the source last saw the pointer. While the
+  monitors change nothing is passed on, because the window can be anywhere.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.
@@ -786,8 +791,9 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
 - **A layout that brings the app down is not opened again.** `Fact::OpeningLastLayout` is
   stored before the layout is opened at startup and taken back ten seconds after it is open, or
   when the app ends in an orderly way before that (`RunEvent::Exit`, or an update that closes
-  it). An app that hangs and has to be ended does not take it back. A start that still finds it
-  leaves the layout closed, once, and the interface says so until the user has read it
+  it). It stays while the engine is still busy opening the layout, which may hang, and when
+  opening it panicked. A start that still finds it, for the layout that is the last one now,
+  leaves that closed, once, and the interface says so until the user has read it
   (`layouts_left_closed`, `LeftClosedNotice`).
 - **Locks.** The database is never locked while the engine or the shortcuts are asked:
   `LayoutService` reads, lets go, works, and writes.

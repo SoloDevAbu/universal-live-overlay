@@ -4,6 +4,7 @@
 mod recovery;
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use crate::controls::OverlayControl;
@@ -48,6 +49,16 @@ pub struct EngineStats {
     /// Running capture sessions. Never more than the number of different
     /// sources shown, and zero when no overlay exists.
     pub sessions: usize,
+}
+
+/// For privacy mode, which has to reach every window: one that panics counts
+/// as one that refuses, and does not keep the others on the screen.
+fn apply_caught<S: OverlaySurface>(
+    surface: &mut S,
+    spec: &SurfaceSpec,
+) -> Result<(), BackendError> {
+    catch_unwind(AssertUnwindSafe(|| surface.apply(spec)))
+        .unwrap_or_else(|_| Err(BackendError::Failed("the window panicked".into())))
 }
 
 struct Entry<S> {
@@ -469,6 +480,8 @@ impl<B: CaptureBackend> Engine<B> {
             .ok_or(EngineError::NotFound(id))?;
         entry.config = config;
         entry.interaction = interaction;
+        // The window has just taken in all of it.
+        entry.privacy_unapplied = false;
         let _ = entry.lifecycle.set_visible(spec.visible);
         let _ = entry.lifecycle.set_frozen(frozen);
         let session = entry.session;
@@ -687,10 +700,8 @@ impl<B: CaptureBackend> Engine<B> {
             }
             let spec = entry.spec(on, snapping);
             // A window that does not answer is asked a second time at once.
-            let applied = entry
-                .surface
-                .apply(&spec)
-                .or_else(|_| entry.surface.apply(&spec));
+            let applied = apply_caught(&mut entry.surface, &spec)
+                .or_else(|_| apply_caught(&mut entry.surface, &spec));
             match applied {
                 Ok(()) => {
                     entry.privacy_unapplied = false;
@@ -736,7 +747,7 @@ impl<B: CaptureBackend> Engine<B> {
                 continue;
             }
             let spec = entry.spec(on, snapping);
-            if entry.surface.apply(&spec).is_ok() {
+            if apply_caught(&mut entry.surface, &spec).is_ok() {
                 entry.privacy_unapplied = false;
                 let _ = entry.lifecycle.set_visible(spec.visible);
                 sessions.extend(entry.session);
@@ -1013,8 +1024,15 @@ impl<B: CaptureBackend> Engine<B> {
         if let (Some(shared), Some(entry)) =
             (self.sessions.get_mut(session), self.overlays.get_mut(&id))
         {
-            self.backend
-                .disconnect(&mut shared.session, &mut entry.surface);
+            // What follows has to happen in any case, or the capture would
+            // go on for an overlay that is gone.
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                self.backend
+                    .disconnect(&mut shared.session, &mut entry.surface);
+            }));
+            if done.is_err() {
+                tracing::error!(overlay = id.0, "leaving a capture session went wrong");
+            }
         }
     }
 
@@ -1047,7 +1065,13 @@ impl<B: CaptureBackend> Engine<B> {
         if shared.tuning == tuning {
             return;
         }
-        match shared.session.tune(&tuning) {
+        // A panic must not end what the overlays still need done. Unlike a
+        // refusal it says nothing about the session, so it is asked again.
+        let mut tune = || catch_unwind(AssertUnwindSafe(|| shared.session.tune(&tuning)));
+        let tuned = tune()
+            .or_else(|_| tune())
+            .unwrap_or_else(|_| Err(BackendError::Failed("the session panicked".into())));
+        match tuned {
             Ok(()) => shared.tuning = tuning,
             // Not recorded, so the next change tries again.
             Err(error) => tracing::warn!(%error, "could not retune a capture session"),

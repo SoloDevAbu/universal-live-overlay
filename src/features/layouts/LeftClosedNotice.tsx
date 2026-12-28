@@ -23,7 +23,7 @@ export function LeftClosedNotice() {
       <p role="status" className="min-w-0 flex-1">
         <span className="font-medium">Your last layout was left closed. </span>
         <span className="text-muted">
-          The app ended unexpectedly while opening it the last time. You can open it yourself.
+          Something went wrong while opening it the last time. You can open it yourself.
         </span>
       </p>
       <Button asChild size="sm">

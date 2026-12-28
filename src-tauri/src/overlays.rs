@@ -3,7 +3,7 @@
 //! when the overlays changed. No overlay logic lives here; that is
 //! `ulo_core::engine`.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -46,8 +46,9 @@ pub trait OverlayService: Send + Sync {
     fn set_plan(&self, plan: Capabilities);
     /// Whether privacy mode is on: overlays marked sensitive are hidden.
     fn privacy_mode(&self) -> bool;
-    /// Switches privacy mode and returns what it is then.
-    fn set_privacy_mode(&self, on: bool) -> bool;
+    /// Switches privacy mode and returns what it is then. Fails when it is on
+    /// but could not hide every overlay it is for.
+    fn set_privacy_mode(&self, on: bool) -> Result<bool, CommandError>;
     /// Moves every overlay that is on no monitor any more back onto one.
     /// Returns whether any had to be moved.
     fn bring_on_screen(&self) -> Result<bool, CommandError>;
@@ -162,10 +163,15 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
             }));
             if handled.is_err() {
                 tracing::error!("an event of the capture engine could not be handled");
-                // What is left to look for, but not at once again: that may
+                // Some of it may have happened. This can go wrong for the
+                // same reason.
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let engine = host.engine();
+                    schedule.update(engine.recovery_wanted(), started.elapsed());
+                    (host.notify)(&engine.overlays());
+                }));
+                // Whatever is left to look for, not at once again: that may
                 // be what went wrong.
-                let wanted = host.engine().recovery_wanted();
-                schedule.update(wanted, started.elapsed());
                 schedule.looked(started.elapsed());
             }
         }
@@ -205,7 +211,7 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
     /// can change it again. A change that failed is normally not announced,
     /// because nothing happened; but when it failed half way and left an
     /// overlay different (it lost its source while being moved), the
-    /// frontend must hear of that too.
+    /// frontend must hear of that too. The same goes for one that panics.
     fn change<T>(
         &self,
         change: impl FnOnce(&mut Engine<B>) -> Result<T, EngineError>,
@@ -213,13 +219,15 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         let mut engine = self.engine();
         let before = engine.overlays();
         let wanted = engine.recovery_wanted();
-        let result = change(&mut engine);
+        let result = catch_unwind(AssertUnwindSafe(|| change(&mut engine)));
         let after = engine.overlays();
         self.look_if_changed(&engine, wanted);
-        if result.is_ok() || after != before {
+        if matches!(result, Ok(Ok(_))) || after != before {
             (self.notify)(&after);
         }
-        result.map_err(engine_error)
+        result
+            .unwrap_or_else(|panic| resume_unwind(panic))
+            .map_err(engine_error)
     }
 
     /// Tells the engine's thread when there is something new to look for, or
@@ -236,29 +244,31 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
         let mut engine = self.engine();
         let before = engine.overlays();
         let wanted = engine.recovery_wanted();
-        work(&mut engine);
+        let result = catch_unwind(AssertUnwindSafe(|| work(&mut engine)));
         let after = engine.overlays();
         self.look_if_changed(&engine, wanted);
         if after != before {
             (self.notify)(&after);
         }
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
     }
 }
 
-/// Makes one overlay invisible, solid to the mouse and cut off from its
-/// source's input, or closes it.
-fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
-    let is_safe = |engine: &Engine<B>| {
-        engine
-            .overlay(id)
-            .map(|overlay| {
-                !overlay.config.visible && !overlay.config.click_through && !overlay.interactive
-            })
-            .unwrap_or(true)
-    };
-    if is_safe(engine) {
-        return;
-    }
+/// Whether an overlay is invisible, solid to the mouse and cut off from its
+/// source's input, or closed.
+fn is_safe<B: CaptureBackend>(engine: &Engine<B>, id: OverlayId) -> bool {
+    engine
+        .overlay(id)
+        .map(|overlay| {
+            !overlay.config.visible && !overlay.config.click_through && !overlay.interactive
+        })
+        .unwrap_or(true)
+}
+
+/// Hides an overlay and makes it solid.
+fn hide_and_make_solid<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
     let solid = OverlayPatch {
         click_through: Some(false),
         interactive: Some(false),
@@ -281,12 +291,26 @@ fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
             }
         }
     }
-    if !is_safe(engine) {
+}
+
+/// Sees to it that [`is_safe`] holds, whatever goes wrong. An overlay that
+/// cannot be made safe otherwise is closed.
+fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
+    if is_safe(engine, id) {
+        return;
+    }
+    // A panic may come after the change, so what counts is what holds now.
+    let _ = catch_unwind(AssertUnwindSafe(|| hide_and_make_solid(engine, id)));
+    // The first try to close may get only as far as leaving the source.
+    for _ in 0..2 {
+        if is_safe(engine, id) {
+            return;
+        }
         tracing::error!(
             overlay = id.0,
             "emergency recovery closes an overlay it could not hide"
         );
-        let _ = engine.close_overlay(id);
+        let _ = catch_unwind(AssertUnwindSafe(|| engine.close_overlay(id)));
     }
 }
 
@@ -340,12 +364,22 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         self.engine().privacy_mode()
     }
 
-    fn set_privacy_mode(&self, on: bool) -> bool {
+    fn set_privacy_mode(&self, on: bool) -> Result<bool, CommandError> {
         let mut engine = self.engine();
-        if engine.set_privacy_mode(on) {
+        let result = catch_unwind(AssertUnwindSafe(|| engine.set_privacy_mode(on)));
+        if !matches!(result, Ok(false)) {
             (self.notify)(&engine.overlays());
         }
-        engine.privacy_mode()
+        if let Err(panic) = result {
+            resume_unwind(panic);
+        }
+        if on && !engine.privacy_mode_settled() {
+            return Err(CommandError::new(
+                ErrorCode::Internal,
+                "An overlay marked as sensitive could not be hidden. Close it if nobody should see it.",
+            ));
+        }
+        Ok(engine.privacy_mode())
     }
 
     fn bring_on_screen(&self) -> Result<bool, CommandError> {
@@ -359,7 +393,7 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
                 if overlay.preview {
                     // Not the user's: it must not come back with the others,
                     // and the capture screen makes a new one when it needs it.
-                    let _ = engine.close_overlay(overlay.id);
+                    let _ = catch_unwind(AssertUnwindSafe(|| engine.close_overlay(overlay.id)));
                     continue;
                 }
                 if overlay.config.visible {
@@ -601,6 +635,8 @@ mod tests {
     fn an_event_that_goes_wrong_does_not_end_the_thread() {
         let mut handle = None;
         let (sender, announced) = channel();
+        let broken = std::sync::atomic::AtomicBool::new(true);
+        let live = |overlay: &OverlayInfo| overlay.state == OverlayState::Live;
         let host = EngineHost::start(
             |events| {
                 let backend = FakeBackend::with_sample_sources(events);
@@ -609,23 +645,25 @@ mod tests {
             },
             &Settings::default(),
             Box::new(move |overlays| {
-                let _ = sender.send(overlays.len());
-                let lost = |overlay: &OverlayInfo| overlay.state == OverlayState::SourceLost;
-                assert_ne!(overlays.iter().filter(|each| lost(each)).count(), 1);
+                let all_live = overlays.iter().all(live);
+                if !all_live && broken.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("the announcement goes wrong");
+                }
+                let _ = sender.send(all_live);
             }),
         )
         .expect("start host");
         let fake = handle.expect("backend was created");
         for target in [WINDOW, CaptureTarget::monitor(1)] {
             host.create(&CreateOverlay::of(target)).expect("create");
-            announced.recv_timeout(WAIT).expect("creation announced");
+            assert_eq!(announced.recv_timeout(WAIT), Ok(true));
         }
         let session = fake.session_for(WINDOW).expect("session").id;
         fake.end_session(session, SessionEndReason::Failed);
-        announced.recv_timeout(WAIT).expect("loss announced");
-        // The overlay still gets its source back by itself.
-        announced.recv_timeout(WAIT).expect("return announced");
-        let live = |overlay: &OverlayInfo| overlay.state == OverlayState::Live;
+        // The loss is still announced, and the overlay gets its source back
+        // by itself.
+        assert_eq!(announced.recv_timeout(WAIT), Ok(false));
+        assert_eq!(announced.recv_timeout(WAIT), Ok(true));
         assert!(host.overlays().iter().all(live));
     }
 

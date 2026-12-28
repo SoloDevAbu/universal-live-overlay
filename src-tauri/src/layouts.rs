@@ -3,6 +3,7 @@
 //! service, and the documents to the database. Which window belongs to a
 //! saved overlay is decided in `ulo_core::engine`, not here.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -34,6 +35,8 @@ pub struct LayoutService {
     announcing: Mutex<()>,
     /// [`Fact::OpeningLastLayout`] is set for this run.
     opening_last: AtomicBool,
+    /// The capture engine got through that, or was closed in an orderly way.
+    engine_answered: AtomicBool,
     /// The last layout was left closed at this start, and nobody was told.
     left_closed: AtomicBool,
 }
@@ -115,6 +118,7 @@ impl LayoutService {
             order: Mutex::new(()),
             announcing: Mutex::new(()),
             opening_last: AtomicBool::new(false),
+            engine_answered: AtomicBool::new(false),
             left_closed: AtomicBool::new(false),
         }
     }
@@ -231,7 +235,19 @@ impl LayoutService {
     /// Notes that a layout is the one in use. What it follows has happened,
     /// so a failure here must not be reported as a failure of that.
     fn note_used(&self, id: i64) {
-        if let Err(error) = self.stored(|storage| storage.layouts().mark_used(id)) {
+        let noted = self.stored(|storage| {
+            storage.layouts().mark_used(id)?;
+            // While a start is being watched, whatever is open by now is
+            // what the next start must not open if this one ends badly.
+            // Asked under the storage lock, which `forget_opening` needs.
+            if self.opening_last.load(Ordering::Acquire) {
+                storage
+                    .facts()
+                    .set(Fact::OpeningLastLayout, &id.to_string())?;
+            }
+            Ok(())
+        });
+        if let Err(error) = noted {
             tracing::warn!(code = ?error.code, "could not note that a layout was used");
         }
     }
@@ -327,6 +343,11 @@ impl LayoutService {
 
         // The overlays are open, whatever the database says now.
         self.note_used(id);
+        // An earlier try at the start went wrong; now a layout opens. While
+        // the start is still being watched, the note stays.
+        if !self.opening_last.load(Ordering::Acquire) {
+            self.forget_opening();
+        }
         if let Err(error) = self.announce_list() {
             tracing::warn!(code = ?error.code, "could not read the layouts after opening one");
         }
@@ -354,10 +375,17 @@ impl LayoutService {
     /// app or its graphics driver down must not do so at every start.
     fn may_open_last(&self) -> bool {
         let interrupted = self.stored(|storage| {
+            let last = storage.layouts().recent(1)?;
+            let last = last.first().map(|layout| layout.id.to_string());
             let facts = storage.facts();
-            let interrupted = facts.take(Fact::OpeningLastLayout)?.is_some();
-            if !interrupted {
-                facts.set(Fact::OpeningLastLayout, "1")?;
+            // Another layout may have been used since.
+            let interrupted = facts
+                .take(Fact::OpeningLastLayout)?
+                .is_some_and(|noted| Some(noted) == last);
+            if let Some(last) = last
+                && !interrupted
+            {
+                facts.set(Fact::OpeningLastLayout, &last)?;
             }
             Ok(interrupted)
         });
@@ -366,13 +394,26 @@ impl LayoutService {
         may
     }
 
+    /// The engine is not stuck: it has opened the last layout, or it has
+    /// closed every overlay because the app is about to end.
+    pub fn engine_answered(&self) {
+        self.engine_answered.store(true, Ordering::Release);
+    }
+
     /// The app is still well some time after it opened the last layout, or
-    /// it ends the way it should. Not to be called when it has to be ended
-    /// by force.
+    /// it ends the way it should. Does nothing while the engine is still
+    /// busy opening it: an app that hangs there also ends in an orderly way
+    /// when the user signs out.
     pub fn last_layout_is_fine(&self) {
-        if self.opening_last.swap(false, Ordering::AcqRel)
-            && let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout))
+        if self.engine_answered.load(Ordering::Acquire)
+            && self.opening_last.swap(false, Ordering::AcqRel)
         {
+            self.forget_opening();
+        }
+    }
+
+    fn forget_opening(&self) {
+        if let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout)) {
             tracing::warn!(code = ?error.code, "could not note that the last layout is fine");
         }
     }
@@ -412,7 +453,15 @@ pub fn restore_last_in_background(
     std::thread::Builder::new()
         .name("ulo-restore-layout".into())
         .spawn(move || {
-            match layouts.restore_last() {
+            let opened = catch_unwind(AssertUnwindSafe(|| layouts.restore_last()));
+            let Ok(opened) = opened else {
+                tracing::error!("opening the last layout failed unexpectedly");
+                // The note stays, however the app ends: the next start leaves
+                // the layout closed and says so.
+                layouts.opening_last.store(false, Ordering::Release);
+                return;
+            };
+            match opened {
                 Ok(None) => {}
                 Ok(Some(result)) => tracing::info!(
                     connected = result.connected,
@@ -424,6 +473,7 @@ pub fn restore_last_in_background(
                     tracing::warn!(code = ?error.code, "could not open the last layout");
                 }
             }
+            layouts.engine_answered();
             std::thread::sleep(settle_time);
             layouts.last_layout_is_fine();
         })
