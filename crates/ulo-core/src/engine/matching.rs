@@ -34,7 +34,7 @@ use crate::engine::overlay::OverlaySource;
 use crate::engine::source::{
     CaptureTarget, MonitorInfo, SensitiveText, SourceInfo, SourceList, WindowInfo,
 };
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Size};
 
 /// How close a source comes to the one an overlay lost, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
@@ -115,18 +115,20 @@ impl OverlaySource {
         let Some(crop) = crop else {
             return true;
         };
+        let Some(then) = self.size else {
+            return false;
+        };
         let about = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE;
         let most = |rest: u32, all: u32| u64::from(rest) * 4 >= u64::from(all) * 3;
         let now = found.size();
-        let same_size = self
-            .size
-            .is_some_and(|then| about(then.width, now.width) && about(then.height, now.height));
-        // A little of it may be cut off by the difference in size, but not
-        // most of a small one.
-        same_size
-            && crop
-                .clamped_to(Rect::new(0, 0, now.width, now.height))
-                .is_some_and(|rest| most(rest.width, crop.width) && most(rest.height, crop.height))
+        let part_of = |size: Size| crop.clamped_to(Rect::new(0, 0, size.width, size.height));
+        // A little of what was to be seen may be cut off by the difference
+        // in size, but not most of a small part.
+        about(then.width, now.width)
+            && about(then.height, now.height)
+            && part_of(then).zip(part_of(now)).is_some_and(|(then, now)| {
+                most(now.width, then.width) && most(now.height, then.height)
+            })
     }
 
     /// Whether another source in the list fits this description as well as
@@ -505,22 +507,29 @@ mod tests {
 
     #[test]
     fn the_shown_part_must_be_in_what_was_found() {
-        let list = windows([window(9, "Tutorial", CHROME)]);
-        let fits = |crop| {
+        let fits = |width, crop| {
+            let mut found = window(9, "Tutorial", CHROME);
+            found.bounds.width = width;
             find_with(
                 &saved("Tutorial"),
-                &list,
+                &windows([found]),
                 Some(crop),
                 false,
                 &BTreeSet::new(),
             )
         };
-        assert_eq!(fits(Rect::new(0, 0, 1200, 800)), Some(9));
-        // The window can come back a little smaller.
-        assert_eq!(fits(Rect::new(1000, 0, 201, 100)), Some(9));
-        assert_eq!(fits(Rect::new(1000, 0, 300, 100)), None);
-        assert_eq!(fits(Rect::new(1190, 0, 24, 24)), None);
-        assert_eq!(fits(Rect::new(5000, 0, 10, 10)), None);
+        let edge = Rect::new(1000, 0, 200, 100);
+        assert_eq!(fits(1200, Rect::new(0, 0, 1200, 800)), Some(9));
+        assert_eq!(fits(1200, edge), Some(9));
+        // The window can come back a little smaller, but not so that hardly
+        // anything is left of a small part.
+        assert_eq!(fits(1180, edge), Some(9));
+        assert_eq!(fits(1180, Rect::new(1174, 0, 24, 24)), None);
+        assert_eq!(fits(1180, Rect::new(1190, 0, 10, 10)), None);
+        assert_eq!(fits(1160, edge), None);
+        // More was never to be seen of it.
+        assert_eq!(fits(1200, Rect::new(1000, 0, 300, 100)), Some(9));
+        assert_eq!(fits(1200, Rect::new(5000, 0, 10, 10)), None);
     }
 
     #[test]

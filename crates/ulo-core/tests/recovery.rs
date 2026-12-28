@@ -471,6 +471,46 @@ fn a_part_at_the_edge_of_a_window_survives_a_few_pixels() {
 }
 
 #[test]
+fn a_part_that_a_smaller_window_cuts_off_does_not_keep_it_from_coming_back() {
+    let (mut engine, fake) = setup();
+    let strip = Rect::new(1180, 0, 100, 700);
+    let overlay = engine
+        .create_overlay(&CreateOverlay {
+            crop: Some(strip),
+            ..CreateOverlay::of(WINDOW)
+        })
+        .expect("create");
+    let session = fake.session_for(WINDOW).expect("one session").id;
+    let size = Size::new(1250, 720);
+    engine.handle_event(BackendEvent::SourceResized { session, size });
+    fake.set_sources(with_player_windows([WindowInfo {
+        bounds: Rect::new(0, 0, 1250, 720),
+        ..window(101, "Sample video")
+    }]));
+    end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
+    assert!(engine.recover());
+    assert_eq!(info(&engine, overlay.id).config.crop, Some(strip));
+}
+
+#[test]
+fn one_of_two_equal_monitors_is_waited_for_under_its_id() {
+    let (mut engine, fake) = setup();
+    let mut twins = sample_sources();
+    twins.monitors[1].stable_key = twins.monitors[0].stable_key.clone();
+    fake.set_sources(twins.clone());
+    let overlay = create(&mut engine, OTHER_MONITOR);
+    let mut asleep = twins.clone();
+    asleep.monitors.remove(1);
+    end(&mut engine, &fake, OTHER_MONITOR, SessionEndReason::Failed);
+    assert!(info(&engine, overlay.id).config.source.ambiguous);
+    fake.set_sources(asleep);
+    assert!(!engine.recover());
+    assert!(info(&engine, overlay.id).looks_for_source);
+    fake.set_sources(twins);
+    assert!(engine.recover());
+}
+
+#[test]
 fn a_monitor_that_turns_out_to_have_a_twin_is_saved_without_its_key() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, OTHER_MONITOR);
@@ -1085,32 +1125,48 @@ fn a_layout_made_for_a_missing_monitor_opens_within_reach() {
 
 #[test]
 fn a_new_resolution_limits_a_crop_to_what_is_left() {
-    let (mut engine, fake) = setup();
-    let overlay = engine
-        .create_overlay(&CreateOverlay {
-            crop: Some(Rect::new(1000, 500, 800, 500)),
-            ..CreateOverlay::of(MONITOR)
-        })
-        .expect("create");
-    let session = fake.session_for(MONITOR).expect("session").id;
-    // The capture goes on; the backend limits what it draws to each frame.
-    assert!(engine.handle_event(BackendEvent::SourceResized {
-        session,
-        size: Size::new(1280, 720),
-    }));
-    assert_eq!(info(&engine, overlay.id).state, OverlayState::Live);
-
-    // It ends instead, and the part that was shown does not exist any more.
-    let mut sources = sample_sources();
-    sources.monitors[0].bounds = Rect::new(0, 0, 1280, 720);
-    sources.monitors[0].id = 5;
-    fake.set_sources(sources);
-    end(&mut engine, &fake, MONITOR, SessionEndReason::SourceClosed);
-    assert!(!engine.recover(), "showing another part would be a guess");
-    let back = engine
-        .reconnect_overlay_to(overlay.id, CaptureTarget::monitor(5))
-        .expect("the user says so");
-    assert_eq!(back.config.crop, Some(Rect::new(1000, 500, 280, 220)));
+    let area = Rect::new(1000, 500, 800, 500);
+    let small = Size::new(1280, 720);
+    for changes_while_live in [true, false] {
+        let (mut engine, fake) = setup();
+        let overlay = engine
+            .create_overlay(&CreateOverlay {
+                crop: Some(area),
+                ..CreateOverlay::of(MONITOR)
+            })
+            .expect("create");
+        if changes_while_live {
+            // The capture goes on; the backend limits what it draws to each
+            // frame.
+            let session = fake.session_for(MONITOR).expect("session").id;
+            assert!(engine.handle_event(BackendEvent::SourceResized {
+                session,
+                size: small,
+            }));
+            assert_eq!(info(&engine, overlay.id).state, OverlayState::Live);
+        }
+        // It ends, and the part that was chosen does not exist any more.
+        let mut sources = sample_sources();
+        sources.monitors.remove(0);
+        fake.set_sources(sources);
+        end(&mut engine, &fake, MONITOR, SessionEndReason::SourceClosed);
+        let mut sources = sample_sources();
+        sources.monitors[0].bounds = Rect::new(0, 0, small.width, small.height);
+        sources.monitors[0].id = 5;
+        fake.set_sources(sources);
+        if changes_while_live {
+            // What can be seen now is what could be seen last, and the rest
+            // is there again when the old resolution is.
+            assert!(engine.recover());
+            assert_eq!(info(&engine, overlay.id).config.crop, Some(area));
+        } else {
+            assert!(!engine.recover(), "showing another part would be a guess");
+            let back = engine
+                .reconnect_overlay_to(overlay.id, CaptureTarget::monitor(5))
+                .expect("the user says so");
+            assert_eq!(back.config.crop, Some(Rect::new(1000, 500, 280, 220)));
+        }
+    }
 }
 
 const TASKBAR: u32 = 40;

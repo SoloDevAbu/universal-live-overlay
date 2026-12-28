@@ -376,7 +376,7 @@ impl<B: CaptureBackend> Engine<B> {
     /// Left alone are overlays the user froze, whose last picture would be
     /// lost, and overlays whose capture the system ended on purpose.
     pub fn recover(&mut self) -> bool {
-        let before = self.count_found_and_looking();
+        let before = self.found_and_looking();
         let mut changed = false;
         if std::mem::take(&mut self.desktop_changed) {
             if self.desktop_failures == 0 {
@@ -392,7 +392,7 @@ impl<B: CaptureBackend> Engine<B> {
         // for one, or the first after a change. And a failed attempt can
         // find that a running capture has died, which takes the source from
         // other overlays.
-        changed || self.count_found_and_looking() != before
+        changed || self.found_and_looking() != before
     }
 
     /// `Some` while [`Engine::recover`] has something to do. The number
@@ -459,15 +459,18 @@ impl<B: CaptureBackend> Engine<B> {
         changed
     }
 
-    /// Gives up on an overlay whose capture had failed when its source has
+    /// Gives up on an overlay whose capture had failed when its window has
     /// been closed since and could be mistaken for another one: it was only
-    /// to be found under its old id.
+    /// to be found under its old id. A monitor can come back under its id.
     fn notice_closing(&mut self, id: OverlayId) {
         let Some(entry) = self.overlays.get_mut(&id) else {
             return;
         };
         let source = &entry.config.source;
-        if source.ambiguous && entry.lost != Some(SessionEndReason::NotRestored) {
+        if source.ambiguous
+            && !source.target.is_monitor()
+            && entry.lost != Some(SessionEndReason::NotRestored)
+        {
             let gone = match self.backend.source_info(source.target) {
                 Ok(now) => {
                     // Some minimized windows do not say whose they are.
@@ -482,13 +485,13 @@ impl<B: CaptureBackend> Engine<B> {
         }
     }
 
-    /// How many overlays have a source, and how many are looking for one.
-    fn count_found_and_looking(&self) -> (usize, usize) {
-        let entries = || self.overlays.values();
-        (
-            entries().filter(|entry| entry.session.is_some()).count(),
-            entries().filter(|entry| entry.wants_source()).count(),
-        )
+    /// For every overlay whether it has a source and whether it looks for
+    /// one.
+    fn found_and_looking(&self) -> Vec<(bool, bool)> {
+        self.overlays
+            .values()
+            .map(|entry| (entry.session.is_some(), entry.wants_source()))
+            .collect()
     }
 
     /// The source of a lost overlay, if it is there beyond doubt. `sources`
