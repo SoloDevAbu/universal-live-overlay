@@ -1,0 +1,584 @@
+//! Interactive mode on Windows: what the pointer does on an overlay, given
+//! to the source as window messages.
+//!
+//! `SendInput` would be the other way. It moves the user's own pointer and
+//! reaches whatever is on top at that place, which for a covered window is
+//! not the source. A message reaches the source wherever it is, and leaves
+//! the pointer and the focus with the user.
+//!
+//! Nothing here gets around a protection. The system refuses messages to
+//! windows of applications with higher rights, and that refusal is passed
+//! on. Windows that keep themselves out of captures get no input either.
+//! Title bars and frames are left alone: a press there makes the window
+//! follow the real pointer, which is somewhere else.
+//!
+//! Everything runs on the forwarder's own thread (`ulo_core::forward`), as
+//! asking a window what is at a point waits for its application.
+
+use std::ffi::c_void;
+
+use ulo_core::engine::{CaptureTarget, OverlayId};
+use ulo_core::forward::{
+    InputInjector, InputRefusal, InputTarget, PointerButton, PointerInput, SourceInput,
+};
+use ulo_core::{Point, Rect};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError,
+    WIN32_ERROR, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, GetWindowDpiAwarenessContext, PhysicalToLogicalPointForPerMonitorDPI,
+    SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, IsWindowEnabled, VK_CONTROL, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, GCL_STYLE, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GetClassLongPtrW, GetWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTCLIENT,
+    HTTRANSPARENT, IsHungAppWindow, IsIconic, IsWindowVisible, PostMessageW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TRANSPARENT,
+};
+
+use crate::sources;
+use crate::window::{WM_MOUSELEAVE, is_overlay_class, use_physical_pixels_on_this_thread};
+
+/// How long an application may take to say what is at a point.
+const ANSWER_MS: u32 = 250;
+/// How deep a window may be nested in its top window. Far more than any
+/// application does; it only keeps a window tree that changes meanwhile
+/// from being followed forever.
+const MAX_DEPTH: usize = 64;
+
+/// Bits of `wParam` that say what is held during a mouse message.
+const MK_LBUTTON: u16 = 0x0001;
+const MK_RBUTTON: u16 = 0x0002;
+const MK_SHIFT: u16 = 0x0004;
+const MK_CONTROL: u16 = 0x0008;
+const MK_MBUTTON: u16 = 0x0010;
+
+/// Window classes of the frameworks that read the pointer from the system
+/// itself and ignore mouse messages: store apps and WinUI.
+const REAL_INPUT_ONLY: [&str; 3] = [
+    "Windows.UI.Core.CoreWindow",
+    "Windows.UI.Input.InputSite.WindowClass",
+    "Microsoft.UI.Content.DesktopChildSiteBridge",
+];
+
+/// Gives input to windows of other applications. Lives on the forwarder's
+/// thread.
+#[derive(Debug, Default)]
+pub(crate) struct WindowInput {
+    /// The press a window is in the middle of.
+    held: Option<Held>,
+    /// Buttons whose press was refused. What belongs to such a press is
+    /// dropped until they are up.
+    refused: Vec<PointerButton>,
+    /// The window that was last told of the pointer, to tell it when the
+    /// pointer is gone.
+    hovered: Option<HWND>,
+}
+
+/// The window that took a press. Everything goes to it until the release,
+/// wherever the pointer is, as with a real pointer.
+#[derive(Debug)]
+struct Held {
+    overlay: OverlayId,
+    window: HWND,
+    buttons: Vec<PointerButton>,
+}
+
+impl WindowInput {
+    /// Prepares the calling thread, which must be the one it is used on.
+    pub(crate) fn new() -> Self {
+        // Sources are found in physical pixels.
+        use_physical_pixels_on_this_thread();
+        Self::default()
+    }
+
+    fn held_for(&self, target: &InputTarget) -> Option<HWND> {
+        self.held
+            .as_ref()
+            .filter(|held| held.overlay == target.overlay)
+            .map(|held| held.window)
+    }
+
+    fn buttons(&self) -> &[PointerButton] {
+        self.held.as_ref().map_or(&[], |held| &held.buttons)
+    }
+
+    fn moved(&mut self, target: &InputTarget, at: Point) -> Result<(), InputRefusal> {
+        if !self.refused.is_empty() {
+            return Ok(());
+        }
+        let (window, place) = match self.held_for(target) {
+            Some(window) => (window, place_of(target, at)?),
+            None => match find(target, at, Purpose::Point) {
+                Ok(found) => found,
+                Err(refusal) => {
+                    self.leave();
+                    return Err(refusal);
+                }
+            },
+        };
+        if self.hovered != Some(window) {
+            self.leave();
+        }
+        self.hovered = Some(window);
+        let client = place.in_client(window);
+        post(window, WM_MOUSEMOVE, held_keys(self.buttons()), client)
+    }
+
+    fn pressed(
+        &mut self,
+        target: &InputTarget,
+        at: Point,
+        button: PointerButton,
+        clicks: u8,
+    ) -> Result<(), InputRefusal> {
+        let (window, place) = match self.held_for(target) {
+            Some(window) => (window, place_of(target, at)?),
+            None => find(target, at, Purpose::Point)?,
+        };
+        let mut buttons = self.buttons().to_vec();
+        buttons.push(button);
+        let double = clicks == 2 && takes_double_clicks(window);
+        let message = match (button, double) {
+            (PointerButton::Left, false) => WM_LBUTTONDOWN,
+            (PointerButton::Left, true) => WM_LBUTTONDBLCLK,
+            (PointerButton::Right, false) => WM_RBUTTONDOWN,
+            (PointerButton::Right, true) => WM_RBUTTONDBLCLK,
+            (PointerButton::Middle, false) => WM_MBUTTONDOWN,
+            (PointerButton::Middle, true) => WM_MBUTTONDBLCLK,
+        };
+        post(
+            window,
+            message,
+            held_keys(&buttons),
+            place.in_client(window),
+        )?;
+        self.hovered = Some(window);
+        self.held = Some(Held {
+            overlay: target.overlay,
+            window,
+            buttons,
+        });
+        Ok(())
+    }
+
+    fn released(
+        &mut self,
+        target: &InputTarget,
+        at: Point,
+        button: PointerButton,
+    ) -> Result<(), InputRefusal> {
+        if let Some(index) = self.refused.iter().position(|refused| *refused == button) {
+            self.refused.remove(index);
+            return Ok(());
+        }
+        let Some(mut held) = self
+            .held
+            .take_if(|held| held.overlay == target.overlay && held.buttons.contains(&button))
+        else {
+            return Ok(());
+        };
+        held.buttons.retain(|other| *other != button);
+        let message = match button {
+            PointerButton::Left => WM_LBUTTONUP,
+            PointerButton::Right => WM_RBUTTONUP,
+            PointerButton::Middle => WM_MBUTTONUP,
+        };
+        let window = held.window;
+        let keys = held_keys(&held.buttons);
+        if !held.buttons.is_empty() {
+            self.held = Some(held);
+        }
+        // The window must hear of the release even when its place cannot
+        // be read any more, or it would think the button is still down.
+        let client = place_of(target, at).map_or(POINT::default(), |place| place.in_client(window));
+        post(window, message, keys, client)
+    }
+
+    fn scrolled(
+        &mut self,
+        target: &InputTarget,
+        at: Point,
+        x: i32,
+        y: i32,
+    ) -> Result<(), InputRefusal> {
+        if !self.refused.is_empty() {
+            return Ok(());
+        }
+        let (window, place) = match self.held_for(target) {
+            Some(window) => (window, place_of(target, at)?),
+            None => find(target, at, Purpose::Scroll)?,
+        };
+        // Unlike every other mouse message, these carry a place on the screen.
+        let screen = place.for_window(window);
+        let keys = held_keys(self.buttons());
+        for (message, delta) in [(WM_MOUSEWHEEL, y), (WM_MOUSEHWHEEL, x)] {
+            if delta == 0 {
+                continue;
+            }
+            let delta = delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16;
+            let wparam = (usize::from(delta) << 16) | keys;
+            post(window, message, wparam, screen)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the window the pointer was on that it is gone.
+    fn leave(&mut self) {
+        if let Some(window) = self.hovered.take() {
+            // Only a courtesy: a window that is gone needs none.
+            let _ = post(window, WM_MOUSELEAVE, 0, POINT::default());
+        }
+    }
+}
+
+impl InputInjector for WindowInput {
+    fn inject(&mut self, target: &InputTarget, input: SourceInput) -> Result<(), InputRefusal> {
+        match input.input {
+            PointerInput::Move => self.moved(target, input.at),
+            PointerInput::Down { button, clicks } => self
+                .pressed(target, input.at, button, clicks)
+                .inspect_err(|_| self.refused.push(button)),
+            PointerInput::Up { button } => self.released(target, input.at, button),
+            PointerInput::Scroll { x, y } => self.scrolled(target, input.at, x, y),
+            PointerInput::Leave => {
+                self.leave();
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What an input wants from the window it lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The very point: a press or a move.
+    Point,
+    /// Only a window that scrolls. Its scroll bar and frame do as well.
+    Scroll,
+}
+
+/// A place on the screen, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place(POINT);
+
+impl Place {
+    /// The place in the screen coordinates `window` works with. The system
+    /// gives a window that does not know about display scaling a screen of
+    /// its own, in which the window is not scaled.
+    fn for_window(self, window: HWND) -> POINT {
+        let mut point = self.0;
+        // SAFETY: `point` is valid for the call. A point it cannot convert
+        // is left as it is.
+        let _ = unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut point) };
+        point
+    }
+
+    /// The place in the client area of `window`, in its own coordinates.
+    fn in_client(self, window: HWND) -> POINT {
+        let mut point = self.for_window(window);
+        let _as_window = DpiOf::window(window);
+        // SAFETY: `point` is valid for the call. For a window that is gone
+        // it fails, and posting to it will too.
+        let _ = unsafe { ScreenToClient(window, &mut point) };
+        point
+    }
+}
+
+/// While it lives, the calling thread sees coordinates the way a window does.
+struct DpiOf(DPI_AWARENESS_CONTEXT);
+
+impl DpiOf {
+    fn window(window: HWND) -> Self {
+        // SAFETY: the first call takes any handle; for a window that is gone
+        // it returns null, which the second refuses without a change.
+        Self(unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window)) })
+    }
+}
+
+impl Drop for DpiOf {
+    fn drop(&mut self) {
+        // SAFETY: the context the thread had before.
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+/// Where a pixel of the source is on the screen right now.
+fn place_of(target: &InputTarget, at: Point) -> Result<Place, InputRefusal> {
+    let bounds = match target.source {
+        CaptureTarget::Window { id } => sources::window_bounds(sources::window_handle(id), false),
+        CaptureTarget::Monitor { id } => {
+            sources::monitor_info(id)
+                .ok_or(InputRefusal::Failed)?
+                .bounds
+        }
+    };
+    if bounds.is_empty() {
+        return Err(InputRefusal::Failed);
+    }
+    let (x, y) = target.place(
+        at,
+        (f64::from(bounds.x), f64::from(bounds.y)),
+        (f64::from(bounds.width), f64::from(bounds.height)),
+    );
+    Ok(Place(POINT {
+        x: x.floor() as i32,
+        y: y.floor() as i32,
+    }))
+}
+
+/// The window that a real pointer at this pixel of the source would reach,
+/// if nothing covered the source.
+fn find(target: &InputTarget, at: Point, purpose: Purpose) -> Result<(HWND, Place), InputRefusal> {
+    let top = match target.source {
+        CaptureTarget::Window { id } => {
+            let window = sources::window_handle(id);
+            if !sources::window_exists(window) {
+                return Err(InputRefusal::Failed);
+            }
+            // SAFETY: plain queries about a window handle.
+            if unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() } {
+                return Err(InputRefusal::SourceHidden);
+            }
+            Some(window)
+        }
+        CaptureTarget::Monitor { .. } => None,
+    };
+    let place = place_of(target, at)?;
+    let top = match top {
+        Some(window) => window,
+        None => top_window_at(place).ok_or(InputRefusal::Failed)?,
+    };
+    if is_own(top) {
+        return Err(InputRefusal::OwnWindow);
+    }
+    let mut affinity = WDA_NONE.0;
+    // SAFETY: `affinity` is valid for the call; the others take any handle.
+    unsafe {
+        if GetWindowDisplayAffinity(top, &mut affinity).is_ok() && affinity != WDA_NONE.0 {
+            return Err(InputRefusal::Protected);
+        }
+        if !IsWindowEnabled(top).as_bool() {
+            return Err(InputRefusal::Disabled);
+        }
+        if IsHungAppWindow(top).as_bool() {
+            return Err(InputRefusal::NotResponding);
+        }
+    }
+    let window = deepest(top, place, purpose)?;
+    let class = sources::window_class(window);
+    if REAL_INPUT_ONLY.contains(&class.as_str()) {
+        return Err(InputRefusal::NotAccepted);
+    }
+    Ok((window, place))
+}
+
+/// The topmost window at a place of the desktop that the user sees in an
+/// overlay of the monitor: neither an overlay nor its shadow, nor a window
+/// that is not in the picture.
+fn top_window_at(place: Place) -> Option<HWND> {
+    sources::window_handles().into_iter().find(|window| {
+        // SAFETY: plain queries about a window handle. A window that
+        // vanished meanwhile is not visible.
+        unsafe {
+            if !IsWindowVisible(*window).as_bool() || IsIconic(*window).as_bool() {
+                return false;
+            }
+            // Windows the mouse passes through.
+            if GetWindowLongPtrW(*window, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(
+                *window,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return false;
+            }
+            let mut affinity = WDA_NONE.0;
+            if GetWindowDisplayAffinity(*window, &mut affinity).is_ok()
+                && affinity == WDA_EXCLUDEFROMCAPTURE.0
+            {
+                return false;
+            }
+        }
+        contains(sources::window_bounds(*window, false), place.0)
+            && !(is_own(*window) && is_overlay_class(&sources::window_class(*window)))
+    })
+}
+
+fn is_own(window: HWND) -> bool {
+    let mut process = 0u32;
+    // SAFETY: `process` is valid for the call; the other takes nothing.
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut process));
+        process == GetCurrentProcessId()
+    }
+}
+
+/// The window inside `top` that takes the pointer at `place`: the innermost
+/// one that does not let it through.
+fn deepest(top: HWND, place: Place, purpose: Purpose) -> Result<HWND, InputRefusal> {
+    let point = place.for_window(top);
+    // From here on in the coordinates of the window and its children.
+    let _as_window = DpiOf::window(top);
+    let mut window = top;
+    let mut hit = hit_test(top, point)?;
+    'inside: for _ in 0..MAX_DEPTH {
+        if hit != HTCLIENT as i32 {
+            break;
+        }
+        // SAFETY: plain queries; a window that is gone has no children.
+        let mut child = unsafe { GetWindow(window, GW_CHILD) };
+        while let Ok(candidate) = child {
+            if may_take_pointer(candidate, point) {
+                let inside = hit_test(candidate, point)?;
+                if inside != HTTRANSPARENT {
+                    (window, hit) = (candidate, inside);
+                    continue 'inside;
+                }
+            }
+            // SAFETY: as above.
+            child = unsafe { GetWindow(candidate, GW_HWNDNEXT) };
+        }
+        break;
+    }
+    match purpose {
+        Purpose::Point if hit != HTCLIENT as i32 => Err(InputRefusal::WindowFrame),
+        _ => Ok(window),
+    }
+}
+
+/// Whether a child window is one the pointer at `point` could reach.
+fn may_take_pointer(window: HWND, point: POINT) -> bool {
+    let mut rect = RECT::default();
+    // SAFETY: plain queries about a window handle; `rect` is valid.
+    let reachable = unsafe {
+        IsWindowVisible(window).as_bool()
+            && IsWindowEnabled(window).as_bool()
+            && GetWindowRect(window, &mut rect).is_ok()
+    };
+    reachable && contains(sources::rect_of(rect), point)
+}
+
+/// Asks a window what it has at a point of its screen.
+fn hit_test(window: HWND, point: POINT) -> Result<i32, InputRefusal> {
+    let mut answer = 0usize;
+    // SAFETY: `answer` is valid for the call, which returns after at most
+    // the timeout. The message carries plain values.
+    let answered = unsafe {
+        SetLastError(WIN32_ERROR(0));
+        SendMessageTimeoutW(
+            window,
+            WM_NCHITTEST,
+            WPARAM(0),
+            packed(point),
+            SMTO_ABORTIFHUNG,
+            ANSWER_MS,
+            Some(&mut answer),
+        )
+    };
+    if answered.0 != 0 {
+        return Ok(answer as i32);
+    }
+    // SAFETY: reads the calling thread's last error.
+    match unsafe { GetLastError() } {
+        ERROR_ACCESS_DENIED => Err(InputRefusal::Elevated),
+        ERROR_TIMEOUT => Err(InputRefusal::NotResponding),
+        // It closed meanwhile, or hung long enough for the system to give
+        // up on it, which sets no error.
+        _ if sources::window_exists(window) => Err(InputRefusal::NotResponding),
+        _ => Err(InputRefusal::Failed),
+    }
+}
+
+fn takes_double_clicks(window: HWND) -> bool {
+    // SAFETY: a plain query about a window handle.
+    let style = unsafe { GetClassLongPtrW(window, GCL_STYLE) } as u32;
+    style & CS_DBLCLKS.0 != 0
+}
+
+fn post(window: HWND, message: u32, wparam: usize, at: POINT) -> Result<(), InputRefusal> {
+    // SAFETY: posting takes any window handle; the message carries plain values.
+    unsafe { PostMessageW(Some(window), message, WPARAM(wparam), packed(at)) }.map_err(|error| {
+        if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            InputRefusal::Elevated
+        } else {
+            InputRefusal::Failed
+        }
+    })
+}
+
+/// A point the way mouse messages carry it: two signed 16-bit halves.
+fn packed(point: POINT) -> LPARAM {
+    let half = |value: i32| -> u32 {
+        u32::from(value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16)
+    };
+    LPARAM(((half(point.y) << 16) | half(point.x)) as i32 as isize)
+}
+
+/// What a mouse message says is held: the buttons of this press, and the
+/// keys as the user holds them now.
+fn held_keys(buttons: &[PointerButton]) -> usize {
+    let mut keys = 0u16;
+    for button in buttons {
+        keys |= match button {
+            PointerButton::Left => MK_LBUTTON,
+            PointerButton::Right => MK_RBUTTON,
+            PointerButton::Middle => MK_MBUTTON,
+        };
+    }
+    // SAFETY: the call takes any key code.
+    let held = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+    if held(VK_SHIFT.0) {
+        keys |= MK_SHIFT;
+    }
+    if held(VK_CONTROL.0) {
+        keys |= MK_CONTROL;
+    }
+    usize::from(keys)
+}
+
+fn contains(rect: Rect, point: POINT) -> bool {
+    rect.contains(Point {
+        x: point.x,
+        y: point.y,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_point_is_packed_as_two_signed_halves() {
+        assert_eq!(packed(POINT { x: 3, y: 5 }).0, 0x0005_0003);
+        assert_eq!(packed(POINT { x: -1, y: 2 }).0, 0x0002_FFFF);
+        assert_eq!(packed(POINT { x: 1, y: -2 }).0 as u32, 0xFFFE_0001);
+    }
+
+    #[test]
+    fn the_buttons_of_a_press_are_named_in_its_messages() {
+        let named = |buttons: &[PointerButton]| {
+            held_keys(buttons) as u16 & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)
+        };
+        assert_eq!(named(&[]), 0);
+        assert_eq!(named(&[PointerButton::Left]), MK_LBUTTON);
+        assert_eq!(
+            named(&[PointerButton::Right, PointerButton::Middle]),
+            MK_RBUTTON | MK_MBUTTON
+        );
+    }
+}

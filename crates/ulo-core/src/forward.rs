@@ -91,6 +91,8 @@ pub enum InputRefusal {
     Protected,
     /// The window takes no input now, for example while it shows a dialog.
     Disabled,
+    /// The application only takes input that comes from the real mouse.
+    NotAccepted,
     /// Anything else.
     Failed,
 }

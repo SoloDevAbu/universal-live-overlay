@@ -34,6 +34,9 @@ use ulo_core::engine::{
     FramePacer, OverlayId, SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo,
     SourceList, SurfacePool, SurfaceSpec,
 };
+use ulo_core::forward::{
+    Forwarder, InputTarget, Interaction, PointerButton, SourceInput, SourceMap,
+};
 use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, ReportedFrames, grip_at, scaled};
 use ulo_core::shadow::ShadowLayout;
 use ulo_core::{Point, Rect, RefreshRate, Size};
@@ -52,13 +55,15 @@ use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
+use crate::input::WindowInput;
 use crate::overlay::pump_messages;
 use crate::sources;
 use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
 use crate::time::QpcTime;
 use crate::window::{
-    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, drag_keys,
-    show_cursor_for, take_pointer_events, use_physical_pixels_on_this_thread,
+    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, alt_held, drag_keys,
+    show_cursor_for, show_forwarding_cursor, take_pointer_events,
+    use_physical_pixels_on_this_thread,
 };
 
 /// Work for the overlay thread.
@@ -194,6 +199,8 @@ fn capabilities() -> BackendCapabilities {
         can_hide_cursor,
         can_exclude_from_capture: true,
         needs_permission: false,
+        can_forward_input: true,
+        input_needs_permission: false,
     }
 }
 
@@ -340,6 +347,10 @@ struct SurfaceState {
     drag: Option<Drag>,
     /// The control the button went down on and has not come up from.
     pressed: Option<OverlayControl>,
+    /// What the source knows of the pointer, in interactive mode.
+    interaction: Interaction,
+    /// The pointer is where a press would go to the source.
+    on_source: bool,
     /// The pointer is on the window.
     hover: bool,
     /// The control under the pointer.
@@ -376,6 +387,7 @@ struct SurfaceState {
 struct SessionState {
     /// Dropped as soon as the session has ended.
     capture: Option<WgcSession>,
+    target: SourceTarget,
     monitor: bool,
     demand: Option<RefreshRate>,
     source_size: Size,
@@ -403,6 +415,8 @@ pub(crate) struct Runtime {
     pool: SurfacePool<NativeSurface>,
     gpu: Option<GpuDevice>,
     events: EventSink,
+    /// Gives input on interactive overlays to their sources.
+    forwarder: Forwarder,
     frame_wake: Arc<WakeEvent>,
     /// Signalled by the system when it takes the graphics device away.
     /// Declared after `gpu`: the device that signals it is dropped first.
@@ -441,6 +455,7 @@ impl Runtime {
             sessions: BTreeMap::new(),
             pool: SurfacePool::default(),
             gpu: None,
+            forwarder: Forwarder::new(events.clone(), || Box::new(WindowInput::new())),
             events,
             frame_wake: Arc::new(WakeEvent::new()?),
             removed: WakeEvent::new()?,
@@ -966,6 +981,7 @@ impl Runtime {
             id,
             SessionState {
                 capture: Some(capture),
+                target: key.target,
                 monitor,
                 demand: tuning.demand,
                 source_size: size,
@@ -1203,6 +1219,8 @@ impl Runtime {
                 reported: ReportedFrames::default(),
                 drag: None,
                 pressed: None,
+                interaction: Interaction::default(),
+                on_source: false,
                 hover: false,
                 hot: None,
                 controls_for: None,
@@ -1227,16 +1245,19 @@ impl Runtime {
     }
 
     pub(crate) fn release_surface(&mut self, key: u32) {
+        self.interrupt(key);
         let Some(state) = self.surfaces.remove(&key) else {
             return;
         };
         let SurfaceState {
             pending,
             mut native,
+            overlay,
             ready,
             ..
         } = state;
         drop(pending);
+        self.forwarder.forget(overlay);
         native.owed = ready;
         // Nothing of the overlay that had the window stays with it: not the
         // pointer, not its controls, not its shadow. Corners, border and
@@ -1390,6 +1411,8 @@ impl Runtime {
             // will name once it has caught up.
             state.spec.frame = old.frame;
         }
+        let forwards = forwards_input(&state.spec);
+        let refusal_changed = spec.input_refused != old.input_refused;
         if spec.click_through || !spec.visible {
             // The pointer no longer reaches the window, and nothing says so.
             state.hover = false;
@@ -1413,6 +1436,16 @@ impl Runtime {
         }
         sync_shadow(state, excluded);
         sync_controls(state, self.gpu.as_ref());
+        if refusal_changed && state.on_source && forwards {
+            // The pointer may rest where it is; its shape tells at once.
+            show_forwarding_cursor(spec.input_refused);
+        }
+        if old.interactive && !spec.interactive {
+            self.forwarder.forget(state.overlay);
+        }
+        if !forwards {
+            self.interrupt(key);
+        }
 
         if wants_frame {
             self.refresh_picture(key);
@@ -1478,11 +1511,36 @@ impl Runtime {
             return;
         };
         match event.action {
-            PointerAction::Down => self.pointer_down(key, event.at, layout),
-            PointerAction::Move => self.pointer_move(key, event.at, layout),
-            PointerAction::Up => self.pointer_up(key, Some(event.at)),
-            PointerAction::CaptureLost => self.pointer_up(key, None),
+            PointerAction::Down { button, clicks } => {
+                if !self.forward_press(key, event.at, button, clicks)
+                    && button == PointerButton::Left
+                {
+                    self.pointer_down(key, event.at, layout);
+                }
+            }
+            PointerAction::Move => {
+                if !self.forward_held_move(key, event.at) {
+                    self.pointer_move(key, event.at, layout);
+                }
+            }
+            PointerAction::Up { button } => {
+                if !self.forward_release(key, event.at, button) && button == PointerButton::Left {
+                    self.pointer_up(key, Some(event.at));
+                }
+            }
+            PointerAction::Wheel { x, y } => self.forward_wheel(key, event.at, x, y),
+            PointerAction::CaptureLost => {
+                if self
+                    .surfaces
+                    .get(&key)
+                    .is_some_and(|state| state.interaction.is_holding())
+                {
+                    self.interrupt(key);
+                }
+                self.pointer_up(key, None);
+            }
             PointerAction::Leave => {
+                self.pointer_left(key);
                 let gpu = self.gpu.as_ref();
                 if let Some(state) = self.surfaces.get_mut(&key) {
                     state.hover = false;
@@ -1492,6 +1550,247 @@ impl Runtime {
             }
         }
     }
+
+    // ---- Interactive mode -----------------------------------------------
+
+    /// What an overlay forwards to and which source pixel is where, while
+    /// it is interactive and shows a running source.
+    fn source_of(&self, key: u32) -> Option<(InputTarget, SourceMap)> {
+        let state = self.surfaces.get(&key)?;
+        if !forwards_input(&state.spec) {
+            return None;
+        }
+        let session = self.sessions.get(&state.session?)?;
+        session.capture.as_ref()?;
+        let map = SourceMap::new(
+            session.source_size,
+            state.spec.crop,
+            state.placed.size(),
+            &state.spec.view,
+            &state.spec.style,
+            scale_of(&state.native.window),
+        )?;
+        let target = InputTarget {
+            overlay: state.overlay,
+            source: session.target,
+            source_size: session.source_size,
+        };
+        Some((target, map))
+    }
+
+    /// Takes over where the window of an interactive overlay really is, so
+    /// that a click never lands beside what the user sees. For any other
+    /// overlay that is part of moving it.
+    fn settle_interactive(&mut self, key: u32) {
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        if !forwards_input(&state.spec) || state.drag.is_some() {
+            return;
+        }
+        if settle_place(state, &self.events) {
+            let excluded = self
+                .surfaces
+                .get(&key)
+                .is_some_and(|state| self.excluded(&state.spec));
+            if let Some(state) = self.surfaces.get_mut(&key) {
+                sync_shadow(state, excluded);
+            }
+            self.refresh_picture(key);
+        }
+    }
+
+    /// Whether what the pointer does at `at` is for the source: on the
+    /// picture, but not on the resize band or the controls, and not while
+    /// Alt asks for the overlay itself.
+    fn is_for_source(&self, key: u32, map: &SourceMap, at: Point) -> bool {
+        let Some(state) = self.surfaces.get(&key) else {
+            return false;
+        };
+        if state.interaction.is_holding() {
+            return true;
+        }
+        if state.drag.is_some() || state.pressed.is_some() || alt_held() {
+            return false;
+        }
+        let local = local_point(state.placed, at);
+        let scale = scale_of(&state.native.window);
+        let on_bar =
+            controls_layout(state, scale).is_some_and(|controls| controls.is_on_bar(local));
+        let band = scaled(GRIP_WIDTH, scale);
+        !on_bar
+            && grip_at(state.placed.size(), local.x, local.y, band) == Grip::Move
+            && state.interaction.takes(map, local)
+    }
+
+    /// Gives a press to the source. Returns whether it was for the source;
+    /// otherwise it is the overlay's.
+    fn forward_press(&mut self, key: u32, at: Point, button: PointerButton, clicks: u8) -> bool {
+        self.settle_interactive(key);
+        let Some((target, map)) = self.source_of(key) else {
+            // The source went away while a button was held.
+            self.interrupt(key);
+            return false;
+        };
+        if !self.is_for_source(key, &map, at) {
+            return false;
+        }
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return false;
+        };
+        let local = local_point(state.placed, at);
+        let inputs = state.interaction.pressed(&map, local, button, clicks);
+        // The rest of the press comes to this window wherever the pointer is.
+        state.native.window.capture_pointer();
+        self.forward(target, inputs);
+        true
+    }
+
+    /// Gives a move during a press to the source. Returns whether there is
+    /// such a press.
+    fn forward_held_move(&mut self, key: u32, at: Point) -> bool {
+        let holding = self
+            .surfaces
+            .get(&key)
+            .is_some_and(|state| state.interaction.is_holding());
+        if !holding {
+            return false;
+        }
+        let Some((target, map)) = self.source_of(key) else {
+            self.interrupt(key);
+            return false;
+        };
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return false;
+        };
+        let local = local_point(state.placed, at);
+        let input = state.interaction.moved(&map, local);
+        self.forward(target, input);
+        true
+    }
+
+    /// Gives a release to the source. Returns whether its press was the
+    /// source's.
+    fn forward_release(&mut self, key: u32, at: Point, button: PointerButton) -> bool {
+        let Some((target, map)) = self.source_of(key) else {
+            self.interrupt(key);
+            return false;
+        };
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return false;
+        };
+        let local = local_point(state.placed, at);
+        let Some(input) = state.interaction.released(&map, local, button) else {
+            return false;
+        };
+        let done = !state.interaction.is_holding();
+        if done {
+            state.native.window.release_pointer();
+            // Nothing says that the pointer left while it was held.
+            state.hover = state.placed.contains(at);
+            if state.hover {
+                state.native.window.watch_pointer();
+            }
+        }
+        let outside = !state.hover;
+        self.forward(target, Some(input));
+        if done && outside {
+            self.pointer_left(key);
+            let gpu = self.gpu.as_ref();
+            if let Some(state) = self.surfaces.get_mut(&key) {
+                state.hot = None;
+                sync_controls(state, gpu);
+            }
+        }
+        true
+    }
+
+    fn forward_wheel(&mut self, key: u32, at: Point, x: i32, y: i32) {
+        let Some((target, map)) = self.source_of(key) else {
+            return;
+        };
+        if !self.is_for_source(key, &map, at) {
+            return;
+        }
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        let local = local_point(state.placed, at);
+        let input = state.interaction.scrolled(&map, local, x, y);
+        self.forward(target, input);
+    }
+
+    /// The pointer moved over an overlay with no button held. Tells the
+    /// source where it is, or that it is gone, and returns whether a press
+    /// here would go to the source.
+    fn forward_hover(&mut self, key: u32, at: Point) -> bool {
+        self.settle_interactive(key);
+        let source = self.source_of(key);
+        let on_source = source
+            .as_ref()
+            .is_some_and(|(_, map)| self.is_for_source(key, map, at));
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return false;
+        };
+        state.on_source = on_source;
+        if let (true, Some((target, map))) = (on_source, source) {
+            let local = local_point(state.placed, at);
+            let input = state.interaction.moved(&map, local);
+            self.forward(target, input);
+        } else {
+            self.pointer_left(key);
+        }
+        on_source
+    }
+
+    /// The pointer is no longer on the picture.
+    fn pointer_left(&mut self, key: u32) {
+        let target = self.last_target(key);
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        state.on_source = false;
+        let input = state.interaction.left();
+        self.forward(target, input);
+    }
+
+    /// Ends what the source is in the middle of: held buttons come up.
+    fn interrupt(&mut self, key: u32) {
+        let target = self.last_target(key);
+        let Some(state) = self.surfaces.get_mut(&key) else {
+            return;
+        };
+        state.on_source = false;
+        if state.interaction == Interaction::default() {
+            return;
+        }
+        if state.interaction.is_holding() {
+            state.native.window.release_pointer();
+        }
+        let inputs = state.interaction.interrupted();
+        self.forward(target, inputs);
+    }
+
+    /// The source an overlay was forwarding to, also when it no longer may.
+    fn last_target(&self, key: u32) -> InputTarget {
+        let state = self.surfaces.get(&key);
+        let session = state
+            .and_then(|state| state.session)
+            .and_then(|session| self.sessions.get(&session));
+        InputTarget {
+            overlay: state.map_or(OverlayId(0), |state| state.overlay),
+            source: session.map_or(SourceTarget::window(0), |session| session.target),
+            source_size: session.map_or(Size::new(1, 1), |session| session.source_size),
+        }
+    }
+
+    fn forward(&mut self, target: InputTarget, inputs: impl IntoIterator<Item = SourceInput>) {
+        for input in inputs {
+            self.forwarder.send(target, input);
+        }
+    }
+
+    // ---- Moving, resizing and the controls ------------------------------
 
     fn pointer_down(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
         let others: Vec<Rect> = self
@@ -1519,7 +1818,8 @@ impl Runtime {
                 state.native.window.capture_pointer();
                 return;
             }
-            if controls.is_on_bar(local) {
+            // On an interactive overlay the bar is a place to move it by.
+            if controls.is_on_bar(local) && !state.spec.interactive {
                 return;
             }
         }
@@ -1539,6 +1839,7 @@ impl Runtime {
     }
 
     fn pointer_move(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
+        let on_source = self.forward_hover(key, at);
         let excluded = self
             .surfaces
             .get(&key)
@@ -1561,16 +1862,20 @@ impl Runtime {
             let controls = controls_layout(state, scale);
             state.hot = controls.and_then(|controls| controls.control_at(local));
             let on_bar = controls.is_some_and(|controls| controls.is_on_bar(local));
-            show_cursor_for(if on_bar {
-                Grip::Move
+            if on_source {
+                show_forwarding_cursor(state.spec.input_refused);
             } else {
-                grip_at(
-                    state.placed.size(),
-                    local.x,
-                    local.y,
-                    scaled(GRIP_WIDTH, scale),
-                )
-            });
+                show_cursor_for(if on_bar {
+                    Grip::Move
+                } else {
+                    grip_at(
+                        state.placed.size(),
+                        local.x,
+                        local.y,
+                        scaled(GRIP_WIDTH, scale),
+                    )
+                });
+            }
             sync_controls(state, gpu);
             if displaced {
                 sync_shadow(state, excluded);
@@ -1690,6 +1995,7 @@ impl Runtime {
     }
 
     pub(crate) fn disconnect(&mut self, session: SessionId, key: u32) {
+        self.interrupt(key);
         if let Some(state) = self.surfaces.get_mut(&key)
             && state.session == Some(session)
         {
@@ -2046,6 +2352,14 @@ fn controls_layout(state: &SurfaceState, scale_percent: u32) -> Option<ControlLa
         return None;
     }
     ControlLayout::for_surface(state.placed.size(), scale_percent)
+        .map(|layout| layout.with_interactive(spec.interactive))
+}
+
+/// Whether a description lets the pointer through to the source. While the
+/// picture stands still the user cannot see what a click would hit, so a
+/// frozen overlay does not.
+fn forwards_input(spec: &SurfaceSpec) -> bool {
+    spec.interactive && spec.visible && !spec.frozen && !spec.click_through
 }
 
 /// Shows, repaints or takes away the floating controls of an overlay so
