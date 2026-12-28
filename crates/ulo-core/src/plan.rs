@@ -190,8 +190,11 @@ impl Capabilities {
         let style = after.style;
         let was = before.map_or(default, |config| config.style);
         let fit_was = before.map_or(ContentFit::default(), |config| config.view.fit);
-        let restyled = chosen(was.corner_radius, style.corner_radius, default.corner_radius)
-            || chosen(was.border_width, style.border_width, default.border_width)
+        let restyled = chosen(
+            was.corner_radius,
+            style.corner_radius,
+            default.corner_radius,
+        ) || chosen(was.border_width, style.border_width, default.border_width)
             || chosen(was.border_color, style.border_color, default.border_color)
             || chosen(was.shadow, style.shadow, default.shadow)
             || chosen(was.background, style.background, default.background)

@@ -36,7 +36,14 @@ export function LiveSlider({
   const sendRef = useRef(onSend);
   sendRef.current = onSend;
   const send = useMemo(() => latestOnly((next: number) => sendRef.current(next)), []);
+  // Letting go reports the value of the last step again: it is sent only once.
+  const sent = useRef<{ value: number; done: Promise<void> }>(undefined);
   const shown = dragged ?? value;
+
+  function sendOnce(next: number): Promise<void> {
+    if (sent.current?.value !== next) sent.current = { value: next, done: send(next) };
+    return sent.current.done;
+  }
 
   return (
     <>
@@ -50,10 +57,13 @@ export function LiveSlider({
         valueText={`${shown} ${unitName}`}
         onValueChange={(next) => {
           setDragged(next);
-          void send(next);
+          void sendOnce(next);
         }}
         onValueCommit={async (next) => {
-          await send(next);
+          await sendOnce(next);
+          // Unless the slider was taken up again meanwhile.
+          if (sent.current?.value !== next) return;
+          sent.current = undefined;
           setDragged(undefined);
         }}
       />
