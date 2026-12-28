@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 ulo-core = { path = "crates/ulo-core" }
+ulo-license = { path = "crates/ulo-license" }
 ulo-storage = { path = "crates/ulo-storage" }
 ulo-platform-windows = { path = "crates/ulo-platform-windows" }
 ulo-platform-macos = { path = "crates/ulo-platform-macos" }
@@ -17,6 +18,8 @@ ulo-platform-macos = { path = "crates/ulo-platform-macos" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ed25519-dalek = "3"
+data-encoding = "2.11"
 tracing = "0.1"
 ts-rs = { version = "12", features = ["no-serde-warnings"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

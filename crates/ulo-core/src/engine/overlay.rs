@@ -10,6 +10,7 @@ use crate::engine::source::{CaptureTarget, MonitorInfo, SensitiveText, SourceInf
 use crate::geometry::{Point, Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::settings::{DEFAULT_OPACITY_PERCENT, Settings};
+use crate::snap::SNAP_DISTANCE;
 use crate::view::ViewSpec;
 
 /// Names one overlay while the app runs. Not kept across restarts.
@@ -274,6 +275,7 @@ impl OverlayConfig {
             view: self.view,
             aspect_locked: self.aspect_locked,
             snap: self.snap,
+            snap_distance: SNAP_DISTANCE,
             show_controls: self.show_controls,
         }
     }
@@ -556,6 +558,12 @@ pub struct CreateOverlay {
     pub show_controls: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitive: Option<bool>,
+    /// The overlay is the capture screen's live preview, not one of the
+    /// user's overlays. It is never saved and does not count towards the
+    /// free version's limit. There is one at a time: a new preview closes
+    /// the one before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<bool>,
 }
 
 impl CreateOverlay {
@@ -579,6 +587,7 @@ impl CreateOverlay {
             snap: None,
             show_controls: None,
             sensitive: None,
+            preview: None,
         }
     }
 }
@@ -662,6 +671,9 @@ pub struct OverlayInfo {
     /// The overlay is off the screen because privacy mode is on, not
     /// because the user hid it. It comes back when privacy mode ends.
     pub hidden_by_privacy_mode: bool,
+    /// The capture screen's live preview. Lists of the user's overlays and
+    /// everything that saves overlays leave it out.
+    pub preview: bool,
 }
 
 /// The user settings the engine works with.
@@ -672,6 +684,9 @@ pub struct EngineSettings {
     pub adaptive_refresh: bool,
     pub resolution_scale_percent: u8,
     pub exclude_overlays_from_capture: bool,
+    /// How far overlays snap from, in logical units. `None` turns snapping
+    /// off for all of them.
+    pub snap_distance: Option<u8>,
 }
 
 impl From<&Settings> for EngineSettings {
@@ -682,6 +697,9 @@ impl From<&Settings> for EngineSettings {
             adaptive_refresh: settings.adaptive_refresh,
             resolution_scale_percent: settings.resolution_scale_percent,
             exclude_overlays_from_capture: settings.exclude_overlays_from_capture,
+            snap_distance: settings
+                .snapping_enabled
+                .then_some(settings.snap_distance_px),
         }
     }
 }

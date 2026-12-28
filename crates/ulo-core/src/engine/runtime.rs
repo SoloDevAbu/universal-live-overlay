@@ -19,6 +19,7 @@ use crate::engine::overlay::{
 use crate::engine::sessions::SessionManager;
 use crate::engine::source::{SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
+use crate::plan::{Capabilities, Feature, NeedsPro, Tier};
 use crate::refresh::RefreshRate;
 
 /// Why the engine could not do what it was asked.
@@ -30,6 +31,9 @@ pub enum EngineError {
     Invalid(#[from] ConfigError),
     #[error(transparent)]
     Backend(#[from] BackendError),
+    /// The user's version of the app does not include this.
+    #[error(transparent)]
+    NeedsPro(#[from] NeedsPro),
 }
 
 /// Counts for diagnostics and tests.
@@ -51,6 +55,8 @@ struct Entry<S> {
     /// The window refused the last switch of privacy mode: it is not in the
     /// state the mode asks for. Tried again with the next call.
     privacy_unapplied: bool,
+    /// See [`CreateOverlay::preview`].
+    preview: bool,
 }
 
 /// Owns the overlays of the running app.
@@ -71,6 +77,7 @@ pub struct Engine<B: CaptureBackend> {
     /// While on, overlays marked sensitive are off the screen. Not saved:
     /// the app starts with it off.
     privacy_mode: bool,
+    plan: Capabilities,
 }
 
 impl<B: CaptureBackend> std::fmt::Debug for Engine<B> {
@@ -82,6 +89,8 @@ impl<B: CaptureBackend> std::fmt::Debug for Engine<B> {
 }
 
 impl<B: CaptureBackend> Engine<B> {
+    /// An engine that allows everything. The app limits it to what the user
+    /// has paid for with [`Engine::set_plan`].
     pub fn new(backend: B, settings: EngineSettings) -> Self {
         Self {
             backend,
@@ -91,6 +100,7 @@ impl<B: CaptureBackend> Engine<B> {
             created: 0,
             recovering: false,
             privacy_mode: false,
+            plan: Tier::Pro.capabilities(),
         }
     }
 
@@ -139,9 +149,50 @@ impl<B: CaptureBackend> Engine<B> {
     /// Takes changed user settings. Existing overlays keep their own values;
     /// what changes at once is how their capture sessions are tuned.
     pub fn apply_settings(&mut self, settings: EngineSettings) {
+        let snapping = self.snapping();
         self.settings = settings;
         for session in self.sessions.ids() {
             self.retune(session);
+        }
+        self.snapping_changed_from(snapping);
+    }
+
+    /// Takes what the user's version of the app includes. It decides what
+    /// can be created and switched on from now on; the overlays that exist
+    /// stay as they are, also when there are more than a new one would be
+    /// allowed next to.
+    pub fn set_plan(&mut self, plan: Capabilities) {
+        let snapping = self.snapping();
+        self.plan = plan;
+        self.snapping_changed_from(snapping);
+    }
+
+    /// The distance overlays snap from right now, if they do.
+    fn snapping(&self) -> Option<u8> {
+        self.settings
+            .snap_distance
+            .filter(|_| self.plan.includes(Feature::Snapping))
+    }
+
+    /// Tells every window when snapping is not what it was before.
+    fn snapping_changed_from(&mut self, before: Option<u8>) {
+        let snapping = self.snapping();
+        if snapping == before {
+            return;
+        }
+        for (id, entry) in &mut self.overlays {
+            // This window is sent its description again anyway.
+            if entry.privacy_unapplied {
+                continue;
+            }
+            let privacy_mode = self.privacy_mode;
+            let spec = entry
+                .config
+                .surface_spec(entry.lifecycle.is_frozen(), privacy_mode)
+                .with_snapping(snapping);
+            if let Err(error) = entry.surface.apply(&spec) {
+                tracing::warn!(%error, overlay = id.0, "could not change how an overlay snaps");
+            }
         }
     }
 
@@ -149,6 +200,11 @@ impl<B: CaptureBackend> Engine<B> {
     /// nothing is left behind: no window, and no session that was started
     /// only for this overlay.
     pub fn create_overlay(&mut self, request: &CreateOverlay) -> Result<OverlayInfo, EngineError> {
+        let preview = request.preview.unwrap_or(false);
+        if !preview {
+            let existing = self.overlays.values().filter(|entry| !entry.preview);
+            self.plan.check_overlay_count(existing.count())?;
+        }
         let source = self.backend.source_info(request.target)?;
         // Only a default position needs to know the monitors.
         let monitors = match (&source, request.frame) {
@@ -163,6 +219,14 @@ impl<B: CaptureBackend> Engine<B> {
         };
         let config =
             OverlayConfig::for_new(request, &source, &self.settings, self.created, &monitors)?;
+        if preview {
+            let earlier = self.overlays.iter().find(|(_, entry)| entry.preview);
+            if let Some(id) = earlier.map(|(id, _)| *id) {
+                self.close_overlay(id)?;
+            }
+        } else {
+            self.plan.check_overlay(None, &config)?;
+        }
         let mut lifecycle = Lifecycle::new();
         let _ = lifecycle.set_visible(config.shown(self.privacy_mode));
 
@@ -172,9 +236,10 @@ impl<B: CaptureBackend> Engine<B> {
         let id = OverlayId(self.created);
         // The window exists before its capture starts: macOS can only leave
         // the app's own windows out of a capture once they exist.
-        let surface = self
-            .backend
-            .create_surface(id, &config.surface_spec(false, self.privacy_mode))?;
+        let spec = config
+            .surface_spec(false, self.privacy_mode)
+            .with_snapping(self.snapping());
+        let surface = self.backend.create_surface(id, &spec)?;
         self.overlays.insert(
             id,
             Entry {
@@ -184,6 +249,7 @@ impl<B: CaptureBackend> Engine<B> {
                 session: None,
                 lost: None,
                 privacy_unapplied: false,
+                preview,
             },
         );
         if let Err(error) = self.attach(id) {
@@ -217,6 +283,7 @@ impl<B: CaptureBackend> Engine<B> {
         let old_session = entry.session;
         let old_config = entry.config.clone();
         let old_frozen = entry.lifecycle.is_frozen();
+        let preview = entry.preview;
 
         // Another source, or the same one again after it was lost.
         let new_target = patch
@@ -237,6 +304,9 @@ impl<B: CaptureBackend> Engine<B> {
             None => self.source_size(old_session),
         };
         let config = old_config.patched(patch, new_source.as_ref(), source_size)?;
+        if !preview {
+            self.plan.check_overlay(Some(&old_config), &config)?;
+        }
         let frozen = patch.frozen.unwrap_or(old_frozen);
         let key = self.session_key(&config);
         // A lost overlay only gets a session when the patch names a target.
@@ -245,8 +315,13 @@ impl<B: CaptureBackend> Engine<B> {
             None => new_target.is_some(),
         };
 
-        let spec = config.surface_spec(frozen, self.privacy_mode);
-        let old_spec = old_config.surface_spec(old_frozen, self.privacy_mode);
+        let snapping = self.snapping();
+        let spec = config
+            .surface_spec(frozen, self.privacy_mode)
+            .with_snapping(snapping);
+        let old_spec = old_config
+            .surface_spec(old_frozen, self.privacy_mode)
+            .with_snapping(snapping);
         let changed = if switch_session {
             let demand = (spec.visible && !frozen).then_some(config.refresh_rate);
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
@@ -345,6 +420,7 @@ impl<B: CaptureBackend> Engine<B> {
                     frame.height.clamp(FRAME_MIN_SIDE, FRAME_MAX_SIDE),
                 );
                 let privacy_mode = self.privacy_mode;
+                let snapping = self.snapping();
                 let Some(entry) = self.overlays.get_mut(&overlay) else {
                     return false;
                 };
@@ -357,7 +433,8 @@ impl<B: CaptureBackend> Engine<B> {
                 // limits must not stay either.
                 let spec = entry
                     .config
-                    .surface_spec(entry.lifecycle.is_frozen(), privacy_mode);
+                    .surface_spec(entry.lifecycle.is_frozen(), privacy_mode)
+                    .with_snapping(snapping);
                 if let Err(error) = entry.surface.apply(&spec) {
                     tracing::warn!(%error, overlay = overlay.0, "could not confirm an overlay's place");
                 }
@@ -411,13 +488,17 @@ impl<B: CaptureBackend> Engine<B> {
             return self.settle_privacy_mode();
         }
         self.privacy_mode = on;
+        let snapping = self.snapping();
         let mut changed = false;
         let mut sessions = Vec::new();
         for (id, entry) in &mut self.overlays {
             if !entry.config.sensitive || !entry.config.visible {
                 continue;
             }
-            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            let spec = entry
+                .config
+                .surface_spec(entry.lifecycle.is_frozen(), on)
+                .with_snapping(snapping);
             // A window that does not answer is asked a second time at once.
             let applied = entry
                 .surface
@@ -461,12 +542,16 @@ impl<B: CaptureBackend> Engine<B> {
             return false;
         }
         let on = self.privacy_mode;
+        let snapping = self.snapping();
         let mut sessions = Vec::new();
         for entry in self.overlays.values_mut() {
             if !entry.privacy_unapplied {
                 continue;
             }
-            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            let spec = entry
+                .config
+                .surface_spec(entry.lifecycle.is_frozen(), on)
+                .with_snapping(snapping);
             if entry.surface.apply(&spec).is_ok() {
                 entry.privacy_unapplied = false;
                 let _ = entry.lifecycle.set_visible(spec.visible);
@@ -793,13 +878,15 @@ impl<B: CaptureBackend> Engine<B> {
         if fitted == Some(crop) {
             return;
         }
+        let snapping = self.snapping();
         let Some(entry) = self.overlays.get_mut(&id) else {
             return;
         };
         entry.config.crop = fitted;
         let spec = entry
             .config
-            .surface_spec(entry.lifecycle.is_frozen(), self.privacy_mode);
+            .surface_spec(entry.lifecycle.is_frozen(), self.privacy_mode)
+            .with_snapping(snapping);
         // A backend limits the crop to each frame anyway, so the picture is
         // right even when this fails. Only the record would be behind.
         if let Err(error) = entry.surface.apply(&spec) {
@@ -822,6 +909,7 @@ impl<B: CaptureBackend> Engine<B> {
             hidden_by_privacy_mode: entry.config.visible
                 && !entry.config.shown(self.privacy_mode)
                 && !entry.privacy_unapplied,
+            preview: entry.preview,
         }
     }
 }

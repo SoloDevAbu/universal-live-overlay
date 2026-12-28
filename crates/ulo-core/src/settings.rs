@@ -99,7 +99,7 @@ define_settings! {
     /// Snap overlays to screen edges, corners and each other while dragging.
     snapping_enabled: bool = true,
     /// Distance in logical pixels at which snapping takes hold.
-    snap_distance_px: u8 = 12,
+    snap_distance_px: u8 = crate::snap::SNAP_DISTANCE,
     /// Ask the operating system to hide new overlays from screen recording
     /// and sharing apps, where it supports that.
     exclude_overlays_from_capture: bool = false,
