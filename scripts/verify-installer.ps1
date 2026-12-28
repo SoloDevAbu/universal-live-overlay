@@ -96,34 +96,36 @@ function MainWindow {
 }
 
 # The first element in the app's window whose name matches, as a screen reader
-# would find it.
-function Find([string] $pattern) {
+# would find it. With $can, the first that can also be used that way, and then
+# what comes back is the way to use it: a list item, the link in it and the
+# text of the link all have the same name.
+function Find([string] $pattern, $can) {
   $window = MainWindow
   if (-not $window) { return }
   $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
     [System.Windows.Automation.Condition]::TrueCondition)
   foreach ($element in $all) {
-    if ($element.Current.Name -cmatch $pattern) { return $element }
+    if ($element.Current.Name -cnotmatch $pattern) { continue }
+    if (-not $can) { return $element }
+    $use = $null
+    if ($element.TryGetCurrentPattern($can::Pattern, [ref] $use)) { return $use }
   }
 }
 
-function WaitForElement([string] $pattern) { WaitFor "the window shows '$pattern'" { Find $pattern } }
+function WaitForElement([string] $pattern, $can) {
+  WaitFor "the window shows '$pattern'" { Find $pattern $can }
+}
 
 function Press([string] $pattern) {
-  $element = WaitForElement $pattern
-  $element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+  (WaitForElement $pattern ([System.Windows.Automation.InvokePattern])).Invoke()
+}
+
+function Choose([string] $pattern) {
+  (WaitForElement $pattern ([System.Windows.Automation.SelectionItemPattern])).Select()
 }
 
 function NumberIn([string] $label) {
-  $window = MainWindow
-  foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-      [System.Windows.Automation.Condition]::TrueCondition)) {
-    $range = $null
-    if ($element.Current.Name -ceq $label -and
-      $element.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref] $range)) {
-      return $range.Current.Value
-    }
-  }
+  (Find "^$label$" ([System.Windows.Automation.RangeValuePattern])).Current.Value
 }
 
 # The installer and the uninstaller end before the copy of themselves that
@@ -154,19 +156,7 @@ try {
   Press '^Continue$'
   WaitForElement '^There is always a way back$' | Out-Null
   Press '^Continue$'
-  $switch = WaitForElement '^Open at login$'
-  # The label has the same name as the switch, so take the one that toggles.
-  $switch = WaitFor 'the switch for opening at login' {
-    $window = MainWindow
-    foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-        [System.Windows.Automation.Condition]::TrueCondition)) {
-      $toggle = $null
-      if ($element.Current.Name -ceq 'Open at login' -and
-        $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref] $toggle)) {
-        return $toggle
-      }
-    }
-  }
+  $switch = WaitForElement '^Open at login$' ([System.Windows.Automation.TogglePattern])
   $switch.Toggle()
   WaitFor 'Windows starts the app at sign-in' { HasValue $runKey $name } | Out-Null
   $command = (Get-ItemProperty $runKey).$name
@@ -179,17 +169,7 @@ try {
   if ($LicenseKeyFile) {
     Step 'unlock Pro with the license key of this build'
     Press '^License\b'
-    $field = WaitFor 'the field for the key' {
-      $window = MainWindow
-      foreach ($element in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-          [System.Windows.Automation.Condition]::TrueCondition)) {
-        $value = $null
-        if ($element.Current.Name -ceq 'License key' -and
-          $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref] $value)) {
-          return $value
-        }
-      }
-    }
+    $field = WaitForElement '^License key$' ([System.Windows.Automation.ValuePattern])
     $field.SetValue((Get-Content $LicenseKeyFile -Raw).Trim())
     WaitFor 'the button takes the key' { (Find '^Unlock Pro$').Current.IsEnabled } | Out-Null
     Press '^Unlock Pro$'
@@ -199,10 +179,8 @@ try {
 
   Step 'draw a region on the live preview with the mouse, and make it an overlay'
   Press '^New capture$'
-  $region = WaitForElement '^Screen region$'
-  $region.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
-  $display = WaitForElement '^Display 1'
-  $display.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  Choose '^Screen region$'
+  Choose '^Display 1'
   WaitForElement '^Drag on the preview over the part you want' | Out-Null
   Start-Sleep -Seconds 2
   # The native preview lies over the page here and has to let the mouse through.
