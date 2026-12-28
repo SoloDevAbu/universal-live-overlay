@@ -231,6 +231,9 @@ try {
   Assert (HasValue $runKey $name) 'the app still starts at sign-in'
   Screenshot '6-after-update'
 
+  Write-Host 'The log so far:'
+  Get-Content $log | ForEach-Object { Write-Host "  $_" }
+
   Step 'uninstall while the app runs, keeping the data'
   # As Windows writes it when the user switches the entry in the Task Manager.
   if (-not (Test-Path $approvedKey)) { New-Item $approvedKey -Force | Out-Null }

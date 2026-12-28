@@ -1,18 +1,20 @@
 //! Live capture of a monitor or a window with Windows Graphics Capture.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use windows::Foundation::Metadata::ApiInformation;
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode,
-    GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
+    GraphicsCaptureAccessKind, GraphicsCaptureDirtyRegionMode, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -41,12 +43,54 @@ pub fn reports_changed_regions() -> bool {
     })
 }
 
+/// Asks Windows once for the right to capture without the yellow border around
+/// the source. Without having asked, `SetIsBorderRequired` succeeds and changes
+/// nothing. A desktop program gets the answer without a question to the user;
+/// if one is shown after all, captures do not wait for it.
+fn ask_to_capture_without_border() {
+    static ASKED: OnceLock<()> = OnceLock::new();
+    ASKED.get_or_init(|| {
+        let known =
+            ApiInformation::IsTypePresent(h!("Windows.Graphics.Capture.GraphicsCaptureAccess"));
+        if !known.unwrap_or(false) {
+            return; // Windows 10, which always draws the border.
+        }
+        let (answer, answered) = mpsc::channel();
+        std::thread::spawn(move || {
+            let status =
+                GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+                    .and_then(|request| request.join());
+            // Nobody waits any more when the answer took too long.
+            let _ = answer.send(status);
+        });
+        match answered.recv_timeout(BORDER_ANSWER_TIMEOUT) {
+            Ok(Ok(AppCapabilityAccessStatus::Allowed)) => {}
+            Ok(Ok(status)) => {
+                tracing::info!(
+                    status = status.0,
+                    "Windows keeps the border around captures"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::info!(
+                    code = error.code().0,
+                    "could not ask for captures without a border"
+                );
+            }
+            Err(_) => tracing::info!("no answer yet about captures without a border"),
+        }
+    });
+}
+
 /// A part of a frame, in pixels of the frame: left, top, width, height.
 pub type ChangedRegion = [i32; 4];
 
 /// Buffers in the frame pool. One is being drawn while the system fills the
 /// other. More would only add memory and latency.
 const POOL_BUFFERS: i32 = 2;
+
+/// How long the first capture waits for the answer about the border.
+const BORDER_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether this Windows build offers Windows Graphics Capture.
 pub fn is_capture_supported() -> bool {
@@ -199,6 +243,9 @@ impl WgcSession {
         // Both settings are missing on older Windows 10 builds. Capture works
         // without them, so a failure here is not an error.
         let _ = session.SetIsCursorCaptureEnabled(options.cursor);
+        if !options.border {
+            ask_to_capture_without_border();
+        }
         let _ = session.SetIsBorderRequired(options.border);
         if reports_changed_regions() {
             // The whole frame is still rendered; the system only adds what
