@@ -28,10 +28,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis",
-      "dmg"
-    ],
+    "targets": ["nsis", "app", "dmg"],
     "publisher": "SoloDevAbu",
     "copyright": "© 2026 SoloDevAbu. All rights reserved.",
     "category": "Productivity",

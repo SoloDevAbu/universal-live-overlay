@@ -58,7 +58,7 @@ describe("a test build", () => {
     expect(build.cargoToml.replace(build.version, version)).toBe(cargoToml);
   });
 
-  it("accepts the license key that comes with it", () => {
+  it("accepts the license key made for its check", () => {
     const publicKey = build.trustedKeys.trim().split("\n").at(-1);
     expect(readLicenseKey(build.licenseKey, publicKey).devices).toBe(2);
   });
@@ -66,6 +66,11 @@ describe("a test build", () => {
   it("passes the check, but its key cannot be released", () => {
     const { trustedKeys } = build;
     expect(releaseProblems({ cargoToml: build.cargoToml, trustedKeys, config }).errors).toEqual([]);
+    expect(releaseProblems({ cargoToml, trustedKeys, config }).errors).toHaveLength(1);
+  });
+
+  it("cannot pass its key on without the mark either", () => {
+    const trustedKeys = build.trustedKeys.replace(/^# TEST.*$/m, "");
     expect(releaseProblems({ cargoToml, trustedKeys, config }).errors).toHaveLength(1);
   });
 

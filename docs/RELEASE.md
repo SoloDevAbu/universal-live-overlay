@@ -36,11 +36,12 @@ These are decided once. The first three are hard to change after the first custo
    ```
    pnpm install
    pnpm tauri build --bundles nsis   # on Windows
-   pnpm tauri build --bundles dmg    # on a Mac with Apple Silicon
+   pnpm tauri build --bundles app,dmg  # on a Mac with Apple Silicon
    ```
 
-   The installers are in `target/release/bundle/`. Signing is part of the build, so a signed
-   version comes from your own build, or from a workflow you extend with the secrets.
+   The installers are in `target/release/bundle/`. Signing is part of the build, and so are the
+   update packages, so both come from your own build, or from a workflow you extend with the
+   secrets. The workflow as it is makes neither.
    `scripts/release.mjs check` runs by itself before the installer is made and stops a build that
    has no license key, or the key of a test build.
 3. Install it on a computer that has never had the app, and go through the short list in
@@ -94,7 +95,8 @@ The update check is finished and switched off until it has a key and an address.
    `"createUpdaterArtifacts": true` to `bundle`.
 3. Build with `TAURI_SIGNING_PRIVATE_KEY` (the key or the path to it) and
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` set. Beside the installers there are now `.sig` files, and
-   on macOS a `.app.tar.gz`, which is what an update downloads.
+   on macOS a `.app.tar.gz` with its `.sig`, which is what an update downloads there. It is made
+   from the `app` bundle, so `--bundles dmg` alone does not produce it.
 4. Publish the files, and then `latest.json`:
 
    ```json
@@ -117,6 +119,7 @@ needed.
 ## Test builds
 
 The workflow **Installers** with kind `test`, which also runs on pull requests that change the
-packaging, makes a version such as `0.1.0-test.7` with a license key made for that one build. The
-key is beside the installer in `test-license-key.txt` and opens Pro in that build only. A real
-version installs over a test version and keeps its data, but does not accept its key.
+packaging, makes a version such as `0.1.0-test.7`. Anyone can download the files of a run, because the
+repository is public, so no license key is among them. Pro opens in test builds with the test
+license, which the owner has and which no real version accepts. A real version installs over a test
+version and keeps its data.

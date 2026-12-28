@@ -5,10 +5,10 @@
 //     It stops a build that must not reach a customer.
 //
 //   node scripts/release.mjs test-build BUILD-NUMBER OUTPUT-FOLDER
-//     Turns this checkout into a test build: a version such as 0.1.0-test.7,
-//     and a license key pair made for this one build. The license key goes to
-//     OUTPUT-FOLDER, the private key is thrown away. Only on a CI machine,
-//     because it changes files that must not be committed that way.
+//     Turns this checkout into a test build: a version such as 0.1.0-test.7
+//     that takes the owner's test license, and a license made for this one
+//     run, which goes to OUTPUT-FOLDER for the check of the installer. Only on
+//     a CI machine, because it changes files that must not be committed so.
 //
 // The steps to a release are in docs/RELEASE.md.
 import { generateKeyPairSync } from "node:crypto";
@@ -24,6 +24,14 @@ const CONFIG = "src-tauri/tauri.conf.json";
 
 /** Written beside the key of a test build, so that it can never be released. */
 const TEST_KEY_MARK = "# TEST BUILD ONLY";
+
+/**
+ * The public half of the key pair behind the owner's test license, which only
+ * test builds accept. The license itself is not in this public repository, nor
+ * in the files of a run, or anyone could unlock a test build. The private half
+ * no longer exists.
+ */
+const TESTER_KEY = "69583ddc5dc5c96850a513daa3f0516954a9a6fe11ee89dbcdcd7ec0d20069e7";
 
 /** The version line of `[workspace.package]`, the one place that has it. */
 const VERSION_LINE = /(\[workspace\.package\][^[]*?\nversion = ")([^"]+)(")/;
@@ -53,7 +61,8 @@ export function releaseProblems({ cargoToml, trustedKeys, config }) {
   if (lines.some((line) => line && !line.startsWith("#") && !/^[0-9a-f]{64}$/i.test(line))) {
     errors.push(`${TRUSTED_KEYS} has a line that is neither a key nor a comment.`);
   }
-  if (!isTest && lines.some((line) => line.startsWith(TEST_KEY_MARK))) {
+  const forTests = (line) => line.startsWith(TEST_KEY_MARK) || line.toLowerCase() === TESTER_KEY;
+  if (!isTest && lines.some(forTests)) {
     errors.push(`${TRUSTED_KEYS} holds the key of a test build. Remove it.`);
   }
 
@@ -66,7 +75,7 @@ export function releaseProblems({ cargoToml, trustedKeys, config }) {
   return { errors, warnings };
 }
 
-/** The files of a test build, and the license key that unlocks Pro in it. */
+/** The files of a test build, and a license key made for it alone. */
 export function testBuild({ cargoToml, trustedKeys }, buildNumber) {
   if (!/^\d+$/.test(buildNumber)) throw new Error("The build number has to be a number.");
   const version = `${versionOf(cargoToml)}-test.${buildNumber}`;
@@ -74,7 +83,7 @@ export function testBuild({ cargoToml, trustedKeys }, buildNumber) {
   return {
     version,
     cargoToml: cargoToml.replace(VERSION_LINE, `$1${version}$3`),
-    trustedKeys: `${trustedKeys.trimEnd()}\n${TEST_KEY_MARK}\n${publicKeyText(publicKey)}\n`,
+    trustedKeys: `${trustedKeys.trimEnd()}\n${TEST_KEY_MARK}\n${TESTER_KEY}\n${publicKeyText(publicKey)}\n`,
     licenseKey: issueLicenseKey({ privateKey }).key,
   };
 }

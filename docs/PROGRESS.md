@@ -7,8 +7,8 @@ One short entry per phase, newest first. Details are in the pull requests.
 - **Installers.** The workflow `Installers` builds the Windows installer (NSIS, for the current
   user, no administrator rights) and the macOS disk image from optimized builds. It runs by hand
   and on pull requests that change the packaging, keeps the installers as files of the run, and
-  can publish nothing. A test build carries its number in its version and brings a license key of
-  its own.
+  can publish nothing. A test build carries its number in its version and takes a test license
+  that no real version accepts.
 - **Checked on the runners, in the installed release build.** Windows, worked through the
   accessibility interface: silent install, no C++ runtime needed, the introduction, opening at
   sign-in, unlocking Pro, drawing a region with the real mouse and making it an overlay, closing to
