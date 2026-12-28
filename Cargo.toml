@@ -51,5 +51,6 @@ debug = "line-tables-only"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Panics unwind, as in the tests: one command that goes wrong must not take
+# every overlay down. The threads that cannot go on end the app themselves.
 strip = true

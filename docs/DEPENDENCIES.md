@@ -50,8 +50,21 @@ needs a line here saying why it is safe to sell with.
 | radix-ui | Accessible, unstyled UI primitives (dialog, select, slider, ...) | MIT |
 | lucide-react | Icons | ISC |
 
-Transitive dependencies are covered by the automated checks. A full third-party notices file
-is generated for the installers in Phase 12.
+Transitive dependencies are covered by the automated checks.
+
+## Third-party notices
+
+Most of these licenses ask that their text comes with the app. `src-tauri/THIRD_PARTY_NOTICES.txt`
+holds the licenses of every crate linked into the app on either system, of every npm package in
+the interface, and of SQLite, the Rust standard library and the WebView2 loader. It is bundled
+with the app and opened from Settings.
+
+`node scripts/third-party-notices.mjs` writes it. Run that after any change to `Cargo.lock` or
+`pnpm-lock.yaml` and commit the result: the Windows leg of CI fails when the file is out of date.
+A package that ships no license text gets the standard text of the license it names. One with a
+license the script has no text for makes it fail.
+
+Audit of 2026-12-28: no known vulnerability, no yanked crate, no license outside the policy.
 
 ## Development-only tools
 

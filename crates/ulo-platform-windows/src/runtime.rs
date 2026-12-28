@@ -207,6 +207,7 @@ pub(crate) fn spawn(
             use_physical_pixels_on_this_thread();
             match Runtime::new(events) {
                 Ok(runtime) => {
+                    let _ends_the_app = EndsAppOnPanic;
                     let _ = started.send(Ok(capabilities()));
                     runtime.run(&queue, &thread_wake);
                 }
@@ -219,6 +220,19 @@ pub(crate) fn spawn(
         Ok(Ok(capabilities)) => Ok((Link { jobs, wake }, thread, capabilities)),
         Ok(Err(message)) => Err(std::io::Error::other(message)),
         Err(_) => Err(std::io::Error::other("the overlay thread did not start")),
+    }
+}
+
+/// Ends the process when the overlay thread panics. Every overlay and
+/// capture is gone then and none can be made any more; the user can start an
+/// app that has ended again, but not see why one that runs shows nothing.
+struct EndsAppOnPanic;
+
+impl Drop for EndsAppOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
     }
 }
 
@@ -276,6 +290,8 @@ pub struct BackendStats {
     pub frames_presented: u64,
     /// How often the graphics device was rebuilt.
     pub device_losses: u64,
+    /// Memory of the graphics card in use, where the card reports it.
+    pub video_memory_bytes: Option<u64>,
     /// Whether a graphics device exists. It is created with the first
     /// overlay or capture, not at start-up.
     pub has_device: bool,
@@ -2516,6 +2532,7 @@ impl Runtime {
             live_sessions: self.sessions.len(),
             live_surfaces: self.surfaces.len(),
             pooled_surfaces: self.pool.len(),
+            video_memory_bytes: self.gpu.as_ref().and_then(GpuDevice::video_memory_bytes),
             ..self.stats
         }
     }
