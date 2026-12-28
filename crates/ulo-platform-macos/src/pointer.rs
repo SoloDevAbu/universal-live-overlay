@@ -420,6 +420,9 @@ impl OverlayView {
             hands.hot = None;
         }
         if let Some(placed) = placed {
+            // So does a press that goes through to the source: seen from the
+            // new place, the pointer would jump there.
+            interrupt(hands);
             hands.placed = placed;
         }
         let before = std::mem::replace(&mut hands.manner, manner);
@@ -575,6 +578,8 @@ impl OverlayView {
             && displaced(real, hands.placed)
             && !desktop_is_settling()
         {
+            // A press aimed at the old place would end up somewhere else.
+            interrupt(hands);
             hands.placed = real;
             if let Some(binding) = &hands.binding {
                 binding.places.set(binding.key, real, hands.manner.visible);
@@ -860,7 +865,10 @@ fn other_button(event: &NSEvent) -> Option<PointerButton> {
 /// What an overlay gives its input to and which source pixel is where,
 /// while it is interactive and shows a running source.
 fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMap)> {
-    let found = hands.manner.forwards_input().then(|| {
+    // While the displays change, the window is not where it belongs and
+    // nothing the pointer does would be for what the user aimed at.
+    let forwards = hands.manner.forwards_input() && !desktop_is_settling();
+    let found = forwards.then(|| {
         let binding = hands.binding.as_ref()?;
         let hub = lock(&binding.hub).upgrade()?;
         let (source, source_size) = hub.input_source()?;

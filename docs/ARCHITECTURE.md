@@ -508,6 +508,9 @@ stays where it is.
   window is gone by then, the click goes nowhere. A drag keeps the place and size of the source
   it began with, in `Interaction` and in the injector, so an app that moves or resizes its
   window along cannot run away from the pointer.
+- **Moved overlays.** When something other than the user's hand moves an overlay, a press that
+  goes through it ends: the button comes up where the source last saw the pointer. While the
+  monitors change nothing is passed on, because the window can be anywhere.
 - **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
   with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
   names no window.

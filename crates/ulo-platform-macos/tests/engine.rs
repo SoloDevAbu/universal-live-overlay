@@ -967,6 +967,17 @@ mod macos {
 
     // ---- Phase 8: sources that go away and come back ----
 
+    /// Tells the app what the system tells it when the displays change.
+    fn say_displays_changed() {
+        // SAFETY: the name is a constant of AppKit, and nothing is attached.
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                NSApplicationDidChangeScreenParametersNotification,
+                None,
+            );
+        }
+    }
+
     fn changed_displays_are_reported_and_move_no_overlay(mtm: MainThreadMarker) -> Outcome {
         let mut rig = Rig::synthetic(mtm);
         let monitor = rig.monitor();
@@ -992,13 +1003,7 @@ mod macos {
             .expect("the overlay's window");
         window.setFrameOrigin(CGPoint::new(x + 60.0, y - 40.0));
         assert_ne!(rig.probe(id).points, placed.points);
-        // SAFETY: the name is a constant of AppKit, and nothing is attached.
-        unsafe {
-            NSNotificationCenter::defaultCenter().postNotificationName_object(
-                NSApplicationDidChangeScreenParametersNotification,
-                None,
-            );
-        }
+        say_displays_changed();
 
         let mut reported = Vec::new();
         assert!(
@@ -1968,7 +1973,38 @@ mod macos {
         assert!(forwarded(&rig, 1).is_empty());
         assert!(!rig.probe(id).dragging);
 
+        // Put elsewhere, as when its display went away: seen from the new
+        // place, the pointer would be over another part of the source.
         set_interactive(&mut rig, id, true);
+        rig.pointer(id, DOWN, at);
+        assert_eq!(forwarded(&rig, 1), [down]);
+        let aside = Rect::new(HALF.x + 40, HALF.y + 30, HALF.width, HALF.height);
+        for frame in [aside, HALF] {
+            rig.update(
+                id,
+                OverlayPatch {
+                    frame: Some(frame),
+                    ..OverlayPatch::default()
+                },
+            );
+        }
+        assert_eq!(forwarded(&rig, 2), let_go, "moved during a press");
+        rig.pointer(id, UP, at);
+        assert!(forwarded(&rig, 1).is_empty());
+
+        // While the displays change, the window can be anywhere.
+        rig.pointer(id, DOWN, at);
+        assert_eq!(forwarded(&rig, 1), [down]);
+        say_displays_changed();
+        rig.pointer(id, PointerAction::Move, (at.0 + 50, at.1));
+        rig.pointer(id, UP, (at.0 + 50, at.1));
+        assert_eq!(forwarded(&rig, 2), let_go, "the displays changed");
+        assert!(rig.wait_until(Duration::from_secs(5), |rig| {
+            rig.events
+                .try_iter()
+                .any(|event| event == BackendEvent::DesktopChanged)
+        }));
+
         rig.pointer(id, DOWN, at);
         assert_eq!(forwarded(&rig, 1), [down]);
         rig.close(id);

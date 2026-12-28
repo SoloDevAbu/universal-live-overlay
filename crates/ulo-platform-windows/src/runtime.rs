@@ -1532,7 +1532,8 @@ impl Runtime {
         // By then the user may have put the overlay elsewhere or hold it
         // again: an answer moves nothing.
         let answer = state.reported.answers(spec.frame);
-        if spec.frame != old.frame && !answer {
+        let moved = spec.frame != old.frame && !answer;
+        if moved {
             // A frame from elsewhere; what is still on its way answers
             // reports that no longer count.
             state.reported.clear();
@@ -1675,6 +1676,11 @@ impl Runtime {
             show_forwarding_cursor(spec.input_refused);
         }
         let overlay = state.overlay;
+        if moved {
+            // The description wins over a press that goes through to the
+            // source too: seen from the new place, the pointer would jump.
+            self.interrupt(key);
+        }
         if !forwards {
             self.interrupt(key);
             if old.interactive && !spec.interactive {
