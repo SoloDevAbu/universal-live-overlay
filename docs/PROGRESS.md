@@ -21,8 +21,9 @@ One short entry per phase, newest first. Details are in the pull requests.
 - **A region can be drawn.** Until now it could only be typed as numbers. While drawing, the
   preview shows the whole source half transparent, and the page under it shows what is chosen
   (`DrawCropLayer.tsx`). The preview lets the mouse through, so no native code was needed.
-- **The yellow frame on Windows 11.** Windows drew it around every captured source, although the
-  capture asked for none: the app has to request that right once (`capture.rs`).
+- **The yellow frame on Windows 11.** The app now asks for the right to capture without it, as
+  Windows wants, and writes a refusal to the log. Whether Windows grants it is a setting of the
+  computer (Privacy & security, Screenshot borders).
 - **Documents:** [RELEASE.md](RELEASE.md) for the owner, [USER_GUIDE.md](USER_GUIDE.md) for
   customers, [DEVICE_TESTS.md](DEVICE_TESTS.md) for real computers.
 

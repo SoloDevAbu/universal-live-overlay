@@ -149,6 +149,17 @@ try {
   $bytes = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($program))
   Assert (-not ($bytes -match '(?i)vcruntime140|msvcp140')) 'the program needs no C++ runtime of its own'
 
+  # Where Windows 11 keeps the answers under Settings, Privacy & security,
+  # Screenshot borders. This machine refuses desktop programs; a normal
+  # computer allows them.
+  Step 'allow captures without the yellow frame, as on a normal computer'
+  $borders = 'Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\graphicsCaptureWithoutBorder'
+  foreach ($key in "HKLM:\$borders", "HKCU:\$borders", "HKCU:\$borders\NonPackaged") {
+    if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+    Write-Host "  $key was '$((Get-Item $key).GetValue('Value'))'"
+    Set-ItemProperty $key Value Allow
+  }
+
   Step 'first start: the introduction'
   Start-Process $program
   WaitForElement '^Welcome to ' | Out-Null

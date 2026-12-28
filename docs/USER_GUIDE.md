@@ -64,9 +64,10 @@ purchase is for 2 of your devices.
   instead.
 - **"Source lost".** The window was closed or the monitor unplugged. The overlay comes back by
   itself when it is clear which window it was; otherwise choose **Reconnect**.
-- **A yellow frame around a window or screen.** Windows 10 draws it around everything that is being
-  captured, and no app can switch it off. On Windows 11 it appears only while another app records
-  the same thing.
+- **A yellow frame around a window or screen.** Windows draws it around what is being captured. On
+  Windows 10 no app can switch it off. On Windows 11 allow desktop apps to do so in the Windows
+  settings: **Privacy & security, Screenshot borders**, then start the app again. The frame also
+  stays while another app records the same thing.
 - **An overlay is in the way and you cannot click it.** Press the emergency shortcut, or choose
   **Emergency recovery** in the tray menu.
 - **A shortcut does nothing.** Another program may use it. **Keyboard shortcuts** says so.
