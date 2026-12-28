@@ -810,7 +810,8 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   `ScreenRecordingGuide` is the one place that explains the macOS permission, with the request,
   the way through System Settings, the restart and a new look whenever the window gets the focus
   back. The capture screen, the settings, the home screen and the introduction use or link to it.
-  The introduction asks only for what every overlay needs.
+  The introduction asks only for what every overlay needs; the Accessibility permission is
+  explained and asked for when interactive mode is turned on for the first time.
 - **`permission_settings_open`** takes a permission, not an address, so the webview cannot make
   the app open anything else.
 - **Updates** are the only thing that goes online (`updates.rs`, `updater.rs`).

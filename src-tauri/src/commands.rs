@@ -544,11 +544,21 @@ pub fn onboarding_needed(state: State<'_, AppState>) -> CommandResult<bool> {
 
 /// Call when the user has finished the introduction or skipped it. The app
 /// may look for updates by itself from now on, if the setting is on.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn onboarding_finish(state: State<'_, AppState>, updates: Updates<'_>) -> CommandResult<()> {
     guarded(|| {
         finish_introduction(&state);
-        if state.storage_status().health == StorageHealth::Ok {
+        if state.storage_status().health != StorageHealth::Ok {
+            return Ok(());
+        }
+        // What the start found can have been a stand-in for settings it could
+        // not read. Then the user's switch is not known, and nothing goes
+        // online. In order with a change of the switch that is just being
+        // saved.
+        let _in_order = state.settings_order();
+        let settings = state.storage().settings().load();
+        if let Ok(settings) = settings {
+            updates.set_allowed(settings.check_for_updates);
             updates.may_look_by_itself();
         }
         Ok(())
@@ -561,6 +571,9 @@ fn permission_settings(platform: Platform, permission: SystemPermission) -> Opti
     match (platform, permission) {
         (Platform::Macos, SystemPermission::ScreenRecording) => {
             Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        (Platform::Macos, SystemPermission::Accessibility) => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         }
         _ => None,
     }

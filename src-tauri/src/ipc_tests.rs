@@ -1513,6 +1513,22 @@ fn switched_off_in_the_introduction_the_app_never_looks_for_updates() {
 }
 
 #[test]
+fn the_introduction_goes_by_the_switch_that_is_stored() {
+    let app = TestApp::start("updates-stored");
+    // The app started on a stand-in that says "on"; the user has it off.
+    let patch = ulo_core::SettingsPatch {
+        check_for_updates: Some(false),
+        ..Default::default()
+    };
+    let state = app.webview.state::<crate::state::AppState>();
+    state.storage().settings().update(&patch).expect("update");
+
+    app.ok("onboarding_finish", json!({}));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(app.updates().went_online().is_empty());
+}
+
+#[test]
 fn a_database_that_was_damaged_does_not_bring_the_introduction_back() {
     // A folder of its own: Windows does not let anyone write over the
     // database of an app that ran in this process.
@@ -1627,17 +1643,22 @@ fn the_log_folder_and_the_permission_page_are_opened_by_the_system() {
     let folder = outside.calls().opened.pop().expect("opened");
     assert!(std::path::Path::new(&folder).is_dir());
 
-    let permission = json!({ "permission": "screenRecording" });
-    if cfg!(target_os = "macos") {
-        app.ok("permission_settings_open", permission);
-        let page = outside.calls().opened.pop().expect("opened");
-        assert!(page.to_string_lossy().ends_with("Privacy_ScreenCapture"));
-    } else {
-        let error = app
-            .invoke("permission_settings_open", permission)
-            .expect_err("only macOS has it");
-        assert_eq!(error["code"], "unsupported");
-        assert!(outside.calls().opened.is_empty());
+    for (permission, page) in [
+        ("screenRecording", "Privacy_ScreenCapture"),
+        ("accessibility", "Privacy_Accessibility"),
+    ] {
+        let arguments = json!({ "permission": permission });
+        if cfg!(target_os = "macos") {
+            app.ok("permission_settings_open", arguments);
+            let opened = outside.calls().opened.pop().expect("opened");
+            assert!(opened.to_string_lossy().ends_with(page));
+        } else {
+            let error = app
+                .invoke("permission_settings_open", arguments)
+                .expect_err("only macOS has it");
+            assert_eq!(error["code"], "unsupported");
+            assert!(outside.calls().opened.is_empty());
+        }
     }
 
     if cfg!(target_os = "macos") {
@@ -1803,6 +1824,11 @@ fn nothing_personal_reaches_the_log() {
         "Zebrafish salary letter"
     );
     let id = created["id"].clone();
+    app.ok("input_request_permission", json!({}));
+    app.ok(
+        "overlay_update",
+        json!({ "id": id, "patch": { "interactive": true } }),
+    );
     let layout = app.ok(
         "layout_save",
         json!({ "name": "Zebrafish layout", "overlays": [id] }),

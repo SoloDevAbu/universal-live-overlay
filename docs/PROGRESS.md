@@ -49,7 +49,8 @@ switched-off signing steps in the workflow; RELEASE.md says what to set.
 - A saved layout that brings the app down at startup is left closed the next time, and the app
   says so.
 - A panic in a released build ended the whole app, although the code was written to survive one.
-  It does now.
+  It does now, and every command answers. The emergency shortcut and privacy mode reach every
+  overlay even when one window fails, and the user hears of one that could not be hidden.
 
 **Checked from now on in CI** (see [CI.md](CI.md))
 - Soak test on both systems: overlays opened, changed and closed at random, 24 at once.

@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui";
-import { openPermissionSettings, restartApp } from "@/ipc/commands";
+import { restartApp } from "@/ipc/commands";
 import { describeError } from "@/lib/errors";
 import { useCaptureStore } from "@/stores/capture";
 import { showToast } from "@/stores/toasts";
+import { openSystemSettings } from "./openSystemSettings";
 
 /** Whether the system wants a permission for capturing that the app does not have. */
 export function useNeedsScreenRecording(): boolean {
@@ -16,13 +17,16 @@ export function useNeedsScreenRecording(): boolean {
   );
 }
 
-function reportFailure(title: string) {
-  return (error: unknown) =>
+async function quitAndReopen() {
+  try {
+    await restartApp();
+  } catch (error) {
     showToast({
       tone: "error",
-      title,
-      description: describeError(error, "Open System Settings by hand."),
+      title: "The app could not be restarted",
+      description: describeError(error, "Quit it and open it again by hand."),
     });
+  }
 }
 
 export interface ScreenRecordingGuideProps {
@@ -85,20 +89,10 @@ export function ScreenRecordingGuide({ onCheck }: ScreenRecordingGuideProps) {
         </li>
       </ol>
       <div className="mt-3 flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          onClick={() =>
-            openPermissionSettings("screenRecording").catch(
-              reportFailure("System Settings could not be opened"),
-            )
-          }
-        >
+        <Button size="sm" onClick={() => void openSystemSettings("screenRecording")}>
           Open System Settings
         </Button>
-        <Button
-          size="sm"
-          onClick={() => restartApp().catch(reportFailure("The app could not be restarted"))}
-        >
+        <Button size="sm" onClick={() => void quitAndReopen()}>
           Quit and reopen
         </Button>
         <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(onCheck)}>

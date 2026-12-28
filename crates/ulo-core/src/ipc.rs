@@ -107,6 +107,8 @@ pub enum ErrorCode {
 #[serde(rename_all = "camelCase")]
 pub enum SystemPermission {
     ScreenRecording,
+    /// To send clicks to other applications, for interactive mode.
+    Accessibility,
 }
 
 /// Result of the `capture_status` command: what the system can do and

@@ -6,7 +6,8 @@ import { bannerKey, useUpdatesStore } from "@/stores/updates";
 import { InstallUpdateButton } from "./InstallUpdateButton";
 import { PROBLEM_TEXT } from "./problemText";
 
-function bannerText({ stage, update, progressPercent }: UpdateStatus): string | undefined {
+function bannerText({ stage, update, progressPercent, problem }: UpdateStatus): string | undefined {
+  if (problem === "appDisplaced") return "The app is no longer in its place.";
   if (!update) return undefined;
   switch (stage) {
     case "available":

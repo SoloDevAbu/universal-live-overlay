@@ -228,7 +228,7 @@ impl<B: CaptureBackend> Engine<B> {
                 surface,
                 session: None,
                 lost: Some(SessionEndReason::NotRestored),
-                privacy_unapplied: false,
+                unapplied: false,
                 interaction: InteractiveMode::default(),
                 recovery: Recovery {
                     waiting: true,
