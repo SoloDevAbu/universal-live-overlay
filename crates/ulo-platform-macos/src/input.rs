@@ -796,6 +796,7 @@ mod tests {
             source_size: Size::new(800, 600),
             keys: 0,
             window: None,
+            drift: 24,
         }
     }
 
@@ -806,6 +807,7 @@ mod tests {
             source_size: Size::new(3024, 1964),
             keys: 0,
             window: None,
+            drift: 24,
         }
     }
 
@@ -1076,13 +1078,19 @@ mod tests {
             window(5, PROCESS, 0, rect(0.0, 24.0, 900.0, 700.0)),
         ]);
         let target = on_display();
-        for (at, expected) in [(100, 5), (250, 4)] {
+        // A scroll event does not give back its window. Each of the two is of
+        // another process.
+        for (at, expected) in [(100, PROCESS), (250, OTHER)] {
             for step in [PointerInput::Move, PointerInput::Scroll { x: 0, y: 5 }] {
                 injector
                     .inject(&target, input(at, at, step))
                     .expect("accepted");
             }
-            assert_eq!(posted(&injector).last().expect("an event").window, expected);
+            let last = *posted(&injector).last().expect("an event");
+            assert_eq!(
+                (last.process, last.kind),
+                (expected, CGEventType::ScrollWheel)
+            );
         }
     }
 

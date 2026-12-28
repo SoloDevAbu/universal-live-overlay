@@ -839,6 +839,7 @@ fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMa
         let binding = hands.binding.as_ref()?;
         let hub = lock(&binding.hub).upgrade()?;
         let (source, source_size) = hub.input_source()?;
+        let source_size = hands.interaction.source_size(source_size);
         let view = *lock(&binding.view);
         let map = SourceMap::new(
             source_size,
@@ -854,6 +855,7 @@ fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMa
             source_size,
             keys: keys.held,
             window: None,
+            drift: map.drift(),
         };
         Some((target, map))
     });

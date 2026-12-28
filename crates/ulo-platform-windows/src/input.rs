@@ -756,6 +756,7 @@ mod tests {
             keys: 0,
             // Never a window: handles are even.
             window: Some(1),
+            drift: 24,
         };
         let at = Point { x: 5, y: 5 };
         let gone = find(&target, at, Purpose::Point).err();
@@ -774,6 +775,7 @@ mod tests {
                 source_size: Size::new(1, 1),
                 keys: u64::from(keys),
                 window: None,
+                drift: 24,
             };
             held(&target, buttons) as u16
         };

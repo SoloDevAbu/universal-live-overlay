@@ -35,12 +35,8 @@ use crate::view::{ViewLayout, ViewSpec, layout};
 /// replaced by the newest one.
 pub const MOVE_SPACING: Duration = Duration::from_millis(8);
 
-/// How far apart two scrolls can be, in source pixels, and still be for the
-/// same thing. The hand moves a little on the wheel. On a large source, one
-/// pixel of an overlay can be many of the source: there it is this part of
-/// the longer side.
-const SAME_SPOT: u32 = 24;
-const SAME_SPOT_PART: u32 = 50;
+/// How far the hand strays while it turns the wheel, in pixels of an overlay.
+const HAND_DRIFT: u32 = 12;
 
 /// A button of the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -109,6 +105,7 @@ pub enum InputRefusal {
 /// [`crate::look::draw_constants`]), so what is hit is what is seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceMap {
+    source: Size,
     layout: ViewLayout,
     surface: Size,
     radius: u32,
@@ -135,11 +132,25 @@ impl SourceMap {
         let layout = layout(shown, surface, view)?;
         let half = surface.width.min(surface.height) / 2;
         Some(Self {
+            source,
             layout,
             surface,
             radius: scaled(u32::from(style.corner_radius), scale_percent).min(half),
             border: scaled(u32::from(style.border_width), scale_percent).min(half),
         })
+    }
+
+    /// How far apart two points can be, in source pixels, and still be one
+    /// place to the user. For [`InputTarget::drift`].
+    pub fn drift(&self) -> u32 {
+        let (source, dest) = (self.layout.source, self.layout.dest);
+        let axis = |source: u32, dest: u32| {
+            (u64::from(HAND_DRIFT) * u64::from(source)).div_ceil(u64::from(dest.max(1)))
+        };
+        axis(source.width, dest.width)
+            .max(axis(source.height, dest.height))
+            .try_into()
+            .unwrap_or(u32::MAX)
     }
 
     /// The source pixel shown at `local`, a pixel of the overlay from its
@@ -198,14 +209,15 @@ impl SourceMap {
 /// exactly one release, whatever happens to the overlay in between. And a
 /// press that began on the picture stays the source's until its release,
 /// also when the pointer leaves the overlay. The whole press is counted in
-/// the source's pixels as they were at its beginning: where it resizes the
-/// source, the pointer would otherwise be somewhere else on it with every
-/// new size, and the source would go on resizing.
+/// the source's pixels as they were at its beginning (see
+/// [`Interaction::source_size`]): where it resizes the source, the pointer
+/// would otherwise be somewhere else on it with every new size, and the
+/// source would go on resizing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Interaction {
     held: Vec<PointerButton>,
-    /// The map the press began with. `None` while no button is held.
-    began_with: Option<SourceMap>,
+    /// The size of the source at the press. `None` while no button is held.
+    began_with: Option<Size>,
     /// Where the source last saw the pointer. `None` while it does not.
     at: Option<Point>,
 }
@@ -221,9 +233,10 @@ impl Interaction {
         &self.held
     }
 
-    /// The map that counts now: that of the press, or else `current`.
-    fn map(&self, current: &SourceMap) -> SourceMap {
-        self.began_with.unwrap_or(*current)
+    /// The size of the source to make the next [`SourceMap`] and
+    /// [`InputTarget`] with: that at the press, or else the `current` one.
+    pub fn source_size(&self, current: Size) -> Size {
+        self.began_with.unwrap_or(current)
     }
 
     /// Whether what the pointer does at `local` is for the source. When it
@@ -237,7 +250,7 @@ impl Interaction {
         if !self.takes(map, local) {
             return self.left();
         }
-        let at = self.map(map).nearest_source_point(local);
+        let at = map.nearest_source_point(local);
         if self.at == Some(at) {
             return None;
         }
@@ -264,9 +277,8 @@ impl Interaction {
         if self.held.contains(&button) {
             inputs.extend(self.released(map, local, button));
         }
-        let map = self.map(map);
         let at = map.nearest_source_point(local);
-        self.began_with = Some(map);
+        self.began_with = Some(map.source);
         self.held.push(button);
         self.at = Some(at);
         inputs.push(SourceInput {
@@ -288,7 +300,7 @@ impl Interaction {
         button: PointerButton,
     ) -> Option<SourceInput> {
         let index = self.held.iter().position(|held| *held == button)?;
-        let at = self.map(map).nearest_source_point(local);
+        let at = map.nearest_source_point(local);
         self.held.remove(index);
         if self.held.is_empty() {
             self.began_with = None;
@@ -311,7 +323,7 @@ impl Interaction {
         if (x, y) == (0, 0) || !self.takes(map, local) {
             return None;
         }
-        let at = self.map(map).nearest_source_point(local);
+        let at = map.nearest_source_point(local);
         self.at = Some(at);
         Some(SourceInput {
             at,
@@ -367,6 +379,9 @@ pub struct InputTarget {
     /// For a source that is a monitor: the window the input is for, where the
     /// system said so at the time. `None` leaves finding it to the injector.
     pub window: Option<u64>,
+    /// How far apart two scrolls can be, in source pixels, and still be for
+    /// the same thing. See [`SourceMap::drift`].
+    pub drift: u32,
 }
 
 impl InputTarget {
@@ -583,9 +598,8 @@ fn is_merged(jobs: &mut VecDeque<Job>, target: &InputTarget, input: SourceInput)
 
 /// Adds a scroll to an earlier one near it, which stays where it began.
 fn is_added(earlier: &mut SourceInput, target: &InputTarget, newer: SourceInput) -> bool {
-    let side = target.source_size.width.max(target.source_size.height);
-    let near = SAME_SPOT.max(side / SAME_SPOT_PART);
-    if earlier.at.x.abs_diff(newer.at.x) > near || earlier.at.y.abs_diff(newer.at.y) > near {
+    let apart = |a: i32, b: i32| a.abs_diff(b) > target.drift;
+    if apart(earlier.at.x, newer.at.x) || apart(earlier.at.y, newer.at.y) {
         return false;
     }
     let (PointerInput::Scroll { x, y }, PointerInput::Scroll { x: dx, y: dy }) =
@@ -989,6 +1003,20 @@ mod tests {
     }
 
     #[test]
+    fn one_place_is_as_wide_as_the_hand_strays_on_the_overlay() {
+        let drift = |source: Size, crop: Option<Rect>| {
+            let view = ViewSpec::default();
+            let surface = Size::new(320, 180);
+            SourceMap::new(source, crop, surface, &view, &OverlayStyle::default(), 100)
+                .expect("a map")
+                .drift()
+        };
+        let source = Size::new(3840, 2160);
+        assert_eq!(drift(source, None), 144);
+        assert_eq!(drift(source, Some(Rect::new(500, 500, 320, 180))), 12);
+    }
+
+    #[test]
     fn a_drag_that_resizes_its_source_goes_on_in_the_size_it_began_with() {
         let map = |width: u32| {
             SourceMap::new(
@@ -1006,14 +1034,21 @@ mod tests {
         };
         let mut interaction = Interaction::default();
         let left = PointerButton::Left;
+        // As a backend does it, with the size the source has by then.
+        let now = |interaction: &Interaction, width: u32| {
+            map(interaction.source_size(Size::new(width, 600)).width)
+        };
         interaction.pressed(&map(800), at(396, 100), left, 1);
-        let moved = interaction.moved(&map(800), at(392, 100)).expect("a move");
+        let moved = interaction.moved(&now(&interaction, 800), at(392, 100));
+        let moved = moved.expect("a move").at;
         // The source has followed. The pointer rests, so nothing changes.
-        assert_eq!(interaction.moved(&map(792), at(392, 100)), None);
-        let up = interaction.released(&map(792), at(392, 100), left);
-        assert_eq!(up.expect("a release").at, moved.at);
+        let map_now = now(&interaction, 792);
+        assert_eq!(interaction.moved(&map_now, at(392, 100)), None);
+        let up = interaction.released(&map_now, at(392, 100), left);
+        assert_eq!(up.expect("a release").at, moved);
         // Without a button the size it has now counts.
-        let hover = interaction.moved(&map(400), at(392, 100)).expect("a move");
+        let hover = interaction.moved(&now(&interaction, 400), at(392, 100));
+        let hover = hover.expect("a move");
         assert_eq!(hover.at.x, 392);
         interaction.left();
         assert_eq!(interaction, Interaction::default());
@@ -1051,6 +1086,7 @@ mod tests {
             source_size: Size::new(200, 100),
             keys: 0,
             window: None,
+            drift: 24,
         };
         assert_eq!(
             target.place(at(10, 20), (50.0, 60.0), (200.0, 100.0)),
@@ -1119,6 +1155,7 @@ mod tests {
         source_size: SOURCE,
         keys: 0,
         window: None,
+        drift: 24,
     };
     const LEFT: PointerButton = PointerButton::Left;
     const WAIT: Duration = Duration::from_secs(10);

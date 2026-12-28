@@ -1691,8 +1691,9 @@ impl Runtime {
         }
         let session = self.sessions.get(&state.session?)?;
         session.capture.as_ref()?;
+        let source_size = state.interaction.source_size(session.source_size);
         let map = SourceMap::new(
-            session.source_size,
+            source_size,
             state.spec.crop,
             state.placed.size(),
             &state.spec.view,
@@ -1702,9 +1703,10 @@ impl Runtime {
         let target = InputTarget {
             overlay: state.overlay,
             source: session.target,
-            source_size: session.source_size,
+            source_size,
             keys: keys_in(held.named),
             window: None,
+            drift: map.drift(),
         };
         Some((target, map))
     }
@@ -1938,6 +1940,7 @@ impl Runtime {
             source_size: session.map_or(Size::new(1, 1), |session| session.source_size),
             keys: state.map_or(0, |state| state.given_keys),
             window: None,
+            drift: 0,
         }
     }
 
