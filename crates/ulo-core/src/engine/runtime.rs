@@ -948,7 +948,11 @@ impl<B: CaptureBackend> Engine<B> {
     /// its last user. Returns the session if it is still running.
     fn detach(&mut self, id: OverlayId) -> Option<SessionId> {
         let session = self.overlays.get_mut(&id)?.session.take()?;
-        self.disconnect(id, session);
+        // The session has to be released in any case, or the capture would
+        // go on for an overlay that is gone.
+        if catch_unwind(AssertUnwindSafe(|| self.disconnect(id, session))).is_err() {
+            tracing::error!(overlay = id.0, "leaving a capture session went wrong");
+        }
         self.release(id, session).then_some(session)
     }
 
@@ -1024,15 +1028,8 @@ impl<B: CaptureBackend> Engine<B> {
         if let (Some(shared), Some(entry)) =
             (self.sessions.get_mut(session), self.overlays.get_mut(&id))
         {
-            // What follows has to happen in any case, or the capture would
-            // go on for an overlay that is gone.
-            let done = catch_unwind(AssertUnwindSafe(|| {
-                self.backend
-                    .disconnect(&mut shared.session, &mut entry.surface);
-            }));
-            if done.is_err() {
-                tracing::error!(overlay = id.0, "leaving a capture session went wrong");
-            }
+            self.backend
+                .disconnect(&mut shared.session, &mut entry.surface);
         }
     }
 
