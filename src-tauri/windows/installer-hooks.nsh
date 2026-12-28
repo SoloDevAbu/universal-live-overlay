@@ -43,7 +43,10 @@ Var OpensAtSignIn
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; Without the settings, because the user had them deleted with the old version,
+  ; the app starts afresh.
   ${If} $OpensAtSignIn = 1
+  ${AndIf} ${FileExists} "$APPDATA\${BUNDLEID}\app.db"
     ; As src-tauri/src/startup.rs has it; the app writes it again when it starts.
     WriteRegStr HKCU "${ULO_RUN_KEY}" "${PRODUCTNAME}" '"$INSTDIR\${MAINBINARYNAME}.exe" --autostart'
   ${EndIf}

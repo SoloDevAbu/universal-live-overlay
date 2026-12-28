@@ -139,17 +139,17 @@ function PressDefaultButton {
     [System.Windows.Automation.AutomationElement]::ClassNameProperty, '#32770')
   $default = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::AutomationIdProperty, '1')
-  foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $windows)) {
-    if ($window.Current.Name -notmatch "^$([regex]::Escape($name))") { continue }
-    try {
+  try {
+    foreach ($window in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $windows)) {
+      if ($window.Current.Name -notmatch "^$([regex]::Escape($name))") { continue }
       $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Children, $default)
       if (-not $button -or -not $button.Current.IsEnabled -or $button.Current.IsOffscreen) { continue }
       $label = $button.Current.Name
       $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
       return $label
-    } catch {
-      # The page changed at that moment.
     }
+  } catch {
+    # A page or window went away at that moment. The caller tries again.
   }
 }
 
