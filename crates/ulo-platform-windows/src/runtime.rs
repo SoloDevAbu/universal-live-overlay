@@ -1326,7 +1326,8 @@ impl Runtime {
     /// Sees to it that the source sends its present picture soon, unless a
     /// frame comes by itself. `empty`: an overlay has nothing to show yet.
     fn want_fresh_frame(&mut self, session: Option<SessionId>, empty: bool) {
-        let due = self.now() + FRESH_FRAME_WAIT;
+        let now = self.now();
+        let due = now + FRESH_FRAME_WAIT;
         if let Some(session) = session.and_then(|id| self.sessions.get_mut(&id))
             && session.capture.is_some()
         {
@@ -1334,7 +1335,14 @@ impl Runtime {
                 // Not held up by a pause that is meant for overlays which
                 // have a picture, only not the newest.
                 session.restarted_at = None;
-                session.fresh_due = session.fresh_due.map(|earlier| earlier.min(due));
+                // A source that was asked keeps its full time to answer: one
+                // that is only slow must not be started anew.
+                let latest = if session.fresh_asked {
+                    now + fresh_frame_answer(session.demand)
+                } else {
+                    due
+                };
+                session.fresh_due = session.fresh_due.map(|earlier| earlier.min(latest));
             }
             session.fresh_due.get_or_insert(due);
         }
