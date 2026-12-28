@@ -462,10 +462,8 @@ impl<B: CaptureBackend> Engine<B> {
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
         } else {
             let applied = caught(|| self.apply_spec(id, &spec));
-            // Half changed, it could show what its crop or privacy mode is
-            // there to hide.
-            let reveals = spec.crop != old_spec.crop || (spec.visible && !old_spec.visible);
-            if applied.is_err() && !self.restore_spec(id, &old_spec) && reveals {
+            if applied.is_err() && !self.restore_spec(id, &old_spec) {
+                // Half changed, it could show what the user wants hidden.
                 self.lose_source(id, old_session);
             }
             applied
@@ -851,6 +849,7 @@ impl<B: CaptureBackend> Engine<B> {
             if let Some(entry) = self.overlays.get_mut(id) {
                 let source = &mut entry.config.source;
                 source.note_last_state(shared.source_size, title.clone());
+                entry.recovery.ended(reason);
                 self.backend
                     .disconnect(&mut shared.session, &mut entry.surface);
                 entry.session = None;
@@ -858,7 +857,7 @@ impl<B: CaptureBackend> Engine<B> {
             self.mark_lost(*id, reason);
         }
         self.backend.stop_session(shared.session);
-        self.remember_loss(&users, shared.key.target, reason);
+        self.remember_loss(&users, shared.key.target);
 
         // The source is still there; only the capture died with the device.
         // One round of restarts: when the device is lost again right away,
@@ -940,27 +939,25 @@ impl<B: CaptureBackend> Engine<B> {
         let Some(session) = session else {
             return;
         };
-        let target = self.sessions.get(session).map(|shared| shared.key.target);
-        self.note_source(id, session);
+        let known = self.sessions.get(session).map(|shared| {
+            // It may have ended already, with the news still on its way.
+            let reason = shared.session.ended();
+            let title = shared.session.source_title();
+            (shared.key.target, shared.source_size, title, reason)
+        });
         self.leave(id, session);
         self.release(id, session);
-        self.mark_lost(id, SessionEndReason::Failed);
-        if let Some(target) = target {
-            self.remember_loss(&[id], target, SessionEndReason::Failed);
+        let reason = known.as_ref().and_then(|known| known.3);
+        self.mark_lost(id, reason.unwrap_or(SessionEndReason::Failed));
+        if let (Some((target, size, title, _)), Some(entry)) = (known, self.overlays.get_mut(&id)) {
+            entry.config.source.note_last_state(size, title);
+            // The picture that is left may show too much. Until there is a
+            // new one the window is hidden, as soon as it answers.
+            entry.recovery.waiting |= entry.unapplied;
+            self.remember_loss(&[id], target);
         }
         self.end_interaction_without_source(id);
-    }
-
-    /// See [`OverlaySource::note_last_state`].
-    fn note_source(&mut self, id: OverlayId, session: SessionId) {
-        if let (Some(shared), Some(entry)) =
-            (self.sessions.get(session), self.overlays.get_mut(&id))
-        {
-            entry
-                .config
-                .source
-                .note_last_state(shared.source_size, shared.session.source_title());
-        }
+        self.settle_windows();
     }
 
     /// Gives the overlay a session for its current configuration and

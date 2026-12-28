@@ -1810,11 +1810,9 @@ fn a_half_changed_window_is_taken_off_its_source_and_put_right_later() {
         None
     );
 
-    // Two do.
+    // Two do, and here the window cannot even be hidden.
     fake.panic_next(FakeCall::Apply);
-    for _ in 0..2 {
-        fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
-    }
+    refuse_and_stay_half_changed(&fake);
     assert!(
         engine
             .update_overlay(overlay.id, &sensitive(false))
@@ -1838,16 +1836,40 @@ fn refuse_and_stay_half_changed(fake: &FakeHandle) {
 }
 
 #[test]
-fn a_refused_change_that_reveals_nothing_costs_no_source() {
+fn a_window_that_stays_half_changed_is_hidden_until_its_source_is_back() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);
-    refuse_and_stay_half_changed(&fake);
-    let fainter = OverlayPatch {
-        opacity_percent: Some(50),
+    let cropped = OverlayPatch {
+        crop: Some(Some(Rect::new(0, 0, 200, 100))),
         ..Default::default()
     };
-    assert!(engine.update_overlay(overlay.id, &fainter).is_err());
-    assert_eq!(engine.overlay(overlay.id), Ok(overlay));
+    // More often than a capture may fail in a row: this is no such failure.
+    for _ in 0..5 {
+        refuse_and_stay_half_changed(&fake);
+        assert!(engine.update_overlay(overlay.id, &cropped).is_err());
+        let info = engine.overlay(overlay.id).expect("overlay");
+        assert_eq!(info.state, OverlayState::SourceLost);
+        // Its last picture may show too much.
+        assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
+        assert!(engine.recover());
+        assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+        assert!(fake.surface(overlay.id).expect("surface").spec.visible);
+    }
+}
+
+#[test]
+fn a_capture_the_system_ended_is_not_started_again_after_a_refused_change() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let session = fake.session_for(WINDOW).expect("session").id;
+    // The news is still on its way.
+    fake.end_session_silently(session, SessionEndReason::StoppedBySystem);
+    fake.fail_next(FakeCall::StartSession, BackendError::Failed("no".into()));
+    refuse_and_stay_half_changed(&fake);
+    let _ = engine.update_overlay(overlay.id, &hide());
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.lost_reason, Some(SessionEndReason::StoppedBySystem));
+    assert!(!info.looks_for_source);
 }
 
 #[test]
@@ -1857,6 +1879,7 @@ fn privacy_mode_also_reaches_a_window_that_is_only_thought_to_be_hidden() {
     patch(&mut engine, overlay.id, sensitive(true));
     patch(&mut engine, overlay.id, hide());
     refuse_and_stay_half_changed(&fake);
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("still busy".into()));
     let show = OverlayPatch {
         visible: Some(true),
         ..Default::default()
@@ -1890,29 +1913,6 @@ fn a_refused_press_on_a_control_that_puts_something_else_right_is_news() {
             .overlay(overlay.id)
             .expect("overlay")
             .hidden_by_privacy_mode
-    );
-}
-
-#[test]
-fn an_overlay_taken_off_its_source_comes_back_by_itself() {
-    let (mut engine, fake) = setup();
-    let overlay = create(&mut engine, WINDOW);
-    let cropped = OverlayPatch {
-        crop: Some(Some(Rect::new(0, 0, 200, 100))),
-        ..Default::default()
-    };
-    let before = engine.recovery_wanted();
-    refuse_and_stay_half_changed(&fake);
-    assert!(engine.update_overlay(overlay.id, &cropped).is_err());
-    assert_eq!(
-        engine.overlay(overlay.id).expect("overlay").state,
-        OverlayState::SourceLost
-    );
-    assert_ne!(engine.recovery_wanted(), before);
-    assert!(engine.recover());
-    assert_eq!(
-        engine.overlay(overlay.id).expect("overlay").state,
-        OverlayState::Live
     );
 }
 

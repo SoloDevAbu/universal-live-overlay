@@ -35,8 +35,9 @@ const WAS_THERE: Duration = Duration::from_secs(5);
 /// What the engine keeps about one overlay for getting its source back.
 #[derive(Debug, Default)]
 pub(super) struct Recovery {
-    /// The overlay came from a saved layout and has not had a source yet.
-    /// Its window stays off the screen until it does.
+    /// The overlay came from a saved layout and has not had a source yet, or
+    /// its last picture may show more than it should. Its window stays off
+    /// the screen until it has a source.
     pub(super) waiting: bool,
     /// Windows that were open when the source went away. Whatever they show
     /// later, they are not the window that was closed.
@@ -81,7 +82,7 @@ impl Recovery {
     }
 
     /// The capture ended. One that ended soon after it was restarted failed.
-    fn ended(&mut self, reason: SessionEndReason) {
+    pub(super) fn ended(&mut self, reason: SessionEndReason) {
         let enough = match reason {
             SessionEndReason::SourceClosed => WAS_THERE,
             _ => WORKED,
@@ -579,12 +580,7 @@ impl<B: CaptureBackend> Engine<B> {
 
     /// Notes what will be needed to tell whether a source that turns up
     /// later is the one that `overlays` just lost.
-    pub(super) fn remember_loss(
-        &mut self,
-        overlays: &[OverlayId],
-        target: CaptureTarget,
-        reason: SessionEndReason,
-    ) {
+    pub(super) fn remember_loss(&mut self, overlays: &[OverlayId], target: CaptureTarget) {
         if overlays.is_empty() {
             return;
         }
@@ -596,7 +592,6 @@ impl<B: CaptureBackend> Engine<B> {
                 continue;
             };
             let recovery = &mut entry.recovery;
-            recovery.ended(reason);
             let source = &mut entry.config.source;
             let Some(sources) = &sources else {
                 // There may have been a double, and nobody can tell any
