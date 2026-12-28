@@ -1799,6 +1799,46 @@ fn refuse_and_stay_half_changed(fake: &FakeHandle) {
 }
 
 #[test]
+fn a_window_that_goes_back_after_privacy_mode_counts_as_what_it_is() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    engine.set_privacy_mode(true);
+    for _ in 0..2 {
+        fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    }
+    engine.set_privacy_mode(false);
+    // Refuses to be put right, then a change, and then takes the way back.
+    for _ in 0..2 {
+        fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    }
+    let fainter = OverlayPatch {
+        opacity_percent: Some(50),
+        ..Default::default()
+    };
+    assert!(engine.update_overlay(overlay.id, &fainter).is_err());
+    assert!(fake.surface(overlay.id).expect("surface").spec.visible);
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.state, OverlayState::Live);
+    let session = fake.session_for(WINDOW).expect("session");
+    assert!(session.tuning.demand.is_some());
+}
+
+#[test]
+fn another_capture_of_the_same_part_that_fails_costs_no_source() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    refuse_and_stay_half_changed(&fake);
+    let no_cursor = OverlayPatch {
+        show_cursor: Some(!overlay.config.show_cursor),
+        ..Default::default()
+    };
+    assert!(engine.update_overlay(overlay.id, &no_cursor).is_err());
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay));
+    assert_eq!(fake.stats().live_sessions, 1);
+}
+
+#[test]
 fn a_half_changed_window_is_put_right_with_the_next_call() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);

@@ -918,10 +918,11 @@ impl<B: CaptureBackend> Engine<B> {
             }
             self.leave(id, new);
             self.release(id, new);
-            let restored = self.restore_spec(id, old_spec);
-            // Not back to the old source with the new description either.
+            // Not back to the old source with another part of it to show.
+            let same_part = (spec.crop, spec.view) == (old_spec.crop, old_spec.view);
+            let may_return = self.restore_spec(id, old_spec) || same_part;
             if let Some(old) = old
-                && !(restored && caught(|| self.connect(id, old)).is_ok())
+                && !(may_return && caught(|| self.connect(id, old)).is_ok())
             {
                 self.leave(id, old);
                 self.release(id, old);
@@ -1158,6 +1159,10 @@ impl<B: CaptureBackend> Engine<B> {
         }
         if let Some(entry) = self.overlays.get_mut(&id) {
             entry.unapplied = restored.is_err();
+            if restored.is_ok() {
+                // It may have refused an earlier switch of privacy mode.
+                let _ = entry.lifecycle.set_visible(spec.visible);
+            }
         }
         restored.is_ok()
     }
