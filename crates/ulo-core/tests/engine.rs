@@ -1762,6 +1762,35 @@ fn a_change_of_source_that_panics_leaves_the_overlay_on_the_old_one() {
 }
 
 #[test]
+fn an_overlay_never_returns_to_its_old_source_with_the_look_for_the_new_one() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let cropped = OverlayPatch {
+        crop: Some(Some(Rect::new(0, 0, 200, 100))),
+        ..Default::default()
+    };
+    patch(&mut engine, overlay.id, cropped);
+    // The new source fails, and then the window does not take its old
+    // description back, whose crop hides something.
+    fake.panic_next(FakeCall::Connect);
+    let moved = OverlayPatch {
+        target: Some(MONITOR),
+        crop: Some(None),
+        ..Default::default()
+    };
+    fake.fail_after(FakeCall::Apply, 1, BackendError::Failed("busy".into()));
+    assert!(engine.update_overlay(overlay.id, &moved).is_err());
+    let info = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(info.state, OverlayState::SourceLost);
+    assert_eq!(fake.surface(overlay.id).expect("surface").session, None);
+    assert_eq!(fake.stats().live_sessions, 0);
+    // Coming back brings the crop along.
+    engine.reconnect_overlay(overlay.id).expect("reconnect");
+    let surface = fake.surface(overlay.id).expect("surface");
+    assert_eq!(surface.spec.crop, Some(Rect::new(0, 0, 200, 100)));
+}
+
+#[test]
 fn an_overlay_that_was_hidden_since_does_not_count_as_refusing() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);

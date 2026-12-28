@@ -903,17 +903,17 @@ impl<B: CaptureBackend> Engine<B> {
         });
         if let Err(error) = moved {
             // After a panic it may still be on either of them.
-            for session in [Some(new), old].into_iter().flatten() {
-                let _ = caught(|| {
-                    self.disconnect(id, session);
-                    Ok(())
-                });
+            if let Some(old) = old {
+                self.leave(id, old);
             }
+            self.leave(id, new);
             self.release(id, new);
-            self.restore_spec(id, old_spec);
+            let restored = self.restore_spec(id, old_spec);
+            // Not back to the old source with the new description either.
             if let Some(old) = old
-                && caught(|| self.connect(id, old)).is_err()
+                && !(restored && caught(|| self.connect(id, old)).is_ok())
             {
+                self.leave(id, old);
                 self.release(id, old);
                 self.mark_lost(id, SessionEndReason::Failed);
                 self.end_interaction_without_source(id);
@@ -939,6 +939,7 @@ impl<B: CaptureBackend> Engine<B> {
         let key = self.session_key(&entry.config);
         let session = self.acquire(id, key, Self::demand_of(entry))?;
         if let Err(error) = caught(|| self.connect(id, session)) {
+            self.leave(id, session);
             self.release(id, session);
             return Err(error);
         }
@@ -955,13 +956,7 @@ impl<B: CaptureBackend> Engine<B> {
         let session = self.overlays.get_mut(&id)?.session.take()?;
         // The session has to be released in any case, or the capture would
         // go on for an overlay that is gone.
-        let left = caught(|| {
-            self.disconnect(id, session);
-            Ok(())
-        });
-        if let Err(error) = left {
-            tracing::error!(%error, overlay = id.0, "could not leave a capture session");
-        }
+        self.leave(id, session);
         self.release(id, session).then_some(session)
     }
 
@@ -1039,6 +1034,18 @@ impl<B: CaptureBackend> Engine<B> {
         {
             self.backend
                 .disconnect(&mut shared.session, &mut entry.surface);
+        }
+    }
+
+    /// Like [`Self::disconnect`], and never panics: for where the session is
+    /// let go of afterwards in any case.
+    fn leave(&mut self, id: OverlayId, session: SessionId) {
+        let left = caught(|| {
+            self.disconnect(id, session);
+            Ok(())
+        });
+        if let Err(error) = left {
+            tracing::error!(%error, overlay = id.0, "could not leave a capture session");
         }
     }
 
@@ -1130,10 +1137,13 @@ impl<B: CaptureBackend> Engine<B> {
     }
 
     /// Puts a surface back the way it was after a change failed half way.
-    fn restore_spec(&mut self, id: OverlayId, spec: &SurfaceSpec) {
-        if let Err(error) = self.apply_spec(id, spec) {
-            tracing::warn!(%error, "could not put an overlay back after a failed change");
-        }
+    /// Returns whether that worked.
+    fn restore_spec(&mut self, id: OverlayId, spec: &SurfaceSpec) -> bool {
+        caught(|| self.apply_spec(id, spec))
+            .inspect_err(|error| {
+                tracing::warn!(%error, "could not put an overlay back after a failed change");
+            })
+            .is_ok()
     }
 
     /// Limits the overlay's crop to the frames its session really delivers.
