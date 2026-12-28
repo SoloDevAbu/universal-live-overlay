@@ -204,6 +204,14 @@ pub fn capture_request_permission(host: Host<'_>) -> PermissionState {
     host.request_permission()
 }
 
+/// Asks the user for the permission to send input to other applications,
+/// which interactive mode needs. Only call this when the user pressed a
+/// button for it.
+#[tauri::command(async)]
+pub fn input_request_permission(host: Host<'_>) -> PermissionState {
+    host.request_input_permission()
+}
+
 /// The monitors and windows that can be captured right now.
 #[tauri::command(async)]
 pub fn sources_list(host: Host<'_>) -> CommandResult<SourceList> {

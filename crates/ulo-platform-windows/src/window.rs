@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use ulo_core::forward::PointerButton;
 use ulo_core::interact::Grip;
 use ulo_core::shadow::ShadowLayout;
 use ulo_core::{Point, Rect};
@@ -17,19 +18,22 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE, GetClientRect,
-    GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
-    RegisterClassExW, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE,
+    GetClientRect, GetSystemMetrics, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetWindowRect, HTCLIENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_NO,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, MSG, PBT_APMRESUMEAUTOMATIC, PM_NOREMOVE, PeekMessageW, RegisterClassExW,
+    SM_SWAPBUTTON, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -41,17 +45,21 @@ use crate::frame::PixelSize;
 const CLASS_NAME: PCWSTR = w!("UniversalLiveOverlay.Overlay");
 const SHADOW_CLASS_NAME: PCWSTR = w!("UniversalLiveOverlay.Shadow");
 /// The pointer left the window. Sent after [`OverlayWindow::watch_pointer`].
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// What the pointer did on an overlay window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PointerAction {
-    /// The main button went down.
-    Down,
+    /// A button went down. `clicks` is 2 for the second press of a double
+    /// click.
+    Down { button: PointerButton, clicks: u8 },
     /// The pointer moved.
     Move,
-    /// The main button came up.
-    Up,
+    /// A button came up.
+    Up { button: PointerButton },
+    /// The wheel turned: to the right by `x`, away from the user by `y`,
+    /// in the system's unit.
+    Wheel { x: i32, y: i32 },
     /// The pointer left the window.
     Leave,
     /// The window no longer gets the pointer's moves outside itself: it let
@@ -68,6 +76,22 @@ pub(crate) struct PointerEvent {
     /// Where the pointer was, in desktop pixels. Meaningless for
     /// [`PointerAction::Leave`] and [`PointerAction::CaptureLost`].
     pub(crate) at: Point,
+    /// The keys and buttons held at the time.
+    pub(crate) held: HeldKeys,
+}
+
+/// What was held when the pointer did something. The thread can be behind,
+/// and by the time it acts on the event all of it may be up again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HeldKeys {
+    /// The mouse message's own account, in `MK_` bits.
+    pub(crate) named: u16,
+    /// Alt, which mouse messages say nothing of. An interactive overlay then
+    /// answers the pointer like any other.
+    pub(crate) alt: bool,
+    /// The system itself says that the button of this press went down. It
+    /// does not for a message that a program posted.
+    pub(crate) by_hand: bool,
 }
 
 thread_local! {
@@ -98,14 +122,65 @@ pub(crate) fn take_pointer_events() -> Vec<PointerEvent> {
     POINTER_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
 }
 
-fn note_pointer(hwnd: HWND, action: PointerAction, at: Point) {
+/// Notes what a mouse message says, whose `wparam` is given.
+fn note_pointer(hwnd: HWND, action: PointerAction, at: Point, wparam: WPARAM) {
+    // The state as of the message, and the state now for an Alt that this
+    // thread has not heard of: the key goes to the application in front.
+    // SAFETY: the calls take any key code and have no other requirements.
+    let (then, now) = unsafe {
+        let alt = i32::from(VK_MENU.0);
+        (GetKeyState(alt) < 0, GetAsyncKeyState(alt) < 0)
+    };
+    let by_hand = match action {
+        // SAFETY: as above.
+        PointerAction::Down { button, .. } => unsafe { GetKeyState(key_of(button)) < 0 },
+        _ => false,
+    };
+    let held = HeldKeys {
+        named: wparam.0 as u16,
+        alt: then || now,
+        by_hand,
+    };
     POINTER_EVENTS.with(|events| {
         events.borrow_mut().push(PointerEvent {
             window: hwnd.0 as isize,
             action,
             at,
+            held,
         });
     });
+}
+
+/// The key code of a mouse button.
+fn key_of(button: PointerButton) -> i32 {
+    i32::from(match button {
+        PointerButton::Left => VK_LBUTTON.0,
+        PointerButton::Right => VK_RBUTTON.0,
+        PointerButton::Middle => VK_MBUTTON.0,
+    })
+}
+
+/// Whether a button that went down on one of this thread's windows came up
+/// where the thread does not hear of it: outside, before the window had
+/// captured the pointer. A release that is still in the queue is none.
+pub(crate) fn is_released_elsewhere(button: PointerButton) -> bool {
+    // SAFETY: plain calls that take any values.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    // The state right now is that of the physical buttons.
+    let physical = match button {
+        PointerButton::Left if swapped => PointerButton::Right,
+        PointerButton::Right if swapped => PointerButton::Left,
+        other => other,
+    };
+    // SAFETY: as above; `message` is valid for the call, which leaves the
+    // queue as it is.
+    unsafe {
+        if GetAsyncKeyState(key_of(physical)) < 0 {
+            return false;
+        }
+        let mut message = MSG::default();
+        !PeekMessageW(&mut message, None, WM_MOUSEFIRST, WM_MOUSELAST, PM_NOREMOVE).as_bool()
+    }
 }
 
 /// Keys that change what a drag does, as they are held right now.
@@ -125,6 +200,12 @@ pub(crate) fn drag_keys() -> DragKeys {
         no_snap: held(VK_MENU.0),
         flip_aspect_lock: held(VK_SHIFT.0),
     }
+}
+
+/// Shows the pointer over the picture of an interactive overlay: a hand, or
+/// a sign that the source did not take the last input.
+pub(crate) fn show_forwarding_cursor(refused: bool) {
+    set_cursor(if refused { IDC_NO } else { IDC_HAND });
 }
 
 /// Shows the pointer that tells what pressing the button here would do:
@@ -148,6 +229,10 @@ pub(crate) fn show_cursor_for(grip: Grip) {
             }
         }
     };
+    set_cursor(shape);
+}
+
+fn set_cursor(shape: PCWSTR) {
     // SAFETY: a system cursor needs no module, and showing it has no
     // requirements. A cursor that cannot be loaded leaves the pointer as it is.
     unsafe {
@@ -277,6 +362,12 @@ impl OverlayWindow {
     pub(crate) fn capture_pointer(&self) {
         // SAFETY: the window is live and owned by this thread.
         unsafe { SetCapture(self.hwnd) };
+    }
+
+    /// Whether [`OverlayWindow::capture_pointer`] holds right now.
+    pub(crate) fn has_captured_pointer(&self) -> bool {
+        // SAFETY: a plain call without arguments.
+        unsafe { GetCapture() == self.hwnd }
     }
 
     /// Ends [`OverlayWindow::capture_pointer`], if this window has the pointer.
@@ -446,6 +537,8 @@ fn register_class() -> Result<()> {
         };
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            // An interactive overlay passes double clicks on.
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
@@ -464,14 +557,27 @@ fn register_class() -> Result<()> {
     }
 }
 
-/// A point of the window's client area, from a mouse message, in desktop pixels.
-fn desktop_point(hwnd: HWND, lparam: LPARAM) -> Point {
-    // The two low words, each signed: the pointer can be left of or above
-    // the window while it is captured.
-    let mut point = POINT {
+/// Whether a window class is that of an overlay or of its shadow.
+pub(crate) fn is_overlay_class(name: &str) -> bool {
+    // SAFETY: both are static, null-terminated strings.
+    [CLASS_NAME, SHADOW_CLASS_NAME]
+        .iter()
+        .any(|class| unsafe { class.to_string() }.is_ok_and(|class| class == name))
+}
+
+/// The two low words of `lparam`, each signed: the point of a mouse message.
+fn signed_halves(lparam: LPARAM) -> Point {
+    Point {
         x: i32::from(lparam.0 as u16 as i16),
         y: i32::from((lparam.0 >> 16) as u16 as i16),
-    };
+    }
+}
+
+/// A point of the window's client area, from a mouse message, in desktop pixels.
+fn desktop_point(hwnd: HWND, lparam: LPARAM) -> Point {
+    // The pointer can be left of or above the window while it is captured.
+    let Point { x, y } = signed_halves(lparam);
+    let mut point = POINT { x, y };
     // SAFETY: `point` is valid for the call.
     let _ = unsafe { ClientToScreen(hwnd, &mut point) };
     Point {
@@ -512,24 +618,64 @@ extern "system" fn window_proc(
         // The pointer is only noted here; the overlay thread acts on it
         // after the message pump. The position is turned into desktop
         // pixels now, while the window is where the message found it.
-        WM_LBUTTONDOWN => {
-            note_pointer(hwnd, PointerAction::Down, desktop_point(hwnd, lparam));
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK
+        | WM_MBUTTONDBLCLK => {
+            let button = match message {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => PointerButton::Left,
+                WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => PointerButton::Right,
+                _ => PointerButton::Middle,
+            };
+            let double = matches!(
+                message,
+                WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK
+            );
+            let action = PointerAction::Down {
+                button,
+                clicks: if double { 2 } else { 1 },
+            };
+            note_pointer(hwnd, action, desktop_point(hwnd, lparam), wparam);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            note_pointer(hwnd, PointerAction::Move, desktop_point(hwnd, lparam));
+            note_pointer(
+                hwnd,
+                PointerAction::Move,
+                desktop_point(hwnd, lparam),
+                wparam,
+            );
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            note_pointer(hwnd, PointerAction::Up, desktop_point(hwnd, lparam));
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            let button = match message {
+                WM_LBUTTONUP => PointerButton::Left,
+                WM_RBUTTONUP => PointerButton::Right,
+                _ => PointerButton::Middle,
+            };
+            note_pointer(
+                hwnd,
+                PointerAction::Up { button },
+                desktop_point(hwnd, lparam),
+                wparam,
+            );
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = i32::from((wparam.0 >> 16) as u16 as i16);
+            let action = if message == WM_MOUSEWHEEL {
+                PointerAction::Wheel { x: 0, y: delta }
+            } else {
+                PointerAction::Wheel { x: delta, y: 0 }
+            };
+            // These come with a place on the screen already.
+            note_pointer(hwnd, action, signed_halves(lparam), wparam);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            note_pointer(hwnd, PointerAction::Leave, nowhere);
+            note_pointer(hwnd, PointerAction::Leave, nowhere, WPARAM(0));
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            note_pointer(hwnd, PointerAction::CaptureLost, nowhere);
+            note_pointer(hwnd, PointerAction::CaptureLost, nowhere, WPARAM(0));
             LRESULT(0)
         }
         // A click never takes focus from the application the user works in.

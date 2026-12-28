@@ -6,4 +6,9 @@ import type { PermissionState } from "./PermissionState";
  * Result of the `capture_status` command: what the system can do and
  * whether the app is allowed to do it.
  */
-export type CaptureStatus = { capabilities: BackendCapabilities, permission: PermissionState, };
+export type CaptureStatus = { capabilities: BackendCapabilities, permission: PermissionState, 
+/**
+ * Whether the app may send input to other applications, for
+ * interactive mode. Always granted where the system asks for nothing.
+ */
+inputPermission: PermissionState, };

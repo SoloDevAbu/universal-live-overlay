@@ -1061,6 +1061,33 @@ fn desktop_becomes(
 }
 
 #[test]
+fn interactive_mode_outlasts_a_moved_overlay_but_not_a_lost_source() {
+    let (mut engine, fake, overlay) = on_the_right();
+    let on = OverlayPatch {
+        interactive: Some(true),
+        ..Default::default()
+    };
+    assert!(
+        engine
+            .update_overlay(overlay.id, &on)
+            .expect("on")
+            .interactive
+    );
+    assert!(desktop_becomes(&mut engine, &fake, &[(1, LEFT)]));
+    assert!(info(&engine, overlay.id).interactive);
+    let surface = fake.surface(overlay.id).expect("surface");
+    assert!(surface.spec.interactive);
+
+    // The user did not say it of the window that comes back.
+    end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
+    assert!(engine.recover());
+    let back = info(&engine, overlay.id);
+    assert_eq!((back.state, back.interactive), (OverlayState::Live, false));
+    let surface = fake.surface(overlay.id).expect("surface");
+    assert!(!surface.spec.interactive);
+}
+
+#[test]
 fn an_overlay_follows_its_monitor_away_and_back() {
     let (mut engine, fake, overlay) = on_the_right();
     let frame = |engine: &Engine<FakeBackend>| info(engine, overlay.id).config.frame;

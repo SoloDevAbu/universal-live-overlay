@@ -45,6 +45,52 @@ One short entry per phase, newest first. Details are in the pull requests.
   permission given and taken away while it runs, an update from an older installed version
   with overlays open, Narrator and VoiceOver through the main flow, and a contrast theme.
 
+## Phase 10: Interactive mode (done)
+
+**Delivered**
+- An overlay can be made interactive: clicks, double clicks, drags, scrolling and hovering on
+  its picture go to the matching point of the source. The design, the rules for what is refused
+  and why each system does it its own way are in
+  [ARCHITECTURE.md](ARCHITECTURE.md#interactive-mode-phase-10).
+- `overlay_update` takes `interactive`; `OverlayInfo` has `interactive` and `inputRefused`.
+  `capture_status` has `inputPermission` and the capabilities `canForwardInput` and
+  `inputNeedsPermission`. New command `input_request_permission`, new error code
+  `inputPermissionDenied`.
+- The switch is on the overlay's settings (`InteractiveSetting.tsx`), with the reason when a
+  source did not take the last input and, on macOS, a dialog that explains the Accessibility
+  permission before the system asks. An interactive overlay has one more floating control, which
+  leaves the mode.
+- It is part of Pro. The engine checks it when the mode is turned on.
+- Windows: an overlay of a source that stands still is now always redrawn when it is resized,
+  frozen or shown. Before, the source often did not answer when asked for its picture (found by
+  tests of Phase 5 that passed only sometimes); now the capture is started anew in that case.
+- Tests: property tests of the mapping and of the press bookkeeping (`ulo_core::forward`),
+  engine tests on the fake backend, and on both CI machines a helper window in another process
+  that writes down what reaches it.
+
+**Known limits**
+- The keyboard is not forwarded, and the source is not brought to the front. An app that takes
+  clicks only while it is in front, or only from the real mouse, does not react. On macOS that
+  is the left button in Safari's pages, for example; Chrome takes everything. The setting says so.
+- A menu that a click opens appears at the source, not at the overlay. It is visible on an
+  overlay of the whole monitor only.
+- Windows: title bars and window frames, elevated programs and store apps are refused.
+- macOS: the menu bar, the Dock, the desktop and password or permission prompts are refused.
+  There is no public way to see that an app does not answer, so that case is not reported.
+
+**Handover**
+- Phase 11: onboarding must not ask for the Accessibility permission. It is asked for when the
+  user first turns the mode on. After an update macOS can ask again when the signature changed.
+- Phase 12: the security audit should look at `WindowInput` and `EventInput` (what is refused)
+  and at the input thread's queue under a source that hangs. Add the switch to the end-to-end
+  test if the flow is to be covered there. `BackendStats::captures_restarted` shows how often a
+  motionless source on Windows needs a new capture, at one small system handle each.
+- Phase 13, on real machines: the Accessibility prompt with the signed app, and clicks and
+  scrolling in an Electron app, Office, Explorer, Finder, Safari and a video player (Chrome and
+  Safari were tried on the CI Mac, with a page that writes down what reaches it);
+  monitors with different scaling; a program run as administrator; hovering, where the source can
+  flicker because the real pointer is elsewhere.
+
 ## Phase 8: Saved layouts and source recovery (done)
 
 - Layouts can be saved, restored (in place of the open overlays or beside them), renamed,
@@ -83,20 +129,12 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Real sleep, a pulled cable and mixed scaling cannot be produced on CI. They are simulated.
 
 **For later phases:**
-- Phase 10: `Engine::commit` is where a changed configuration reaches the window. An overlay
-  that loses its source, or gets it back, passes `session_ended` and `connect_to`.
 - Phase 11: onboarding can say that layouts keep names of windows on this computer. The
   row menu (`components/ui/Menu.tsx`) and the reconnect dialog are new for the accessibility
   audit. An update that restarts the app gets the overlays back only from a saved layout.
 - Phase 12: a layout that crashes the app at startup would do so at every start. Think about a
   marker that skips the automatic restore after a start that did not finish. Also measure the
   30-second look for lost sources with many windows open, and the memory of overlays that wait.
-- Phase 12, Windows: `WgcSession::request_fresh_frame` gives no frame when the source stands
-  still and the pool is empty. An overlay that is resized or frozen just then is not redrawn
-  until the source changes. This also makes tests fail now and then that wait for such a picture
-  (`an_edge_resizes_and_a_locked_overlay_keeps_its_proportions`,
-  `a_frozen_overlay_draws_the_picture_it_stopped_on_with_a_new_look`). When no frame follows
-  within a moment, a new capture of the source would bring one; it costs a system handle.
 - Phase 13, on real machines: unplug and replug a monitor with overlays on it, a dock with
   two identical monitors, change scaling and resolution, sleep and wake, windows on
   another virtual desktop or Space, store apps, a remote desktop session.
@@ -144,8 +182,6 @@ emergency shortcut can always be changed. The one free overlay counts while hidd
 - The license terms (2 devices, refunds, updates). A key cannot be taken back once sent.
 
 **For later phases:**
-- Phase 10: `Feature::InteractiveMode` exists and nothing checks it yet. The check belongs in
-  `Engine::update_overlay`, for switching it on only; its row becomes a `ProSettingRow`.
 - Phase 11: onboarding can mention the license screen (`LICENSE_ROUTE`), never as a condition.
 - Phase 13: a release build must fail when `trusted-keys.txt` holds no key.
 

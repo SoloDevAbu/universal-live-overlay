@@ -358,6 +358,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::settings_reset,
         commands::capture_status,
         commands::capture_request_permission,
+        commands::input_request_permission,
         commands::sources_list,
         commands::overlay_list,
         commands::overlay_create,

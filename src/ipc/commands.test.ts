@@ -29,6 +29,7 @@ import {
   openLogs,
   openPermissionSettings,
   requestCapturePermission,
+  requestInputPermission,
   resetSettings,
   restartApp,
   setPrivacyMode,
@@ -170,6 +171,8 @@ const overlay: OverlayInfo = {
   },
   state: "live",
   frozen: false,
+  interactive: false,
+  inputRefused: null,
   sourceSize: { width: 1280, height: 720 },
   lostReason: null,
   looksForSource: false,
@@ -195,8 +198,11 @@ describe("capture commands", () => {
         canHideCursor: true,
         canExcludeFromCapture: false,
         needsPermission: true,
+        canForwardInput: true,
+        inputNeedsPermission: true,
       },
       permission: "denied",
+      inputPermission: "denied",
     };
     const calls = recordCalls(status);
     await expect(getCaptureStatus()).resolves.toEqual(status);
@@ -207,6 +213,12 @@ describe("capture commands", () => {
     const calls = recordCalls("granted");
     await expect(requestCapturePermission()).resolves.toBe("granted");
     expect(calls).toEqual([["capture_request_permission", {}]]);
+  });
+
+  it("asks for the permission to send input", async () => {
+    const calls = recordCalls("denied");
+    await expect(requestInputPermission()).resolves.toBe("denied");
+    expect(calls).toEqual([["input_request_permission", {}]]);
   });
 
   it("lists the sources", async () => {

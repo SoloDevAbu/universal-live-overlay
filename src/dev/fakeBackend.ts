@@ -86,6 +86,10 @@ export interface FakeBackendOptions {
   permission?: PermissionState;
   /** What the permission becomes when the app asks for it. */
   permissionAfterRequest?: PermissionState;
+  /** Whether the app may send input to other applications. */
+  inputPermission?: PermissionState;
+  /** What that becomes when the app asks for it. */
+  inputPermissionAfterRequest?: PermissionState;
   storage?: StorageStatus;
   overlays?: OverlayInfo[];
   layouts?: FakeLayout[];
@@ -123,6 +127,9 @@ export interface FakeBackend {
   updates: () => UpdateStatus;
   /** Plays the update service getting on: the status changes, and an event follows. */
   setUpdates: (status: Partial<UpdateStatus>) => Promise<void>;
+  setInputPermission: (permission: PermissionState) => void;
+  /** Plays what became of the last click on an interactive overlay. */
+  reportInput: (overlayId: number, refused: OverlayInfo["inputRefused"]) => Promise<void>;
   /** Plays the system closing a source: its overlays lose it, and an event follows. */
   loseSource: (overlayId: number) => Promise<void>;
   /** Where the main window's content area is, in desktop pixels. */
@@ -188,6 +195,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let settings: Settings = { ...DEFAULT_SETTINGS, ...options.settings };
   let sources = options.sources ?? SAMPLE_SOURCES;
   let permission = options.permission ?? "granted";
+  let inputPermission = options.inputPermission ?? "granted";
   let storage: StorageStatus = options.storage ?? { health: "ok", persistent: true };
   let overlays = options.overlays ?? [];
   let nextId = overlays.reduce((max, overlay) => Math.max(max, overlay.id), 0) + 1;
@@ -219,6 +227,8 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     canHideCursor: true,
     canExcludeFromCapture: true,
     needsPermission: appInfo.platform === "macos",
+    canForwardInput: true,
+    inputNeedsPermission: appInfo.platform === "macos",
     ...options.capture,
   };
 
@@ -340,6 +350,8 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       },
       state: "live",
       frozen: false,
+      interactive: false,
+      inputRefused: null,
       sourceSize: source.size,
       lostReason: null,
       looksForSource: false,
@@ -353,7 +365,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
 
   function update(id: unknown, patch: OverlayPatch): OverlayInfo {
     const current = find(id);
-    const { target, frozen, ...config } = patch;
+    const { target, frozen, interactive, ...config } = patch;
     const next: OverlayInfo = { ...current, config: { ...current.config, ...config } };
     if (target) {
       const source = describe(target);
@@ -369,6 +381,20 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       if (patch.crop === undefined) next.config.crop = null;
     }
     if (frozen !== undefined) next.frozen = frozen;
+    if (interactive && !current.interactive) {
+      requireFeature("interactiveMode", "Interactive mode is part of Pro.");
+      if (config.clickThrough || next.sourceSize === null) {
+        fail("invalidInput", "This overlay cannot be interactive.");
+      }
+      if (inputPermission === "denied") {
+        fail("inputPermissionDenied", "The app is not allowed to send input to other apps.");
+      }
+      next.interactive = true;
+      next.config.clickThrough = false;
+    } else if (interactive === false || config.clickThrough || (target && !interactive)) {
+      next.interactive = false;
+      next.inputRefused = null;
+    }
     const updated = settled(next);
     overlays = overlays.map((overlay) => (overlay.id === id ? updated : overlay));
     return updated;
@@ -498,10 +524,13 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         settings = DEFAULT_SETTINGS;
         return settings;
       case "capture_status":
-        return { capabilities, permission } satisfies CaptureStatus;
+        return { capabilities, permission, inputPermission } satisfies CaptureStatus;
       case "capture_request_permission":
         permission = options.permissionAfterRequest ?? permission;
         return permission;
+      case "input_request_permission":
+        inputPermission = options.inputPermissionAfterRequest ?? inputPermission;
+        return inputPermission;
       case "sources_list":
         if (!capabilities.captureSupported) {
           fail("unsupported", "Screen capture is not available on this system.");
@@ -614,6 +643,8 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
             looksForSource: false,
             hiddenByPrivacyMode: false,
             preview: false,
+            interactive: false,
+            inputRefused: null,
           };
           overlays = [...overlays, settled(overlay)];
         }
@@ -676,6 +707,8 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           .map((overlay) => {
             return settled({
               ...overlay,
+              interactive: false,
+              inputRefused: null,
               config: { ...overlay.config, clickThrough: false, visible: false },
             });
           });
@@ -748,10 +781,27 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     setUpdates: async (status) => {
       await setUpdates(status);
     },
+    setInputPermission: (next) => {
+      inputPermission = next;
+    },
+    reportInput: async (overlayId, refused) => {
+      overlays = overlays.map((overlay) =>
+        overlay.id === overlayId && overlay.interactive
+          ? { ...overlay, inputRefused: refused }
+          : overlay,
+      );
+      await changed();
+    },
     loseSource: async (overlayId) => {
       overlays = overlays.map((overlay) =>
         overlay.id === overlayId
-          ? settled({ ...overlay, lostReason: "sourceClosed", sourceSize: null })
+          ? settled({
+              ...overlay,
+              lostReason: "sourceClosed",
+              sourceSize: null,
+              interactive: false,
+              inputRefused: null,
+            })
           : overlay,
       );
       await changed();

@@ -11,7 +11,8 @@ use ulo_core::engine::{
     EngineError, EngineSettings, EngineStats, OverlayId, OverlayInfo, OverlayPatch, OverlayState,
     OverlayStyle, PermissionState, SessionEndReason, SessionId,
 };
-use ulo_core::plan::{NeedsPro, Tier};
+use ulo_core::forward::InputRefusal;
+use ulo_core::plan::{Feature, NeedsPro, Tier};
 use ulo_core::view::{ContentFit, ViewSpec};
 use ulo_core::{Rect, RefreshRate, Size};
 
@@ -1865,6 +1866,272 @@ fn overlays_come_back_on_screen_without_the_permission_to_capture() {
     assert_eq!(
         engine.overlay(stranded.id).expect("overlay").config.frame,
         Rect::new(1520, 300, 400, 300)
+    );
+}
+
+// ------------------------------------------------- interactive mode
+
+fn interactive(on: bool) -> OverlayPatch {
+    OverlayPatch {
+        interactive: Some(on),
+        ..Default::default()
+    }
+}
+
+fn click_through(on: bool) -> OverlayPatch {
+    OverlayPatch {
+        click_through: Some(on),
+        ..Default::default()
+    }
+}
+
+fn refused(overlay: OverlayId, refused: Option<InputRefusal>) -> BackendEvent {
+    BackendEvent::InputOutcome { overlay, refused }
+}
+
+#[test]
+fn an_overlay_is_interactive_only_after_the_user_said_so() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    assert!(!overlay.interactive);
+    assert!(!fake.surface(overlay.id).expect("surface").spec.interactive);
+
+    let on = patch(&mut engine, overlay.id, interactive(true));
+    assert!(on.interactive);
+    assert!(fake.surface(overlay.id).expect("surface").spec.interactive);
+    // An unrelated change, a freeze and privacy mode leave it on.
+    patch(&mut engine, overlay.id, rate(RefreshRate::Fps60));
+    patch(&mut engine, overlay.id, sensitive(true));
+    engine.set_privacy_mode(true);
+    engine.set_privacy_mode(false);
+    assert!(patch(&mut engine, overlay.id, freeze(true)).interactive);
+    assert!(fake.surface(overlay.id).expect("surface").spec.interactive);
+
+    let off = patch(&mut engine, overlay.id, interactive(false));
+    assert!(!off.interactive);
+    assert!(!fake.surface(overlay.id).expect("surface").spec.interactive);
+}
+
+#[test]
+fn interactive_mode_is_not_part_of_what_is_saved() {
+    let (mut engine, _) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let on = patch(&mut engine, overlay.id, interactive(true));
+    assert_eq!(on.config, overlay.config);
+}
+
+#[test]
+fn interactive_and_click_through_replace_each_other() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, click_through(true));
+    let on = patch(&mut engine, overlay.id, interactive(true));
+    assert!(on.interactive && !on.config.click_through);
+    let spec = fake.surface(overlay.id).expect("surface").spec;
+    assert!(spec.interactive && !spec.click_through);
+
+    let through = patch(&mut engine, overlay.id, click_through(true));
+    assert!(!through.interactive && through.config.click_through);
+    let spec = fake.surface(overlay.id).expect("surface").spec;
+    assert!(!spec.interactive && spec.click_through);
+
+    let both = OverlayPatch {
+        interactive: Some(true),
+        ..click_through(true)
+    };
+    assert_eq!(
+        engine.update_overlay(overlay.id, &both),
+        Err(ConfigError::InteractiveAndClickThrough.into())
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(through));
+}
+
+#[test]
+fn interactive_mode_needs_a_system_a_permission_and_a_source() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+
+    fake.set_input_permission(PermissionState::Denied);
+    assert_eq!(
+        engine.update_overlay(overlay.id, &interactive(true)),
+        Err(BackendError::InputPermissionDenied.into())
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    fake.set_input_permission(PermissionState::Granted);
+
+    let capabilities = engine.capabilities();
+    fake.set_capabilities(ulo_core::engine::BackendCapabilities {
+        can_forward_input: false,
+        ..capabilities
+    });
+    assert_eq!(
+        engine.update_overlay(overlay.id, &interactive(true)),
+        Err(ConfigError::InteractiveUnsupported.into())
+    );
+    fake.set_capabilities(capabilities);
+
+    patch(&mut engine, overlay.id, interactive(true));
+    // Without the permission it can still be turned off, and other things
+    // can still be changed.
+    fake.set_input_permission(PermissionState::Denied);
+    assert!(patch(&mut engine, overlay.id, rate(RefreshRate::Fps60)).interactive);
+    assert!(!patch(&mut engine, overlay.id, interactive(false)).interactive);
+    fake.set_input_permission(PermissionState::Granted);
+
+    let session = fake.session_for(WINDOW).expect("session").id;
+    engine.handle_event(fake.end_session(session, SessionEndReason::SourceClosed));
+    assert_eq!(
+        engine.update_overlay(overlay.id, &interactive(true)),
+        Err(ConfigError::InteractiveWithoutSource.into())
+    );
+}
+
+#[test]
+fn a_lost_source_ends_interactive_mode_for_good() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, interactive(true));
+    let session = fake.session_for(WINDOW).expect("session").id;
+    engine.handle_event(fake.end_session(session, SessionEndReason::SourceClosed));
+    assert!(!engine.overlay(overlay.id).expect("overlay").interactive);
+    assert!(!fake.surface(overlay.id).expect("surface").spec.interactive);
+    // The source is back. Whether to click into it is a new question.
+    let back = engine.reconnect_overlay(overlay.id).expect("reconnect");
+    assert_eq!(back.state, OverlayState::Live);
+    assert!(!back.interactive);
+}
+
+#[test]
+fn a_capture_that_restarts_after_device_loss_keeps_interactive_mode() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, interactive(true));
+    let session = fake.session_for(WINDOW).expect("session").id;
+    engine.handle_event(fake.end_session(session, SessionEndReason::DeviceLost));
+    let after = engine.overlay(overlay.id).expect("overlay");
+    assert_eq!(after.state, OverlayState::Live);
+    assert!(after.interactive);
+    assert!(fake.surface(overlay.id).expect("surface").spec.interactive);
+}
+
+#[test]
+fn another_source_ends_interactive_mode_unless_asked_for_again() {
+    let (mut engine, _) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, interactive(true));
+    // The source it already has is not another one.
+    assert!(patch(&mut engine, overlay.id, retarget(WINDOW)).interactive);
+    assert!(!patch(&mut engine, overlay.id, retarget(MONITOR)).interactive);
+    let asked = OverlayPatch {
+        interactive: Some(true),
+        ..retarget(WINDOW)
+    };
+    assert!(patch(&mut engine, overlay.id, asked).interactive);
+}
+
+#[test]
+fn a_refused_input_is_shown_until_one_is_taken() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let id = overlay.id;
+    let elevated = Some(InputRefusal::Elevated);
+    // Interactive mode ended while the news was on its way.
+    assert!(!engine.handle_event(refused(id, elevated)));
+
+    patch(&mut engine, id, interactive(true));
+    assert!(!engine.handle_event(refused(id, None)), "nothing new");
+    assert!(engine.handle_event(refused(id, elevated)));
+    assert!(!engine.handle_event(refused(id, elevated)), "nothing new");
+    assert_eq!(engine.overlay(id).expect("overlay").input_refused, elevated);
+    assert!(fake.surface(id).expect("surface").spec.input_refused);
+
+    assert!(engine.handle_event(refused(id, None)));
+    assert_eq!(engine.overlay(id).expect("overlay").input_refused, None);
+    assert!(!fake.surface(id).expect("surface").spec.input_refused);
+
+    // Turning the mode off forgets it.
+    engine.handle_event(refused(id, elevated));
+    patch(&mut engine, id, interactive(false));
+    let on = patch(&mut engine, id, interactive(true));
+    assert_eq!(on.input_refused, None);
+    engine.close_overlay(id).expect("close");
+    assert!(!engine.handle_event(refused(id, elevated)));
+}
+
+#[test]
+fn the_control_on_the_overlay_ends_interactive_mode() {
+    let (mut engine, _) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, interactive(true));
+    assert!(engine.handle_event(BackendEvent::ControlPressed {
+        overlay: overlay.id,
+        control: OverlayControl::LeaveInteractive,
+    }));
+    let after = engine.overlay(overlay.id).expect("overlay");
+    assert!(!after.interactive && !after.config.click_through);
+}
+
+#[test]
+fn a_failed_change_leaves_interactive_mode_as_it_was() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    engine
+        .update_overlay(overlay.id, &interactive(true))
+        .expect_err("the window did not answer");
+    assert!(!engine.overlay(overlay.id).expect("overlay").interactive);
+    assert!(!fake.surface(overlay.id).expect("surface").spec.interactive);
+
+    patch(&mut engine, overlay.id, interactive(true));
+    fake.fail_next(FakeCall::StartSession, BackendError::SourceRefused);
+    engine
+        .update_overlay(overlay.id, &retarget(MONITOR))
+        .expect_err("refused");
+    assert!(engine.overlay(overlay.id).expect("overlay").interactive);
+    assert!(fake.surface(overlay.id).expect("surface").spec.interactive);
+}
+
+#[test]
+fn interactive_mode_can_only_be_turned_on_in_pro() {
+    let (mut engine, fake) = setup();
+    engine.set_plan(Tier::Free.capabilities());
+    let overlay = create(&mut engine, WINDOW);
+    // The version comes first: nobody is sent to the system's permission
+    // for something they cannot use.
+    fake.set_input_permission(PermissionState::Denied);
+    assert_eq!(
+        engine.update_overlay(overlay.id, &interactive(true)),
+        Err(EngineError::NeedsPro(NeedsPro::Feature(
+            Feature::InteractiveMode
+        )))
+    );
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay.clone()));
+    fake.set_input_permission(PermissionState::Granted);
+
+    engine.set_plan(Tier::Pro.capabilities());
+    assert!(patch(&mut engine, overlay.id, interactive(true)).interactive);
+    // Without the license it stays on until it is turned off.
+    engine.set_plan(Tier::Free.capabilities());
+    assert!(fake.surface(overlay.id).expect("surface").spec.interactive);
+    assert!(patch(&mut engine, overlay.id, interactive(true)).interactive);
+    assert!(patch(&mut engine, overlay.id, rate(RefreshRate::Fps60)).interactive);
+    assert!(!patch(&mut engine, overlay.id, interactive(false)).interactive);
+    engine
+        .update_overlay(overlay.id, &interactive(true))
+        .expect_err("not again");
+}
+
+#[test]
+fn the_preview_of_a_capture_is_never_interactive() {
+    let (mut engine, _) = setup();
+    let request = CreateOverlay {
+        preview: Some(true),
+        ..CreateOverlay::of(WINDOW)
+    };
+    let preview = engine.create_overlay(&request).expect("preview");
+    assert_eq!(
+        engine.update_overlay(preview.id, &interactive(true)),
+        Err(ConfigError::InteractiveUnsupported.into())
     );
 }
 

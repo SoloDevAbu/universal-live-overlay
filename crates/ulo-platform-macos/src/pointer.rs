@@ -24,17 +24,23 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGEvent, CGEventField,
+    CGImage, CGImageAlphaInfo,
 };
 use objc2_foundation::{NSNumber, NSObject, NSString};
 use objc2_quartz_core::{CALayer, CAMetalLayer, CATransaction};
 use ulo_core::controls::{ControlImage, ControlLayout, OverlayControl, paint};
 use ulo_core::engine::{BackendEvent, EventSink, OverlayId, SurfaceSpec};
+use ulo_core::forward::{
+    Forwarder, InputTarget, Interaction, PointerButton, SourceInput, SourceMap,
+};
 use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, ReportedFrames, grip_at, scaled};
 use ulo_core::{Point, Rect};
 
+use crate::backend::HubLink;
 use crate::desktop::{Desktop, PointRect};
-use crate::hub::lock;
+use crate::hub::{SharedView, lock};
+use crate::input::{keys_of, window_hit};
 use crate::overlay::place_window;
 use crate::watch::desktop_is_settling;
 
@@ -45,23 +51,30 @@ const DESKTOP_MAX_AGE: Duration = Duration::from_secs(1);
 /// What the pointer does. Positions come with it, in desktop pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointerAction {
-    /// The button goes down.
-    Down,
+    /// A button goes down, for the `clicks`th time in a row.
+    Down { button: PointerButton, clicks: u8 },
     /// The pointer moves, with the button up or down.
     Move,
     /// The button comes up.
-    Up,
+    Up { button: PointerButton },
+    /// The wheel turns, or fingers move on the trackpad. In the system's
+    /// pixels, positive towards the top and the left.
+    Scroll { x: i32, y: i32 },
     /// The pointer leaves the overlay.
     Leave,
 }
 
-/// Keys held while dragging.
+/// The keys held when the pointer did something. The main thread can be
+/// behind, and by the time it acts on the event they may be up again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DragKeys {
-    /// Option: do not snap.
+    /// Option: do not snap. On an interactive overlay it also makes the
+    /// picture the overlay's own again, to move it by.
     pub no_snap: bool,
     /// Shift: resize as if the aspect lock were the other way round.
     pub flip_aspect_lock: bool,
+    /// The keys a source is told of, see [`InputTarget::keys`].
+    pub held: u64,
 }
 
 /// Where the visible overlays of one backend are, in desktop pixels, so a
@@ -95,6 +108,11 @@ pub(crate) struct Binding {
     pub key: u64,
     pub events: EventSink,
     pub places: Arc<Places>,
+    /// Which part of the source is where on the overlay.
+    pub view: SharedView,
+    /// The session the overlay shows, if any.
+    pub hub: HubLink,
+    pub forwarder: Arc<Mutex<Forwarder>>,
     /// Asks for the overlay's picture to be drawn again, after its size
     /// changed under a source that may be standing still. Never waits.
     pub redraw: Arc<dyn Fn() + Send + Sync>,
@@ -111,9 +129,19 @@ pub(crate) struct Manner {
     pub aspect_locked: bool,
     pub show_controls: bool,
     pub frozen: bool,
+    pub interactive: bool,
+    /// The source did not take the last input.
+    pub input_refused: bool,
 }
 
 impl Manner {
+    /// Whether the pointer goes through to the source. While the picture
+    /// stands still the user cannot see what a click would hit, so a frozen
+    /// overlay does not let it.
+    fn forwards_input(&self) -> bool {
+        self.interactive && self.visible && !self.frozen && !self.click_through
+    }
+
     pub(crate) fn of(spec: &SurfaceSpec) -> Self {
         Self {
             visible: spec.visible,
@@ -123,6 +151,8 @@ impl Manner {
             aspect_locked: spec.aspect_locked,
             show_controls: spec.show_controls,
             frozen: spec.frozen,
+            interactive: spec.interactive,
+            input_refused: spec.input_refused,
         }
     }
 }
@@ -159,6 +189,12 @@ struct Hands {
     /// The control the button went down on.
     pressed: Option<OverlayControl>,
     hover: bool,
+    /// What the source knows of the pointer.
+    interaction: Interaction,
+    /// The source it knows it from. Set with the first input it was given.
+    given_to: Option<InputTarget>,
+    /// Whether the pointer rests on a place where a press is the source's.
+    on_source: bool,
     hot: Option<OverlayControl>,
     shown: Option<ShownControls>,
     /// The frames reported with `SurfaceMoved` whose answer is still to
@@ -199,7 +235,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            self.event(PointerAction::Down, event);
+            self.press(event, Some(PointerButton::Left));
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -209,7 +245,42 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            self.event(PointerAction::Up, event);
+            self.release(event, Some(PointerButton::Left));
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            self.press(event, Some(PointerButton::Right));
+        }
+
+        #[unsafe(method(rightMouseDragged:))]
+        fn right_mouse_dragged(&self, event: &NSEvent) {
+            self.event(PointerAction::Move, event);
+        }
+
+        #[unsafe(method(rightMouseUp:))]
+        fn right_mouse_up(&self, event: &NSEvent) {
+            self.release(event, Some(PointerButton::Right));
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            self.press(event, other_button(event));
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            self.event(PointerAction::Move, event);
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            self.release(event, other_button(event));
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            self.scroll(event);
         }
 
         #[unsafe(method(mouseMoved:))]
@@ -290,7 +361,9 @@ impl OverlayView {
         let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
             return;
         };
+        interrupt(&mut hands);
         if let Some(binding) = &hands.binding {
+            lock(&binding.forwarder).forget(binding.overlay);
             binding.places.remove(binding.key);
         }
         *hands = Hands::default();
@@ -349,8 +422,24 @@ impl OverlayView {
         if let Some(placed) = placed {
             hands.placed = placed;
         }
-        hands.manner = manner;
+        let before = std::mem::replace(&mut hands.manner, manner);
         hands.scale_percent = scale_percent;
+        if !manner.forwards_input() {
+            interrupt(hands);
+            if before.forwards_input() {
+                withdraw(hands);
+            }
+        }
+        if before.interactive
+            && !manner.interactive
+            && let Some(binding) = &hands.binding
+        {
+            lock(&binding.forwarder).forget(binding.overlay);
+        }
+        if hands.on_source && manner.input_refused != before.input_refused {
+            // The pointer may rest where it is; its shape tells at once.
+            show_forwarding_cursor(manner.input_refused);
+        }
         if let Some(binding) = &hands.binding {
             binding
                 .places
@@ -382,24 +471,60 @@ impl OverlayView {
         })
     }
 
+    fn press(&self, event: &NSEvent, button: Option<PointerButton>) {
+        if let Some(button) = button {
+            let clicks = event.clickCount().clamp(1, 255) as u8;
+            self.event(PointerAction::Down { button, clicks }, event);
+        }
+    }
+
+    fn release(&self, event: &NSEvent, button: Option<PointerButton>) {
+        if let Some(button) = button {
+            self.event(PointerAction::Up { button }, event);
+        }
+    }
+
+    fn scroll(&self, event: &NSEvent) {
+        // The system has already worked out the pixels, for a wheel with
+        // notches too, and which way is up for this user.
+        let Some(scrolled) = event.CGEvent() else {
+            return;
+        };
+        let pixels = |field| {
+            CGEvent::integer_value_field(Some(&scrolled), field)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        let action = PointerAction::Scroll {
+            x: pixels(CGEventField::ScrollWheelEventPointDeltaAxis2),
+            y: pixels(CGEventField::ScrollWheelEventPointDeltaAxis1),
+        };
+        self.event(action, event);
+    }
+
     /// A mouse event from AppKit.
     fn event(&self, action: PointerAction, event: &NSEvent) {
         let flags = event.modifierFlags();
         let keys = DragKeys {
             no_snap: flags.contains(NSEventModifierFlags::Option),
             flip_aspect_lock: flags.contains(NSEventModifierFlags::Shift),
+            held: keys_of(flags),
         };
         // A press and a release happened where the event says, which is
         // not where the pointer is by the time a busy main thread gets to
         // them. Moves follow the pointer as it is now.
         let happened_at = match action {
-            PointerAction::Down | PointerAction::Up => self
+            PointerAction::Down { .. } | PointerAction::Up { .. } => self
                 .window()
                 .map(|window| window.convertPointToScreen(event.locationInWindow())),
-            PointerAction::Move | PointerAction::Leave => None,
+            PointerAction::Move | PointerAction::Scroll { .. } | PointerAction::Leave => None,
         };
-        // The window is not where it belongs, so there is nothing to grab.
-        if action == PointerAction::Down && desktop_is_settling() {
+        // The window is not where it belongs, so there is nothing to grab,
+        // and a click would not be for what the user aimed at.
+        let aimed = matches!(
+            action,
+            PointerAction::Down { .. } | PointerAction::Scroll { .. }
+        );
+        if aimed && desktop_is_settling() {
             return;
         }
         let Some(at) = self.pointer(happened_at) else {
@@ -474,10 +599,35 @@ impl OverlayView {
             return;
         }
         match action {
-            PointerAction::Down => self.down(hands, at),
-            PointerAction::Move => self.moved(hands, at, keys),
-            PointerAction::Up => self.up(hands, at),
+            PointerAction::Down { button, clicks } => {
+                if !forward_press(hands, at, keys, button, clicks) && button == PointerButton::Left
+                {
+                    self.down(hands, at);
+                }
+            }
+            PointerAction::Move => {
+                if !forward_held_move(hands, at, keys) {
+                    self.moved(hands, at, keys);
+                }
+            }
+            PointerAction::Up { button } => {
+                if forward_release(hands, at, keys, button) {
+                    if !hands.interaction.is_holding() {
+                        // Nothing says that the pointer left while it was held.
+                        hands.hover = hands.placed.contains(at);
+                        if !hands.hover {
+                            hands.hot = None;
+                            pointer_left(hands);
+                        }
+                        self.show_controls(hands);
+                    }
+                } else if button == PointerButton::Left {
+                    self.up(hands, at);
+                }
+            }
+            PointerAction::Scroll { x, y } => forward_scroll(hands, at, keys, x, y),
             PointerAction::Leave => {
+                pointer_left(hands);
                 hands.hover = false;
                 hands.hot = None;
                 self.show_controls(hands);
@@ -495,7 +645,8 @@ impl OverlayView {
                 hands.pressed = Some(control);
                 return;
             }
-            if controls.is_on_bar(local) {
+            // On an interactive overlay the bar is a place to move it by.
+            if controls.is_on_bar(local) && !hands.manner.interactive {
                 return;
             }
         }
@@ -527,6 +678,9 @@ impl OverlayView {
         if hands.pressed.is_some() {
             return;
         }
+        if hands.dragging.is_none() {
+            forward_hover(hands, at, keys);
+        }
         let Some(dragging) = &hands.dragging else {
             let local = local_point(hands.placed, at);
             let controls = controls_layout(hands);
@@ -542,7 +696,11 @@ impl OverlayView {
                     scaled(GRIP_WIDTH, hands.scale_percent),
                 )
             };
-            show_cursor(grip, false);
+            if hands.on_source {
+                show_forwarding_cursor(hands.manner.input_refused);
+            } else {
+                show_cursor(grip, false);
+            }
             self.show_controls(hands);
             return;
         };
@@ -690,6 +848,206 @@ fn controls_layout(hands: &Hands) -> Option<ControlLayout> {
         return None;
     }
     ControlLayout::for_surface(hands.placed.size(), hands.scale_percent)
+        .map(|layout| layout.with_interactive(hands.manner.interactive))
+}
+
+/// The middle button. The further ones of some mice are not for sources:
+/// the user may have given them a meaning of their own.
+fn other_button(event: &NSEvent) -> Option<PointerButton> {
+    (event.buttonNumber() == 2).then_some(PointerButton::Middle)
+}
+
+/// What an overlay gives its input to and which source pixel is where,
+/// while it is interactive and shows a running source.
+fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMap)> {
+    let found = hands.manner.forwards_input().then(|| {
+        let binding = hands.binding.as_ref()?;
+        let hub = lock(&binding.hub).upgrade()?;
+        let (source, source_size) = hub.input_source()?;
+        let source_size = hands.interaction.source_size(source_size);
+        let view = *lock(&binding.view);
+        let map = SourceMap::new(
+            source_size,
+            view.crop,
+            hands.placed.size(),
+            &view.fit,
+            &view.style,
+            hands.scale_percent,
+        )?;
+        let target = InputTarget {
+            overlay: binding.overlay,
+            source,
+            source_size,
+            keys: keys.held,
+            window: None,
+            drift: map.drift(),
+        };
+        Some((target, map))
+    });
+    let found = found.flatten();
+    // Whatever an earlier source is in the middle of ends there.
+    let same = found.as_ref().map(|(target, _)| target.source)
+        == hands.given_to.map(|target| target.source);
+    if !same {
+        interrupt(hands);
+        withdraw(hands);
+    }
+    found
+}
+
+/// Whether what the pointer does at `at` is for the source: on the picture,
+/// but not on the resize band or the controls, and not while Option asks
+/// for the overlay itself.
+fn is_for_source(hands: &Hands, map: &SourceMap, at: Point, keys: DragKeys) -> bool {
+    if hands.interaction.is_holding() {
+        return true;
+    }
+    if hands.dragging.is_some() || hands.pressed.is_some() || keys.no_snap {
+        return false;
+    }
+    let local = local_point(hands.placed, at);
+    let on_bar = controls_layout(hands).is_some_and(|controls| controls.is_on_bar(local));
+    let band = scaled(GRIP_WIDTH, hands.scale_percent);
+    !on_bar
+        && grip_at(hands.placed.size(), local.x, local.y, band) == Grip::Move
+        && hands.interaction.takes(map, local)
+}
+
+/// Names the window a press or a scroll on an overlay of a display is for.
+/// Only asked for those: a pointer that hovers does it too often.
+fn with_window_hit(target: InputTarget, inputs: &[SourceInput]) -> InputTarget {
+    let window = inputs
+        .last()
+        .zip(MainThreadMarker::new())
+        .and_then(|(input, mtm)| window_hit(&target, input.at, mtm));
+    InputTarget { window, ..target }
+}
+
+/// Gives a press to the source. Returns whether it was for the source;
+/// otherwise it is the overlay's.
+fn forward_press(
+    hands: &mut Hands,
+    at: Point,
+    keys: DragKeys,
+    button: PointerButton,
+    clicks: u8,
+) -> bool {
+    // A release that got lost comes first: until then the source counts in
+    // the size it had at the earlier press.
+    if hands.interaction.held().contains(&button) {
+        forward_release(hands, at, keys, button);
+    }
+    let Some((target, map)) = source_of(hands, keys) else {
+        return false;
+    };
+    if !is_for_source(hands, &map, at, keys) {
+        return false;
+    }
+    let local = local_point(hands.placed, at);
+    let inputs = hands.interaction.pressed(&map, local, button, clicks);
+    forward(hands, with_window_hit(target, &inputs), inputs);
+    true
+}
+
+/// Gives a move during a press to the source. Returns whether there is such
+/// a press.
+fn forward_held_move(hands: &mut Hands, at: Point, keys: DragKeys) -> bool {
+    if !hands.interaction.is_holding() {
+        return false;
+    }
+    let source = source_of(hands, keys);
+    let Some((target, map)) = source.filter(|_| hands.interaction.is_holding()) else {
+        return false;
+    };
+    let input = hands.interaction.moved(&map, local_point(hands.placed, at));
+    forward(hands, target, input);
+    true
+}
+
+/// Gives a release to the source. Returns whether its press was the source's.
+fn forward_release(hands: &mut Hands, at: Point, keys: DragKeys, button: PointerButton) -> bool {
+    let Some((target, map)) = source_of(hands, keys) else {
+        return false;
+    };
+    let local = local_point(hands.placed, at);
+    let Some(input) = hands.interaction.released(&map, local, button) else {
+        return false;
+    };
+    forward(hands, target, Some(input));
+    true
+}
+
+fn forward_scroll(hands: &mut Hands, at: Point, keys: DragKeys, x: i32, y: i32) {
+    let Some((target, map)) = source_of(hands, keys) else {
+        return;
+    };
+    if is_for_source(hands, &map, at, keys) {
+        let local = local_point(hands.placed, at);
+        let input = hands.interaction.scrolled(&map, local, x, y);
+        forward(hands, with_window_hit(target, input.as_slice()), input);
+    }
+}
+
+/// The pointer moved over an overlay with no button held: tells the source
+/// where it is, or that it is gone.
+fn forward_hover(hands: &mut Hands, at: Point, keys: DragKeys) {
+    let source = source_of(hands, keys).filter(|(_, map)| is_for_source(hands, map, at, keys));
+    let Some((target, map)) = source else {
+        pointer_left(hands);
+        return;
+    };
+    hands.on_source = true;
+    let input = hands.interaction.moved(&map, local_point(hands.placed, at));
+    forward(hands, target, input);
+}
+
+/// The pointer is no longer on the picture.
+fn pointer_left(hands: &mut Hands) {
+    hands.on_source = false;
+    let input = hands.interaction.left();
+    if let Some(target) = hands.given_to {
+        forward(hands, target, input);
+    }
+}
+
+/// Takes back what the source has not been given yet.
+fn withdraw(hands: &Hands) {
+    if let Some(binding) = &hands.binding {
+        lock(&binding.forwarder).withdraw(binding.overlay);
+    }
+}
+
+/// Ends what the source is in the middle of: held buttons come up.
+fn interrupt(hands: &mut Hands) {
+    hands.on_source = false;
+    let inputs = hands.interaction.interrupted();
+    if let Some(target) = hands.given_to.take() {
+        forward_to(hands, target, inputs);
+    }
+}
+
+fn forward(hands: &mut Hands, target: InputTarget, inputs: impl IntoIterator<Item = SourceInput>) {
+    hands.given_to = Some(target);
+    forward_to(hands, target, inputs);
+}
+
+fn forward_to(hands: &Hands, target: InputTarget, inputs: impl IntoIterator<Item = SourceInput>) {
+    if let Some(binding) = &hands.binding {
+        for input in inputs {
+            lock(&binding.forwarder).send(target, input);
+        }
+    }
+}
+
+/// The cursor over the picture of an interactive overlay: a hand, or a sign
+/// that the source did not take the last input.
+fn show_forwarding_cursor(refused: bool) {
+    let cursor = if refused {
+        NSCursor::operationNotAllowedCursor()
+    } else {
+        NSCursor::pointingHandCursor()
+    };
+    cursor.set();
 }
 
 /// The cursor for what a press at this place would do, or is doing.

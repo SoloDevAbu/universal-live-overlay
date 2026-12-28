@@ -61,7 +61,7 @@ pub(crate) fn monitor_handle(id: u64) -> HMONITOR {
     HMONITOR(id as usize as *mut c_void)
 }
 
-fn window_id(hwnd: HWND) -> u64 {
+pub(crate) fn window_id(hwnd: HWND) -> u64 {
     hwnd.0 as usize as u64
 }
 
@@ -185,7 +185,8 @@ fn monitor_handles() -> Vec<HMONITOR> {
     handles
 }
 
-fn window_handles() -> Vec<HWND> {
+/// Every top-level window, topmost first.
+pub(crate) fn window_handles() -> Vec<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
         // SAFETY: as in `monitor_handles`.
         unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
@@ -272,7 +273,7 @@ fn describe_window(hwnd: HWND) -> WindowInfo {
 /// The window's rectangle. For a window on screen this is what the user
 /// sees, without the invisible resize border the system adds around it. A
 /// minimized window is reported as the system gives it.
-fn window_bounds(hwnd: HWND, minimized: bool) -> Rect {
+pub(crate) fn window_bounds(hwnd: HWND, minimized: bool) -> Rect {
     let mut rect = RECT::default();
     // SAFETY: `rect` is valid for the calls and has the size passed.
     unsafe {
@@ -302,7 +303,7 @@ pub(crate) fn window_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
 }
 
-fn window_class(hwnd: HWND) -> String {
+pub(crate) fn window_class(hwnd: HWND) -> String {
     let mut buffer = [0u16; 256];
     // SAFETY: as above.
     let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
@@ -326,7 +327,7 @@ fn app_window(hwnd: HWND) -> Option<HWND> {
 
 /// Full path of the executable that owns the window. `None` when the
 /// process cannot be asked, such as one that runs elevated.
-fn process_path(hwnd: HWND) -> Option<String> {
+pub(crate) fn process_path(hwnd: HWND) -> Option<String> {
     let mut process_id = 0u32;
     // SAFETY: the out pointer refers to a local.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut process_id)) };
@@ -395,7 +396,7 @@ fn wide_to_string(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..length])
 }
 
-fn rect_of(rect: RECT) -> Rect {
+pub(crate) fn rect_of(rect: RECT) -> Rect {
     Rect::new(
         rect.left,
         rect.top,
