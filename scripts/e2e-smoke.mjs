@@ -392,10 +392,36 @@ async function run() {
   await click(button("Show"));
   await find(`${tab}[.//*[${text("Live")}]]`);
 
-  log("the overlay is removed after confirmation");
-  await click(button("Remove"));
-  await click(`//*[@role='dialog']${button("Remove")}`);
-  await find(`//*[${text("No overlays yet")}]`);
+  const removeOverlay = async () => {
+    await click(button("Remove"));
+    await click(`//*[@role='dialog']${button("Remove")}`);
+    await find(`//*[${text("No overlays yet")}]`);
+  };
+
+  log("the overlay is saved in a layout, and removed after confirmation");
+  await click(navLink("Saved layouts"));
+  await find(heading("Saved layouts"));
+  await click(button("Save current layout"));
+  const name = await find("//*[@role='dialog']//input");
+  await inSession("POST", `/element/${name}/value`, { text: "E2E layout" });
+  await click(`//*[@role='dialog']${button("Save")}`);
+  const layout = "//ul[@aria-label='Saved layouts']/li";
+  await find(`${layout}//*[${text("E2E layout")}]`);
+  await click(navLink("Overlays"));
+  await removeOverlay();
+
+  log("restoring the layout finds the monitor again and brings the overlay back live");
+  await click(navLink("Saved layouts"));
+  await click(`${layout}//button[@aria-label='Restore E2E layout']`);
+  await find("//*[starts-with(normalize-space(), 'Restored \"E2E layout\"')]");
+  await windowShot("4-layouts");
+  await click(navLink("Overlays"));
+  await find(`${tab}[.//*[${text("Live")}]]`);
+  await removeOverlay();
+  await click(navLink("Saved layouts"));
+  await click(`${layout}//button[@aria-label='Delete E2E layout']`);
+  await click(`//*[@role='dialog']${button("Delete")}`);
+  await find(`//*[${text("No saved layouts")}]`);
 
   log("a setting is saved by the native side and survives a reload");
   await click(navLink("Settings"));
@@ -413,7 +439,7 @@ async function run() {
   // Put it back, so a second run on the same machine starts the same way.
   await click(startup);
   await waitFor("the switch to change back", async () => (await checked()) === before);
-  await windowShot("4-settings");
+  await windowShot("5-settings");
 }
 
 /** Starts the app with its webview open to the driver and waits until the webview is there. */

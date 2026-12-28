@@ -5,9 +5,13 @@ import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router";
 import { AppProviders } from "@/app/AppProviders";
 import { AppRoutes } from "@/app/AppRoutes";
-import { type FakeBackend, type FakeBackendOptions, installFakeBackend } from "@/dev/fakeBackend";
-import type { AppInfo, OverlayInfo } from "@/ipc/commands";
-import type { Layout } from "@/ipc/models";
+import {
+  type FakeBackend,
+  type FakeBackendOptions,
+  type FakeLayout,
+  installFakeBackend,
+} from "@/dev/fakeBackend";
+import type { AppInfo, LayoutInfo, OverlayInfo } from "@/ipc/commands";
 
 export const APP_INFO: AppInfo = {
   version: "0.1.0",
@@ -74,7 +78,8 @@ export function makeOverlayInfo(
         target,
         label: target.kind === "window" ? "Browser" : "Display 2",
         appName: target.kind === "window" ? "Browser" : "",
-        stableKey: "",
+        stableKey: target.kind === "window" ? "browser" : `display-${target.id}`,
+        ambiguous: false,
       },
       crop: null,
       frame: { x: 48, y: 48, width: 480, height: 270 },
@@ -106,12 +111,30 @@ export function makeOverlayInfo(
   };
 }
 
-export function makeLayout(patch: Partial<Layout> = {}): Layout {
+export function makeLayout(patch: Partial<LayoutInfo> = {}): LayoutInfo {
   return {
-    id: "layout-1",
+    id: 1,
     name: "Coding",
     overlayCount: 2,
-    updatedAt: "2026-12-20T09:30:00Z",
+    createdAt: 1_797_758_200,
+    updatedAt: 1_797_758_200,
+    lastUsedAt: 1_797_758_200,
     ...patch,
+  };
+}
+
+/** A saved layout for the stand-in, holding these overlays as they are. */
+export function makeSavedLayout(
+  patch: Partial<LayoutInfo>,
+  overlays: OverlayInfo[] = [makeOverlayInfo()],
+): FakeLayout {
+  const info = makeLayout({ ...patch, overlayCount: overlays.length });
+  return {
+    info,
+    items: overlays.map(({ config }, index) => ({
+      id: info.id * 100 + index,
+      config,
+      shortcut: null,
+    })),
   };
 }

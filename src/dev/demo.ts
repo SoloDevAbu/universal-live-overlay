@@ -7,7 +7,6 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { AppInfo, PermissionState, StorageStatus } from "@/ipc/commands";
-import { useLayoutsStore } from "@/stores/layouts";
 import { installFakeBackend, SAMPLE_SOURCES } from "./fakeBackend";
 
 export function loadDemoData(): void {
@@ -54,15 +53,12 @@ export function loadDemoData(): void {
         refreshRate: "fps60",
       },
     });
+    await invoke("layout_save", { name: "Coding", overlays: [1, 2] });
+    await invoke("layout_save", { name: "Trading desk", overlays: [1, 2, 3, 4] });
+    await invoke("layout_save", { name: "Design review", overlays: [3] });
     await backend.loseSource(4);
     backend.calls.length = 0;
   })().catch(() => {
     // With the permission refused there are simply no overlays.
   });
-
-  useLayoutsStore.getState().replaceAll([
-    { id: "layout-1", name: "Coding", overlayCount: 2, updatedAt: "2026-12-20T09:30:00Z" },
-    { id: "layout-2", name: "Trading desk", overlayCount: 4, updatedAt: "2026-12-12T16:05:00Z" },
-    { id: "layout-3", name: "Design review", overlayCount: 1, updatedAt: "2026-11-28T11:45:00Z" },
-  ]);
 }

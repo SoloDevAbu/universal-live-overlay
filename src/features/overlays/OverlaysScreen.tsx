@@ -1,6 +1,6 @@
 import { Copy, Eye, EyeOff, Layers, Play, Snowflake, Trash2, TriangleAlert } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   Button,
@@ -15,6 +15,7 @@ import {
 } from "@/components/ui";
 import type { OverlayId, OverlayInfo, OverlayPatch } from "@/ipc/commands";
 import { cn } from "@/lib/cn";
+import { describeError, errorCode } from "@/lib/errors";
 import { latestOnly } from "@/lib/latestOnly";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
@@ -24,12 +25,14 @@ import {
   lostReasonText,
   OverlayStateBadge,
   REFRESH_RATE_OPTIONS,
+  reconnectsItself,
   SOURCE_KIND_ICONS,
   SOURCE_KIND_LABELS,
   sourceKindOf,
   sourceText,
   WINDOWS_EXCLUSION_NOTE,
 } from "./presentation";
+import { ReconnectDialog } from "./ReconnectDialog";
 
 const MIN_OPACITY = 10;
 
@@ -133,6 +136,7 @@ interface OverlayDetailsProps {
 
 function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
   const update = useOverlaysStore((store) => store.update);
+  const reconnectTo = useOverlaysStore((store) => store.reconnect);
   const duplicate = useOverlaysStore((store) => store.duplicate);
   const remove = useOverlaysStore((store) => store.remove);
   const capabilities = useCaptureStore((store) => store.status?.capabilities);
@@ -145,6 +149,7 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
   // answers, which trail behind by a few steps.
   const [draggedOpacity, setDraggedOpacity] = useState<number>();
   const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const [choosingSource, setChoosingSource] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const sourceLost = overlay.state === "sourceLost";
@@ -181,11 +186,25 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
     if (!(await update(overlay.id, { name: trimmed }))) setName(config.name);
   }
 
+  const stopChoosing = useCallback(() => setChoosingSource(false), []);
+
   async function reconnect() {
     setBusy(true);
-    const worked = await update(overlay.id, { target: config.source.target });
+    try {
+      await reconnectTo(overlay.id);
+      showToast({ tone: "success", title: "Reconnected" });
+    } catch (error) {
+      // Not there, or not certain which one it is: that is for the user to say.
+      if (errorCode(error) === "sourceUnavailable") setChoosingSource(true);
+      else {
+        showToast({
+          tone: "error",
+          title: "The overlay could not be reconnected",
+          description: describeError(error),
+        });
+      }
+    }
     setBusy(false);
-    if (worked) showToast({ tone: "success", title: "Reconnected" });
   }
 
   return (
@@ -199,8 +218,13 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
           <div className="min-w-0 flex-1">
             <p className="font-medium">The source is no longer available</p>
             <p className="text-muted text-xs">
-              {lostReasonText(overlay)} The overlay keeps its last picture. Try again when the
-              source is back, or remove the overlay and capture something else.
+              {lostReasonText(overlay)}{" "}
+              {overlay.lostReason === "notRestored"
+                ? "The overlay stays off the screen until then."
+                : "The overlay keeps its last picture."}{" "}
+              {reconnectsItself(overlay)
+                ? "It reconnects by itself once its source is back, or choose one now."
+                : "Reconnect it when the source is back."}
             </p>
           </div>
           <Button size="sm" disabled={busy} onClick={() => void reconnect()}>
@@ -225,7 +249,10 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
       </p>
 
       <div className="mt-4 flex flex-wrap gap-2">
-        <Button disabled={sourceLost || hidden} onClick={() => change({ frozen: !overlay.frozen })}>
+        <Button
+          disabled={(sourceLost && !overlay.frozen) || hidden}
+          onClick={() => change({ frozen: !overlay.frozen })}
+        >
           {overlay.frozen ? <Play aria-hidden="true" /> : <Snowflake aria-hidden="true" />}
           {overlay.frozen ? "Resume" : "Freeze"}
         </Button>
@@ -347,6 +374,7 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
         ) : null}
       </ul>
 
+      {choosingSource ? <ReconnectDialog overlay={overlay} onClose={stopChoosing} /> : null}
       <ConfirmDialog
         open={confirmingRemove}
         onOpenChange={setConfirmingRemove}

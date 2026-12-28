@@ -1,6 +1,7 @@
 import { ArrowRight, Layers, LayoutGrid } from "lucide-react";
 import { Link } from "react-router";
 import { Button, EmptyState, List, ListItem, PageHeader, Section } from "@/components/ui";
+import { useRestoreLayout } from "@/features/layouts/useRestoreLayout";
 import {
   OverlayStateBadge,
   SOURCE_KIND_ICONS,
@@ -9,9 +10,8 @@ import {
   sourceKindOf,
 } from "@/features/overlays/presentation";
 import { formatDate, overlayCountText } from "@/lib/format";
-import { useLayoutsStore } from "@/stores/layouts";
+import { byLastUse, useLayoutsStore } from "@/stores/layouts";
 import { useOverlayList } from "@/stores/overlays";
-import { showToast } from "@/stores/toasts";
 
 const QUICK_CAPTURES: ReadonlyArray<{ kind: SourceKind; title: string; description: string }> = [
   { kind: "window", title: "Window", description: "Mirror an app window, or part of it." },
@@ -25,6 +25,7 @@ const VISIBLE_OVERLAYS = 5;
 export function HomeScreen() {
   const overlays = useOverlayList();
   const layouts = useLayoutsStore((store) => store.layouts);
+  const { restore, dialog } = useRestoreLayout();
 
   return (
     <>
@@ -119,28 +120,30 @@ export function HomeScreen() {
           />
         ) : (
           <List label="Recent layouts">
-            {layouts.slice(0, RECENT_LAYOUTS).map((layout) => (
-              <ListItem
-                key={layout.id}
-                leading={<LayoutGrid className="size-4" aria-hidden="true" />}
-                title={layout.name}
-                description={`${overlayCountText(layout.overlayCount)} · Saved ${formatDate(layout.updatedAt)}`}
-                actions={
-                  <Button
-                    size="sm"
-                    aria-label={`Restore ${layout.name}`}
-                    onClick={() =>
-                      showToast({ tone: "success", title: `Restored "${layout.name}"` })
-                    }
-                  >
-                    Restore
-                  </Button>
-                }
-              />
-            ))}
+            {byLastUse(layouts)
+              .slice(0, RECENT_LAYOUTS)
+              .map((layout) => (
+                <ListItem
+                  key={layout.id}
+                  leading={<LayoutGrid className="size-4" aria-hidden="true" />}
+                  title={layout.name}
+                  description={`${overlayCountText(layout.overlayCount)} · Saved ${formatDate(layout.updatedAt)}`}
+                  actions={
+                    <Button
+                      size="sm"
+                      aria-label={`Restore ${layout.name}`}
+                      disabled={layout.overlayCount === 0}
+                      onClick={() => restore(layout)}
+                    >
+                      Restore
+                    </Button>
+                  }
+                />
+              ))}
           </List>
         )}
       </Section>
+      {dialog}
     </>
   );
 }

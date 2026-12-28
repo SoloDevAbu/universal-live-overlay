@@ -232,7 +232,7 @@ export function SettingsScreen() {
           {toggleRow(
             "restoreLastLayout",
             "Restore the last layout",
-            "Reopens the overlays you had when the app was closed.",
+            "Opens the saved layout you used last when the app starts.",
           )}
           {toggleRow(
             "closeToTray",
