@@ -1456,16 +1456,22 @@ impl Runtime {
         let old = state.spec;
         let excluded = self.excluded(spec);
         let state = self.surfaces.get_mut(&key).ok_or_else(released)?;
-        let window = &state.native.window;
-        let mut wants_frame = false;
-
-        // Each field is recorded as soon as the window has it, so that after
-        // a failure the next description is compared with what is really there.
         // The engine answers every report of a move with the reported frame.
         // By then the user may have put the overlay elsewhere or hold it
         // again: an answer moves nothing.
         let answer = state.reported.answers(spec.frame);
         let moved = spec.frame != old.frame && !answer;
+        if moved {
+            // The description wins over a press that goes through to the
+            // source: seen from the new place, the pointer would jump.
+            self.interrupt(key);
+        }
+        let state = self.surfaces.get_mut(&key).ok_or_else(released)?;
+        let window = &state.native.window;
+        let mut wants_frame = false;
+
+        // Each field is recorded as soon as the window has it, so that after
+        // a failure the next description is compared with what is really there.
         if moved {
             // A frame from elsewhere; what is still on its way answers
             // reports that no longer count.
@@ -1609,11 +1615,6 @@ impl Runtime {
             show_forwarding_cursor(spec.input_refused);
         }
         let overlay = state.overlay;
-        if moved {
-            // The description wins over a press that goes through to the
-            // source too: seen from the new place, the pointer would jump.
-            self.interrupt(key);
-        }
         if !forwards {
             self.interrupt(key);
             if old.interactive && !spec.interactive {

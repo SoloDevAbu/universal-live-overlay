@@ -188,6 +188,10 @@ struct Hands {
     dragging: Option<Dragging>,
     /// The control the button went down on.
     pressed: Option<OverlayControl>,
+    /// A press that went through to the source was ended for the user, who
+    /// still holds the button. AppKit goes on telling of that pointer
+    /// wherever it is, and it is nobody's until the button comes up.
+    cut_short: bool,
     hover: bool,
     /// What the source knows of the pointer.
     interaction: Interaction,
@@ -415,10 +419,6 @@ impl OverlayView {
                 });
             }
         }
-        if unreachable {
-            hands.hover = false;
-            hands.hot = None;
-        }
         if let Some(placed) = placed {
             // So does a press that goes through to the source: seen from the
             // new place, the pointer would jump there.
@@ -432,6 +432,12 @@ impl OverlayView {
             if before.forwards_input() {
                 withdraw(hands);
             }
+        }
+        if unreachable {
+            // Not even the release will be told of.
+            hands.cut_short = false;
+            hands.hover = false;
+            hands.hot = None;
         }
         if before.interactive
             && !manner.interactive
@@ -605,6 +611,7 @@ impl OverlayView {
         }
         match action {
             PointerAction::Down { button, clicks } => {
+                hands.cut_short = false;
                 if !forward_press(hands, at, keys, button, clicks) && button == PointerButton::Left
                 {
                     self.down(hands, at);
@@ -616,21 +623,25 @@ impl OverlayView {
                 }
             }
             PointerAction::Up { button } => {
-                if !forward_release(hands, at, keys, button) && button == PointerButton::Left {
-                    self.up(hands, at);
-                }
-                if !hands.interaction.is_holding() && hands.dragging.is_none() {
-                    // Nothing says that the pointer left while it was held.
-                    hands.hover = hands.placed.contains(at);
-                    if !hands.hover {
-                        hands.hot = None;
-                        pointer_left(hands);
+                let forwarded = forward_release(hands, at, keys, button);
+                let cut_short = std::mem::take(&mut hands.cut_short);
+                if forwarded || cut_short {
+                    if !hands.interaction.is_holding() {
+                        // Nothing says that the pointer left while it was held.
+                        hands.hover = hands.placed.contains(at);
+                        if !hands.hover {
+                            hands.hot = None;
+                            pointer_left(hands);
+                        }
+                        self.show_controls(hands);
                     }
-                    self.show_controls(hands);
+                } else if button == PointerButton::Left {
+                    self.up(hands, at);
                 }
             }
             PointerAction::Scroll { x, y } => forward_scroll(hands, at, keys, x, y),
             PointerAction::Leave => {
+                hands.cut_short = false;
                 pointer_left(hands);
                 hands.hover = false;
                 hands.hot = None;
@@ -678,17 +689,13 @@ impl OverlayView {
     }
 
     fn moved(&self, hands: &mut Hands, at: Point, keys: DragKeys) {
-        if hands.pressed.is_some() {
-            hands.hover = true;
+        if hands.cut_short {
+            // Wherever this is, it belongs to a press that is over.
+            self.show_controls(hands);
             return;
         }
-        // The system goes on telling of a pointer whose button went down here,
-        // wherever it is, also when the press was ended for the user.
-        hands.hover = hands.dragging.is_some() || hands.placed.contains(at);
-        if !hands.hover {
-            hands.hot = None;
-            pointer_left(hands);
-            self.show_controls(hands);
+        hands.hover = true;
+        if hands.pressed.is_some() {
             return;
         }
         if hands.dragging.is_none() {
@@ -1042,6 +1049,11 @@ fn withdraw(hands: &Hands) {
 /// it arrive.
 fn let_go(hands: &mut Hands) {
     hands.on_source = false;
+    if hands.interaction.is_holding() {
+        hands.cut_short = true;
+        hands.hover = false;
+        hands.hot = None;
+    }
     let inputs = hands.interaction.interrupted();
     if let Some(target) = hands.given_to {
         forward_to(hands, target, inputs);
