@@ -60,6 +60,11 @@ export class PreviewController {
     void this.work();
   }
 
+  /** Whether this overlay is the preview, as far as this side has decided. */
+  shows(id: OverlayId): boolean {
+    return this.shown?.id === id;
+  }
+
   private async work(): Promise<void> {
     if (this.working) return;
     this.working = true;
@@ -84,9 +89,7 @@ export class PreviewController {
       } catch {
         // Already gone is fine.
       }
-      // Only now: until the engine has closed it, the overlay is still in the
-      // list and must still be known as the preview, or it would show up
-      // among the user's overlays for a moment.
+      // Only now: until the engine has closed it, the overlay still exists.
       this.hooks.onOverlay(undefined);
       return true;
     }
@@ -99,6 +102,8 @@ export class PreviewController {
           ...(wanted.crop ? { crop: wanted.crop } : {}),
           frame: wanted.frame,
           name: PREVIEW_NAME,
+          // Not one of the user's overlays: never listed, saved or counted.
+          preview: true,
           opacityPercent: 100,
           // Clicks and scrolling reach the screen underneath, and the
           // preview never takes focus away from it.

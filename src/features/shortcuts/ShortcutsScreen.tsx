@@ -11,9 +11,12 @@ import {
   Section,
   ShortcutKeys,
 } from "@/components/ui";
+import { ProLink } from "@/features/license/ProLink";
 import { isCommandError } from "@/ipc/commands";
+import { useIncludes } from "@/stores/license";
 import { useOverlayList } from "@/stores/overlays";
 import {
+  defaultBindings,
   EMERGENCY_ACTION_ID,
   GLOBAL_ACTIONS,
   overlayActionId,
@@ -33,8 +36,10 @@ export function ShortcutsScreen() {
   const statuses = useShortcutsStore((store) => store.statuses);
   const follow = useShortcutsStore((store) => store.follow);
   const assign = useShortcutsStore((store) => store.assign);
+  const reset = useShortcutsStore((store) => store.reset);
   const resetAll = useShortcutsStore((store) => store.resetAll);
   const overlays = useOverlayList();
+  const ownShortcuts = useIncludes("customShortcuts");
   const [editing, setEditing] = useState<ShortcutAction>();
   const [confirmingReset, setConfirmingReset] = useState(false);
 
@@ -49,6 +54,7 @@ export function ShortcutsScreen() {
 
   function renderRow(action: ShortcutAction) {
     const shortcut = bindings[action.id] ?? null;
+    const defaultShortcut = defaultBindings()[action.id] ?? null;
     const isEmergency = action.id === EMERGENCY_ACTION_ID;
     // The system refused the keys, usually because another program has them.
     const unavailable = shortcut !== null && statuses[action.id] === "unavailable";
@@ -76,14 +82,39 @@ export function ShortcutsScreen() {
             ) : (
               <span className="text-muted text-xs">Not set</span>
             )}
-            <Button
-              size="sm"
-              className="ml-2"
-              aria-label={`Change shortcut for ${action.label}`}
-              onClick={() => setEditing(action)}
-            >
-              Change
-            </Button>
+            <span className="ml-2">
+              {/* The way out of click-through is never part of Pro. */}
+              {ownShortcuts || isEmergency ? (
+                <Button
+                  size="sm"
+                  aria-label={`Change shortcut for ${action.label}`}
+                  onClick={() => setEditing(action)}
+                >
+                  Change
+                </Button>
+              ) : (
+                <span className="flex items-center gap-2">
+                  {defaultShortcut && shortcut !== defaultShortcut ? (
+                    <Button
+                      size="sm"
+                      aria-label={`Reset shortcut for ${action.label}`}
+                      onClick={() => {
+                        reset(action.id).catch((error: unknown) => {
+                          showToast({
+                            tone: "error",
+                            title: "Shortcut not reset",
+                            description: failureMessage(error),
+                          });
+                        });
+                      }}
+                    >
+                      Reset
+                    </Button>
+                  ) : null}
+                  <ProLink label={`Your own shortcut for ${action.label}`} />
+                </span>
+              )}
+            </span>
             {/* The emergency shortcut can be changed but never removed. */}
             {isEmergency ? (
               <span className="w-8" />

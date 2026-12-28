@@ -6,12 +6,15 @@
  */
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import type { Feature } from "@/ipc/bindings/Feature";
 import type { ShortcutInfo } from "@/ipc/bindings/ShortcutInfo";
+import type { Tier } from "@/ipc/bindings/Tier";
 import type {
   AppInfo,
   CaptureStatus,
   CommandError,
   CreateOverlay,
+  LicenseStatus,
   OverlayInfo,
   OverlayPatch,
   PermissionState,
@@ -79,6 +82,10 @@ export interface FakeBackendOptions {
   permissionAfterRequest?: PermissionState;
   storage?: StorageStatus;
   overlays?: OverlayInfo[];
+  /** Pro unless told otherwise. */
+  tier?: Tier;
+  /** Other parts of the license answer, such as a free version with other limits. */
+  license?: Partial<LicenseStatus>;
 }
 
 export interface FakeBackend {
@@ -98,6 +105,33 @@ export interface FakeBackend {
   loseSource: (overlayId: number) => Promise<void>;
   /** Where the main window's content area is, in desktop pixels. */
   window: { x: number; y: number; scale: number };
+}
+
+/** The one license key the stand-in accepts. */
+export const SAMPLE_LICENSE_KEY = "ULO1-SAMPLE00-KEY00000";
+
+const ALL_FEATURES: Feature[] = [
+  "monitorCapture",
+  "savedLayouts",
+  "layoutRestore",
+  "customization",
+  "magnification",
+  "customShortcuts",
+  "performanceControls",
+  "snapping",
+  "interactiveMode",
+];
+
+/** What `ulo_core::plan` answers for each tier. */
+export function licenseStatus(tier: Tier): LicenseStatus {
+  const pro = tier === "pro";
+  return {
+    tier,
+    capabilities: { maxOverlays: pro ? null : 1, features: pro ? ALL_FEATURES : [] },
+    license: pro ? { number: "0123-4567-89AB-CDEF", devices: 2, issuedAt: 1_798_000_000 } : null,
+    storedKeyRejected: false,
+    devicesPerLicense: 2,
+  };
 }
 
 /** The built-in shortcuts, as `ulo_core::shortcuts` defines them. */
@@ -136,6 +170,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
   let overlays = options.overlays ?? [];
   let nextId = overlays.reduce((max, overlay) => Math.max(max, overlay.id), 0) + 1;
   let privacyMode = false;
+  let license: LicenseStatus = { ...licenseStatus(options.tier ?? "pro"), ...options.license };
   const failures = new Map<string, CommandError[]>();
   let shortcuts: Record<string, string | null> = { ...SHORTCUT_DEFAULTS };
   const holds = new Map<string, Promise<void>>();
@@ -189,7 +224,21 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     return { ...next, state: stateOf(next) };
   }
 
+  function requireFeature(feature: Feature, message: string) {
+    if (!license.capabilities.features.includes(feature)) fail("needsPro", message);
+  }
+
   function create(request: CreateOverlay): OverlayInfo {
+    const { maxOverlays } = license.capabilities;
+    if (!request.preview) {
+      const count = overlays.filter((overlay) => !overlay.preview).length;
+      if (maxOverlays !== null && count >= maxOverlays) {
+        fail("needsPro", "The free version has one overlay at a time. Pro has no limit.");
+      }
+      if (request.target.kind === "monitor" && !request.crop) {
+        requireFeature("monitorCapture", "Showing a whole monitor is part of Pro.");
+      }
+    }
     if (permission === "denied") {
       fail("permissionDenied", "The app is not allowed to capture the screen.");
     }
@@ -231,6 +280,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       sourceSize: source.size,
       lostReason: null,
       hiddenByPrivacyMode: false,
+      preview: request.preview ?? false,
     };
     const created = settled(overlay);
     overlays = [...overlays, created];
@@ -339,11 +389,25 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           await changed();
         }
         return privacyMode;
+      case "license_status":
+        return license;
+      case "license_activate":
+        if (String(args.key).trim() !== SAMPLE_LICENSE_KEY) {
+          fail("licenseInvalid", "This license key is not valid. Check that you copied all of it.");
+        }
+        license = licenseStatus("pro");
+        return license;
+      case "license_remove":
+        license = licenseStatus("free");
+        return license;
       case "shortcuts_list":
         return shortcutList();
       case "shortcut_set": {
         const action = String(args.action);
         const accelerator = (args.accelerator as string | null) ?? null;
+        if (action !== "emergency" && accelerator !== null) {
+          requireFeature("customShortcuts", "Choosing your own shortcuts is part of Pro.");
+        }
         const holder = Object.keys(shortcuts).find(
           (other) => other !== action && accelerator !== null && shortcuts[other] === accelerator,
         );
@@ -363,12 +427,14 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       case "shortcuts_set_recording":
         return undefined;
       case "overlays_emergency_recover":
-        overlays = overlays.map((overlay) => {
-          return settled({
-            ...overlay,
-            config: { ...overlay.config, clickThrough: false, visible: false },
+        overlays = overlays
+          .filter((overlay) => !overlay.preview)
+          .map((overlay) => {
+            return settled({
+              ...overlay,
+              config: { ...overlay.config, clickThrough: false, visible: false },
+            });
           });
-        });
         await changed();
         return undefined;
       // The window calls the capture preview makes to find its place on screen.

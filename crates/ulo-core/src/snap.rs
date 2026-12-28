@@ -9,7 +9,7 @@ use crate::geometry::Rect;
 
 /// Snap distance in logical units. Backends multiply it by the scale of the
 /// monitor the pointer is on.
-pub const SNAP_DISTANCE: u32 = 12;
+pub const SNAP_DISTANCE: u8 = 12;
 
 /// What an overlay can snap to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

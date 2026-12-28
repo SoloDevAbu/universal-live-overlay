@@ -170,6 +170,7 @@ mod macos {
         adaptive_refresh: true,
         resolution_scale_percent: 100,
         exclude_overlays_from_capture: false,
+        snap_distance: Some(12),
     };
 
     /// An engine on the macOS backend, with the backend's events at hand.

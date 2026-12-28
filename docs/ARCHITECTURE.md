@@ -9,6 +9,7 @@ Tauri app shell (src-tauri/)           thin adapters, tray, shortcuts
    │
    ├── ulo-core                        platform-independent logic and IPC types
    ├── ulo-storage                     SQLite, migrations
+   ├── ulo-license                     checks license keys, offline
    ├── ulo-platform-windows            WGC + Direct3D 11 + Win32   (cfg windows)
    └── ulo-platform-macos              ScreenCaptureKit + Metal    (cfg macos)
 ```
@@ -41,7 +42,8 @@ costs one swap chain rather than a browser process.
   frontend to match on. `message` is for people and never contains window titles or screen content.
 - Commands: `app_info`; `storage_status`, `storage_acknowledge_recovery`; `settings_get`,
   `settings_update`, `settings_reset`; `capture_status`, `capture_request_permission`,
-  `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`.
+  `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`;
+  `license_status`, `license_activate`, `license_remove`.
 - Events: `overlays:changed` carries every overlay after any of them changed.
 
 ## Frontend
@@ -93,6 +95,36 @@ src/
   `ipc/models.ts` now only holds the draft of a saved layout, which Phase 8 replaces.
 - **Focus.** After navigation, focus moves to the screen's heading. A dialog returns focus to
   the control that opened it. `Ctrl` / `Cmd` + `1` to `6` opens the screens.
+
+- **Free and Pro.** `stores/license.ts` holds what the native side answered; until then
+  everything counts as included, so a paying user sees no lock flash by. Components ask
+  `useIncludes(feature)` and use `features/license`: `ProSettingRow` for a setting (with a way
+  back to its default), `ProScreen` around a whole screen, `ProNotice` and `ProLink` elsewhere.
+  They only explain; the native side is what refuses.
+
+## Free, Pro and license keys (Phase 9)
+
+- **One table.** `ulo_core::plan` says what each tier includes (`Tier::capabilities`) and has
+  the rules that read it (`check_overlay_count`, `check_overlay`, `check_settings`,
+  `check_shortcut`, `require`). Nothing else decides it. The license screen lists what the
+  table answers, so moving a feature between tiers is a change of one line.
+- **Rules only refuse switching something on.** What an overlay or a setting already has stays,
+  and the way back to the default is always open. So hiding, closing, ending click-through and
+  emergency recovery can never be refused, and taking a license off a device breaks nothing.
+- **Where it is enforced.** The engine checks overlays (`Engine::set_plan`), so every way to
+  create or change one is covered: commands, tray, shortcuts, a restored layout. The commands
+  check settings and shortcuts. Features the engine does not know of ask
+  `Licensing::require(Feature::...)`. A refusal is the error code `needsPro` with a sentence
+  for the user.
+- **The capture preview does not count.** It is created with `preview: true`; there is one at a
+  time, it may show any source, and every list of the user's overlays leaves it out. Shortcuts
+  do not touch it, except that an emergency closes it.
+- **Snapping** is on by default and simply has no effect without Pro: the engine passes the
+  snap distance to a drag only when the setting is on and the tier has it.
+- **Keys** are signed with Ed25519 and checked by `ulo-license` with public keys built into the
+  app (`trusted-keys.txt`). Nothing goes online. The database stores the text of the key and it
+  is checked at every start, so editing the database unlocks nothing. The format, the tool that
+  makes keys and what the owner has to do are in [LICENSING.md](LICENSING.md).
 
 ## Storage
 

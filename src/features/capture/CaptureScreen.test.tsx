@@ -1,6 +1,8 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SAMPLE_SOURCES } from "@/dev/fakeBackend";
+import { emergencyRecover } from "@/ipc/commands";
+import { useOverlaysStore } from "@/stores/overlays";
 import { mockBackend, renderApp } from "@/test/render";
 import { fitCrop } from "./CaptureScreen";
 import { PREVIEW_NAME } from "./previewController";
@@ -293,6 +295,7 @@ describe("Capture selector: live preview", () => {
         // 1280 × 800 fitted into the 480 × 270 inside the box's padding, centred, at the window's place.
         frame: { x: 200 + 400 + 32, y: 100 + 100 + 8, width: 432, height: 270 },
         name: PREVIEW_NAME,
+        preview: true,
         opacityPercent: 100,
         clickThrough: true,
         alwaysOnTop: true,
@@ -403,6 +406,25 @@ describe("Capture selector: live preview", () => {
     await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(false));
     await emit("tauri://focus", null);
     await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(true));
+  });
+
+  it("stays away after an emergency until a source is chosen again", async () => {
+    const backend = mockBackend();
+    layOutPreviewBox();
+    const { user } = renderApp("/capture");
+    await user.click(await screen.findByRole("radio", { name: /Terminal/ }));
+    await screen.findByText(/Live preview of/);
+    await waitFor(() => expect(useOverlaysStore.getState().overlays).toHaveLength(1));
+
+    await emergencyRecover();
+
+    expect(await screen.findByText("Select a source to preview it.")).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(backend.overlays()).toEqual([]);
+    expect(backend.callsOf("overlay_create")).toHaveLength(1);
+
+    await user.click(screen.getByRole("radio", { name: /Terminal/ }));
+    expect(await screen.findByText(/Live preview of/)).toBeInTheDocument();
   });
 
   it("follows the main window when it moves", async () => {

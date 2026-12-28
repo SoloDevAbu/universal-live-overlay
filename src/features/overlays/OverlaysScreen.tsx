@@ -1,6 +1,6 @@
 import { Copy, Eye, EyeOff, Layers, Play, Snowflake, Trash2, TriangleAlert } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   Button,
@@ -9,17 +9,20 @@ import {
   PageHeader,
   Select,
   SettingRow,
-  Slider,
   Switch,
   TextField,
 } from "@/components/ui";
+import { ProSettingRow } from "@/features/license/ProSettingRow";
 import type { OverlayId, OverlayInfo, OverlayPatch } from "@/ipc/commands";
 import { cn } from "@/lib/cn";
-import { latestOnly } from "@/lib/latestOnly";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
 import { OVERLAY_NAME_MAX_LENGTH, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
+import { DetailRows } from "./DetailRows";
+import { LiveSlider } from "./LiveSlider";
+import { LookSettings } from "./LookSettings";
+import { PrivacyMode } from "./PrivacyMode";
 import {
   lostReasonText,
   OverlayStateBadge,
@@ -86,6 +89,7 @@ export function OverlaysScreen() {
         description="Change how each overlay looks and behaves."
         actions={newCapture}
       />
+      <PrivacyMode />
       <Tabs.Root
         orientation="vertical"
         value={String(selected.id)}
@@ -141,26 +145,15 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
   );
   const { config } = overlay;
   const [name, setName] = useState(config.name);
-  // While the slider is held, it shows where the hand is and not the engine's
-  // answers, which trail behind by a few steps.
-  const [draggedOpacity, setDraggedOpacity] = useState<number>();
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const sourceLost = overlay.state === "sourceLost";
   const hidden = !config.visible;
   const nameError = name.trim() === "" ? "Enter a name." : undefined;
-  const opacity = draggedOpacity ?? config.opacityPercent;
   const kind = sourceKindOf(config);
 
   const change = (patch: OverlayPatch) => void update(overlay.id, patch);
-  // One opacity request at a time while the slider is dragged, so the engine
-  // cannot apply an earlier step after the last one.
-  const overlayId = overlay.id;
-  const sendOpacity = useMemo(
-    () => latestOnly((opacityPercent: number) => update(overlayId, { opacityPercent })),
-    [update, overlayId],
-  );
 
   // A name changed somewhere else (another window, a restored layout) shows here too.
   const lastSavedName = useRef(config.name);
@@ -224,6 +217,12 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
         {SOURCE_KIND_LABELS[kind]}: <span data-selectable="">{sourceText(config)}</span>
       </p>
 
+      {overlay.hiddenByPrivacyMode ? (
+        <p role="status" className="mt-1.5 text-muted text-xs">
+          Hidden by privacy mode. It comes back when you turn privacy mode off.
+        </p>
+      ) : null}
+
       <div className="mt-4 flex flex-wrap gap-2">
         <Button disabled={sourceLost || hidden} onClick={() => change({ frozen: !overlay.frozen })}>
           {overlay.frozen ? <Play aria-hidden="true" /> : <Snowflake aria-hidden="true" />}
@@ -254,26 +253,16 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
       <ul className="mt-4 divide-y divide-border rounded-lg border border-border">
         <SettingRow label="Opacity">
           {() => (
-            <>
-              <Slider
-                label="Opacity"
-                className="w-40"
-                min={MIN_OPACITY}
-                max={100}
-                step={5}
-                value={opacity}
-                valueText={`${opacity} percent`}
-                onValueChange={(opacityPercent) => {
-                  setDraggedOpacity(opacityPercent);
-                  void sendOpacity(opacityPercent);
-                }}
-                onValueCommit={async (opacityPercent) => {
-                  await sendOpacity(opacityPercent);
-                  setDraggedOpacity(undefined);
-                }}
-              />
-              <span className="w-10 text-right text-muted text-xs tabular-nums">{opacity}%</span>
-            </>
+            <LiveSlider
+              label="Opacity"
+              min={MIN_OPACITY}
+              max={100}
+              step={5}
+              value={config.opacityPercent}
+              unit="%"
+              unitName="percent"
+              onSend={(opacityPercent) => update(overlay.id, { opacityPercent })}
+            />
           )}
         </SettingRow>
         <SettingRow label="Always on top" description="Stays above your other windows.">
@@ -345,7 +334,56 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
             )}
           </SettingRow>
         ) : null}
+        <SettingRow
+          label="Show controls on the overlay"
+          description="Buttons that appear while the pointer is on it."
+        >
+          {({ labelId, descriptionId }) => (
+            <Switch
+              aria-labelledby={labelId}
+              aria-describedby={descriptionId}
+              checked={config.showControls}
+              onCheckedChange={(showControls) => change({ showControls })}
+            />
+          )}
+        </SettingRow>
+        <ProSettingRow
+          feature="snapping"
+          label="Snap"
+          description="Lines up with screen edges and other overlays while you drag it."
+        >
+          {({ labelId, descriptionId }) => (
+            <Switch
+              aria-labelledby={labelId}
+              aria-describedby={descriptionId}
+              checked={config.snap}
+              onCheckedChange={(snap) => change({ snap })}
+            />
+          )}
+        </ProSettingRow>
       </ul>
+
+      <LookSettings overlay={overlay} />
+
+      <DetailRows title="Privacy">
+        <SettingRow
+          label="Sensitive"
+          description={
+            capabilities?.canExcludeFromCapture
+              ? "Keeps it out of recordings and shared screens, and hides it while privacy mode is on."
+              : "Hides it while privacy mode is on."
+          }
+        >
+          {({ labelId, descriptionId }) => (
+            <Switch
+              aria-labelledby={labelId}
+              aria-describedby={descriptionId}
+              checked={config.sensitive}
+              onCheckedChange={(sensitive) => change({ sensitive })}
+            />
+          )}
+        </SettingRow>
+      </DetailRows>
 
       <ConfirmDialog
         open={confirmingRemove}

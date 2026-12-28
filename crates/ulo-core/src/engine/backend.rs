@@ -91,8 +91,22 @@ pub struct SurfaceSpec {
     pub aspect_locked: bool,
     /// A move or resize by the user snaps to monitor edges and other overlays.
     pub snap: bool,
+    /// From how far it snaps, in logical units.
+    pub snap_distance: u8,
     /// Show the floating controls while the pointer is on the overlay.
     pub show_controls: bool,
+}
+
+impl SurfaceSpec {
+    /// This description with what holds for all overlays applied: the
+    /// distance they snap from, or `None` while nothing snaps.
+    pub(crate) fn with_snapping(mut self, distance: Option<u8>) -> Self {
+        match distance {
+            Some(distance) => self.snap_distance = distance,
+            None => self.snap = false,
+        }
+        self
+    }
 }
 
 /// What the running system can do. The interface uses it to hide or explain
