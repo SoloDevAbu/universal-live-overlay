@@ -9,6 +9,7 @@ minutes that still run every test that matters.
 |---|---|---|
 | `ci.yml` | Pull requests | All validation. |
 | `cache-seed.yml` | Push to `main` that changes `Cargo.lock`, a `Cargo.toml` or the toolchain | Compiles dependencies and saves the build cache. No tests, no lints. |
+| `installers.yml` | By hand, and on pull requests that change the packaging | Builds the unsigned installers and checks them on both systems. Publishes nothing. |
 | `audit.yml` | Weekly | Known-vulnerability check of Rust and npm dependencies. |
 
 ## How minutes are kept low
@@ -118,6 +119,20 @@ the Windows desktop leg, so the app is not compiled a second time, and costs abo
   artifact of the run, also when the test fails.
 - macOS has no WebDriver for its webview. Its flows are covered by the command tests in
   `src-tauri/src/ipc_tests.rs` and the engine tests on the CI Mac.
+
+## Installers
+
+`installers.yml` is a separate workflow because it needs optimized builds, which take much longer
+than the debug builds of `ci.yml` and share nothing with them. It has its own build cache.
+
+- On a pull request it runs only when the packaging changes: the Tauri configuration, the
+  installer additions in `src-tauri/windows`, the icons, or its own files. **It is not part of
+  `CI result`**, so look at it as well before merging such a pull request.
+- It has read access only. The installers are files of the run, kept for 30 days.
+- `scripts/verify-installer.ps1` works the installed release build through Windows' accessibility
+  interface, because a release build has no debugging port. `scripts/verify-installer.sh` checks the
+  disk image and the app on macOS. Both keep screenshots as files of the run.
+- How it fits into a release is in [RELEASE.md](RELEASE.md).
 
 ## Adding to CI
 

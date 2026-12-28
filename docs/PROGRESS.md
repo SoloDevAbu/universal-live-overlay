@@ -2,6 +2,42 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 13: Packaging and release readiness (done, but for the owner's test)
+
+- **Installers.** The workflow `Installers` builds the Windows installer (NSIS, for the current
+  user, no administrator rights) and the macOS disk image from optimized builds. It runs by hand
+  and on pull requests that change the packaging, keeps the installers as files of the run, and
+  can publish nothing. A test build carries its number in its version and takes a test license
+  that no real version accepts.
+- **Checked on the runners, in the installed release build.** Windows, worked through the
+  accessibility interface: silent install, no C++ runtime needed, the introduction, opening at
+  sign-in, unlocking Pro, drawing a region with the real mouse and making it an overlay, closing to
+  the tray, the single-instance guard, installing over the running app with the updater's
+  arguments, installing a new version by hand, uninstalling with and without the data. macOS: the
+  image, the architecture, the oldest system, the seal, only system libraries, start, second start, quit, replacing the app.
+- **Guards.** No installer is made while `trusted-keys.txt` holds no key, or with the key of a test
+  build (`scripts/release.mjs`, run by Tauri before bundling). The installer refuses Windows older
+  than 10 22H2 and refuses to put an older version over a newer one, whose database it could not read.
+- **A region can be drawn.** Until now it could only be typed as numbers. While drawing, the
+  preview shows the whole source half transparent, and the page under it shows what is chosen
+  (`DrawCropLayer.tsx`). The preview lets the mouse through, so no native code was needed.
+- **The yellow frame on Windows 11.** The app now asks for the right to capture without it, as
+  Windows wants, and writes a refusal to the log. Whether Windows grants it is a setting of the
+  computer (Privacy & security, Screenshot borders). Checked on the runner: refused as it is set
+  up, gone once allowed.
+- **Documents:** [RELEASE.md](RELEASE.md) for the owner, [USER_GUIDE.md](USER_GUIDE.md) for
+  customers, [DEVICE_TESTS.md](DEVICE_TESTS.md) for real computers.
+
+**Changed from the plan:** the owner signs, notarizes, makes the keys and publishes. There are no
+switched-off signing steps in the workflow; RELEASE.md says what to set.
+
+**Known limits:**
+- The disk image made on CI has no arranged window (Tauri leaves that out on CI machines). It
+  works the same.
+- An update from one version to the next needs the owner's key. What the updater does with the
+  installer on Windows is checked, the download and the signature are covered by the tests of Phase 11.
+- Nothing has run on real hardware yet. DEVICE_TESTS.md collects what every phase left open.
+
 ## Phase 12: Hardening and audits (done)
 
 **Solved**
@@ -334,8 +370,7 @@ emergency shortcut can always be changed. The one free overlay counts while hidd
   runner (`scripts/e2e-smoke.mjs`, see [CI.md](CI.md#end-to-end-test)). No Rust code changed.
 
 **Known limits:**
-- The crop is set with numbers only. Drawing it on the preview needs input on the native
-  preview window, which is click-through today.
+- The crop is set with numbers only. (Since Phase 13 it can be drawn on the preview.)
 - The preview is placed with the main window's position and scale. On a desktop with mixed
   display scales on macOS it can sit slightly off (see Phase 4M's note on mixed scales);
   Phase 13 checks it on real hardware.

@@ -6,7 +6,8 @@
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm build",
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "beforeBundleCommand": "node scripts/release.mjs check"
   },
   "app": {
     "windows": [
@@ -27,7 +28,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "dmg"],
+    "targets": ["nsis", "app", "dmg"],
+    "publisher": "SoloDevAbu",
+    "copyright": "© 2026 SoloDevAbu. All rights reserved.",
+    "category": "Productivity",
+    "shortDescription": "Turn any part of your screen into a live, floating mini-window.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -35,9 +40,18 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "windows": {
+      "allowDowngrades": false,
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    },
     "resources": ["THIRD_PARTY_NOTICES.txt"],
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "14.0",
+      "signingIdentity": "-"
     }
   },
   "plugins": {

@@ -13,7 +13,7 @@ order they are built, how, how each phase is tested, and what can run at the sam
 |---|---|
 | Test machines | Cloud machines and GitHub Actions only. The owner's Windows PC is used once, for the real-device pass in Phase 13. |
 | Repository | Public, so GitHub's standard runners are free. No open-source license is added: the code stays proprietary. |
-| Signing | Not available yet. Everything is built ready for signing; signing itself comes after Phase 13. |
+| Signing | Done by the owner when publishing, as is making the license keys. The repository builds unsigned installers and explains the steps in [RELEASE.md](RELEASE.md). |
 | Pro | Sold on the owner's website. One purchase covers 2 devices. Unlocked by a license key that is verified offline. The key's signing private key never enters this repository. |
 | Updates | The app may go online only to check for updates, and Settings has a switch to turn that off. |
 | Oldest systems | Windows 10 22H2 (x64) and macOS 14 (Apple Silicon). |
@@ -283,10 +283,9 @@ Dependency and license audit, and generation of the third-party notices file.
 
 ## Phase 13: Packaging and release readiness
 
-**Includes.** Release workflow, started by hand or by a version tag, that builds the NSIS
-installer for Windows x64 and the DMG for macOS ARM64. Install, launch and uninstall
-verification on the runners. Signing and notarization steps present but switched off until
-credentials exist. A real-device test checklist, then the test pass on the owner's Windows PC,
+**Includes.** A workflow, started by hand and never publishing, that builds the NSIS installer
+for Windows x64 and the DMG for macOS ARM64. Install, launch and uninstall verification on the
+runners. Signing and notarization are left to the owner, with a guide ([RELEASE.md](RELEASE.md)). A real-device test checklist, then the test pass on the owner's Windows PC,
 and fixes for what it finds. User-facing documentation.
 
 **Done when.** Unsigned installers pass verification and the Windows real-device pass is clean.

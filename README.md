@@ -27,6 +27,9 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 
 ## Documentation
 
+- [User guide](docs/USER_GUIDE.md)
+- [Releasing](docs/RELEASE.md): signing, keys, updates
+- [Tests on real computers](docs/DEVICE_TESTS.md)
 - [Development plan](docs/PLAN.md): every phase up to release-ready
 - [Architecture](docs/ARCHITECTURE.md)
 - [CI](docs/CI.md)

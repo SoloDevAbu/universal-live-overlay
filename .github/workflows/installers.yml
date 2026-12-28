@@ -1,0 +1,116 @@
+# Builds the installers and checks them on the systems they are for. Nothing is
+# published: the installers are kept as files of the run, and this workflow has
+# no right to write to the repository or its releases. See docs/RELEASE.md.
+#
+# Runs by hand, and on pull requests that change how the app is packaged.
+name: Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: What to build
+        type: choice
+        options:
+          # Marked as a test in its version. Takes the test license only.
+          - test
+          # The checkout as it is. Stops when it is not ready for customers.
+          - release
+        default: test
+  pull_request:
+    paths:
+      - '.github/workflows/installers.yml'
+      - 'scripts/release.mjs'
+      - 'scripts/verify-installer.*'
+      - 'budgets.json'
+      - 'src-tauri/tauri.conf.json'
+      - 'src-tauri/build.rs'
+      - 'src-tauri/icons/**'
+      - 'src-tauri/windows/**'
+
+concurrency:
+  group: installers-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  KIND: ${{ inputs.kind || 'test' }}
+
+jobs:
+  installer:
+    name: Installer (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            bundle: nsis
+          - name: macOS ARM64
+            os: macos-latest
+            bundle: dmg
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Its own cache: these are optimized builds, ci.yml has debug ones.
+          shared-key: installers
+          # The check after the build can fail; what was compiled is still good.
+          cache-on-failure: true
+      - run: pnpm install --frozen-lockfile
+      - name: Make this a test build
+        if: env.KIND == 'test'
+        run: node scripts/release.mjs test-build ${{ github.run_number }} "$RUNNER_TEMP/license"
+        shell: bash
+      - name: Build the installer
+        shell: bash
+        # No update packages: they need the owner's private key, which is not here.
+        run: >-
+          pnpm tauri build --bundles ${{ matrix.bundle }} --ci
+          --config '{"bundle":{"createUpdaterArtifacts":false}}'
+      - name: Collect the installer
+        shell: bash
+        run: |
+          mkdir -p installers
+          cp target/release/bundle/nsis/*-setup.exe target/release/bundle/dmg/*.dmg installers/ 2> /dev/null || true
+          ls -l installers
+          [ "$(ls installers/*-setup.exe installers/*.dmg 2> /dev/null | wc -l)" -eq 1 ]
+      - name: Check its size against the budget
+        shell: bash
+        run: node scripts/check-budgets.mjs installer installers/*
+      # Before the check, so that a faulty installer can be looked at. Anyone can
+      # download these files, so there must be no license key among them.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.bundle }}-${{ env.KIND }}
+          path: installers
+          retention-days: 30
+      - name: Check the installer (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $setup = (Get-Item installers/*-setup.exe).FullName
+          $key = Join-Path $env:RUNNER_TEMP 'license/test-license-key.txt'
+          if (-not (Test-Path $key)) { $key = '' }
+          ./scripts/verify-installer.ps1 -Setup $setup -Output installer-check -LicenseKeyFile $key
+      - name: Check the disk image (macOS)
+        if: runner.os == 'macOS'
+        run: scripts/verify-installer.sh installers/*.dmg installer-check
+      - name: Keep the screenshots of the check
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-check-${{ matrix.bundle }}
+          path: installer-check
+          if-no-files-found: ignore
+          retention-days: 14

@@ -579,7 +579,8 @@ stays where it is.
 - **Self-capture.** Overlay windows set `WDA_EXCLUDEFROMCAPTURE`, so an overlay of a monitor
   does not show itself. The same call is the basis of privacy mode in Phase 5.
 - **Capture border and cursor.** The yellow border is switched off where the system allows
-  (Windows 11); Windows 10 always draws it. Cursor capture is an option per session.
+  (Windows 11); Windows 10 always draws it. The app has to ask for that once
+  (`GraphicsCaptureAccess`), or Windows ignores the switch. Cursor capture is an option per session.
 - **Latency figure.** "Capture to present" is the time from the frame's system timestamp to
   `Present` returning. Time until the pixels are lit cannot be measured without real hardware.
 

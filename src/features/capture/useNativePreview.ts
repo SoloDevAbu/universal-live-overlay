@@ -6,12 +6,11 @@ import { closeOverlay, type OverlayInfo } from "@/ipc/commands";
 import { getWindowGeometry, isWindowFocused, watchWindow } from "@/ipc/window";
 import { describeError } from "@/lib/errors";
 import { useOverlaysStore } from "@/stores/overlays";
+import { PREVIEW_PADDING, pictureArea } from "./drawCrop";
 import { PreviewController, type PreviewSpec } from "./previewController";
 
 /** The engine's smallest overlay side, in desktop pixels. */
 const MIN_SIDE = 32;
-/** Space kept free inside the preview box, in CSS pixels. */
-const PADDING = 8;
 
 /**
  * A reload of the webview does not run cleanup, which would leave the preview
@@ -55,15 +54,18 @@ export function previewFrame(
   if (box.top < 0 || box.left < 0 || box.bottom > viewport.height || box.right > viewport.width) {
     return undefined;
   }
-  const room = { width: box.width - 2 * PADDING, height: box.height - 2 * PADDING };
-  const fit = Math.min(room.width / picture.width, room.height / picture.height);
+  const room = {
+    width: box.width - 2 * PREVIEW_PADDING,
+    height: box.height - 2 * PREVIEW_PADDING,
+  };
   if (!(room.width * window.scale >= MIN_SIDE && room.height * window.scale >= MIN_SIDE)) {
     return undefined;
   }
   // A long thin picture (a status bar, a ticker) would be thinner than the
   // engine's smallest overlay: its short side is kept at that minimum.
-  const width = Math.max(Math.round(picture.width * fit * window.scale), MIN_SIDE);
-  const height = Math.max(Math.round(picture.height * fit * window.scale), MIN_SIDE);
+  const area = pictureArea(box, picture);
+  const width = Math.max(Math.round(area.width * window.scale), MIN_SIDE);
+  const height = Math.max(Math.round(area.height * window.scale), MIN_SIDE);
   const centreX = box.left + box.width / 2;
   const centreY = box.top + box.height / 2;
   return {
@@ -79,7 +81,12 @@ export interface NativePreviewRequest {
   crop: Rect | null;
   /** Size of the whole source, as far as it is known. */
   sourceSize: Size;
+  /** The page under the preview shows through it, for drawing on it. */
+  seeThrough?: boolean;
 }
+
+/** While drawing: the picture can still be read, and so can the page under it. */
+const SEE_THROUGH_PERCENT = 55;
 
 export type NativePreviewState =
   | { status: "off" }
@@ -185,6 +192,7 @@ export function useNativePreview(
         crop: wanted.crop,
         frame,
         visible: focused && document.visibilityState === "visible",
+        opacityPercent: wanted.seeThrough ? SEE_THROUGH_PERCENT : 100,
       };
       controller.set(spec);
     }

@@ -27,6 +27,7 @@ export interface PreviewSpec {
   /** Where the preview goes, in desktop pixels. */
   frame: Rect;
   visible: boolean;
+  opacityPercent: number;
 }
 
 export interface PreviewHooks {
@@ -104,7 +105,7 @@ export class PreviewController {
           name: PREVIEW_NAME,
           // Not one of the user's overlays: never listed, saved or counted.
           preview: true,
-          opacityPercent: 100,
+          opacityPercent: wanted.opacityPercent,
           // Clicks and scrolling reach the screen underneath, and the
           // preview never takes focus away from it.
           clickThrough: true,
@@ -123,6 +124,9 @@ export class PreviewController {
     if (!sameRect(wanted.crop, shown.crop)) patch.crop = wanted.crop;
     if (!sameRect(wanted.frame, shown.frame)) patch.frame = wanted.frame;
     if (wanted.visible !== shown.visible) patch.visible = wanted.visible;
+    if (wanted.opacityPercent !== shown.opacityPercent) {
+      patch.opacityPercent = wanted.opacityPercent;
+    }
     if (Object.keys(patch).length === 0) return false;
 
     try {

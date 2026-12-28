@@ -8,6 +8,7 @@ const SPEC: PreviewSpec = {
   crop: null,
   frame: { x: 10, y: 20, width: 320, height: 200 },
   visible: true,
+  opacityPercent: 100,
 };
 
 function controller() {
@@ -50,10 +51,18 @@ describe("PreviewController", () => {
     await settle();
     preview.set({ ...SPEC, frame: { ...SPEC.frame, x: 50 }, visible: false });
     await settle();
+    preview.set({
+      ...SPEC,
+      frame: { ...SPEC.frame, x: 50 },
+      visible: false,
+      opacityPercent: 55,
+    });
+    await settle();
 
     expect(backend.callsOf("overlay_update").map((call) => call.patch)).toEqual([
       { frame: { ...SPEC.frame, x: 50 } },
       { visible: false },
+      { opacityPercent: 55 },
     ]);
   });
 
