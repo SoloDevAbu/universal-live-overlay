@@ -40,7 +40,7 @@ mod macos {
         PointerAction, SurfaceProbe, capture, standalone,
     };
 
-    use crate::helper::{self, HELPER_VARIABLE, Helper};
+    use crate::helper::{self, Got, HELPER_VARIABLE, Helper};
 
     /// `Err` carries the reason a test could not run on this machine.
     type Outcome = Result<(), String>;
@@ -1841,8 +1841,53 @@ mod macos {
             assert!(helper.got(mtm, 1, Duration::from_millis(500)).is_empty());
             return Err("the permission to send input is not granted".to_owned());
         }
-        let got = helper.got(mtm, 2, Duration::from_secs(5));
-        helper::probe::helper(mtm, &helper);
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0;
+        let check = |got: &[Got], expected: &[(&str, (f64, f64), i64)]| {
+            let fits = got.len() == expected.len()
+                && got.iter().zip(expected).all(|(got, (kind, at, button))| {
+                    got.kind == *kind && near(got.at, *at) && got.button == *button
+                });
+            assert!(fits, "{got:?} instead of {expected:?}");
+            // An application that is given an old event takes it for one
+            // that waited, and may not count it for a double click.
+            assert!(
+                got.iter().all(|got| (0.0..2.0).contains(&got.age)),
+                "{got:?}"
+            );
+        };
+        let patience = Duration::from_secs(5);
+        let (from, to) = ((50.0, 200.0), (90.0, 120.0));
+        let got = helper.got(mtm, 2, patience);
+        check(&got, &[("down", from, 0), ("up", from, 0)]);
+        assert!(got.iter().all(|got| got.clicks == 1));
+
+        rig.pointer(id, DOWN, at(from.0, from.1));
+        rig.pointer(id, PointerAction::Move, at(to.0, to.1));
+        let got = helper.got(mtm, 2, patience);
+        check(&got, &[("down", from, 0), ("drag", to, 0)]);
+        rig.pointer(id, UP, at(to.0, to.1));
+        check(&helper.got(mtm, 1, patience), &[("up", to, 0)]);
+
+        let button = PointerButton::Right;
+        rig.pointer(
+            id,
+            PointerAction::Down { button, clicks: 1 },
+            at(from.0, from.1),
+        );
+        rig.pointer(id, PointerAction::Up { button }, at(from.0, from.1));
+        let got = helper.got(mtm, 2, patience);
+        check(&got, &[("down", from, 1), ("up", from, 1)]);
+
+        // The right half takes no click while its application is not in
+        // front, like many views. Nothing brings it there for that.
+        rig.click(id, at(350.0, 200.0));
+        assert!(helper.got(mtm, 1, Duration::from_millis(500)).is_empty());
+        rig.pointer(id, PointerAction::Scroll { x: 0, y: -30 }, at(350.0, 200.0));
+        let got = helper.got(mtm, 1, patience);
+        check(&got, &[("scroll", (350.0, 200.0), 0)]);
+        assert_eq!(got[0].scrolled, (0.0, -30.0));
+        assert!(got[0].half == "right");
         for app in ["Google Chrome", "Safari"] {
             helper::probe::browser(mtm, app, |app| {
                 let list = rig.call(|engine| engine.list_sources()).ok()?;
@@ -1860,12 +1905,6 @@ mod macos {
                 ))
             });
         }
-        println!("    {got:?}");
-        rig.click(id, at(350.0, 200.0));
-        println!("    {:?}", helper.got(mtm, 2, Duration::from_secs(2)));
-        rig.pointer(id, PointerAction::Scroll { x: 0, y: -30 }, at(50.0, 200.0));
-        println!("    {:?}", helper.got(mtm, 1, Duration::from_secs(2)));
-        assert_eq!(got.len(), 2, "a press and its release");
         rig.close_all();
         Ok(())
     }

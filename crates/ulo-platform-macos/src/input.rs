@@ -7,6 +7,15 @@
 //! That needs the permission macOS calls Accessibility; without it nothing
 //! is posted and the user is told.
 //!
+//! An event posted to a process does not pass the window server, which is
+//! what gives a real one its window and its place in that window. AppKit
+//! drops a mouse event without a window. So the events are made as
+//! `NSEvent`s, which name both, and not with `CGEventCreateMouseEvent`.
+//!
+//! A view decides itself whether it takes a click while its application is
+//! not in front (`acceptsFirstMouse`); one that does not loses the click, as
+//! it would lose the first one of a real mouse. Scrolling always arrives.
+//!
 //! Only public interfaces are used, and nothing is done to get past an
 //! application that takes no input this way, such as one that insists on
 //! being in front. Windows that ask for a password or a permission, and
@@ -16,10 +25,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
-    CGMouseButton, CGPreflightPostEventAccess, CGRequestPostEventAccess, CGScrollEventUnit,
+    CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+    CGEventType, CGMainDisplayID, CGPreflightPostEventAccess, CGRequestPostEventAccess,
 };
 use ulo_core::engine::{CaptureTarget, OverlayId};
 use ulo_core::forward::{
@@ -36,6 +47,9 @@ const HOVER_MAX_AGE: Duration = Duration::from_millis(200);
 
 /// The layer of the menus applications open.
 const MENU_LAYER: i64 = 101;
+
+/// How many pixels of scrolling the system takes for one line.
+const PIXELS_PER_LINE: i64 = 10;
 
 /// From this layer up the system has its own: the Dock, the menu bar,
 /// notifications.
@@ -136,6 +150,8 @@ struct Receiver {
     window: u32,
     /// Where the source is, in global points: the window or the display.
     source: PointRect,
+    /// The top left corner of the window, in global points.
+    origin: (f64, f64),
 }
 
 /// A press the source is in the middle of.
@@ -144,7 +160,7 @@ struct Press {
     button: PointerButton,
     clicks: u8,
     /// Ties the press to its drags and its release.
-    number: i64,
+    number: isize,
     /// Everything until the release goes where the press went. The place of
     /// the source is kept with it: a source the user moves by dragging it
     /// would otherwise run away from the pointer. `None` for a press that
@@ -165,11 +181,9 @@ struct Hovered {
 pub(crate) struct EventInput<S> {
     system: S,
     own_process: i32,
-    /// The state of the user's keyboard goes with every event.
-    source: Option<CFRetained<CGEventSource>>,
     presses: HashMap<OverlayId, Vec<Press>>,
     hovered: Option<Hovered>,
-    next_number: i64,
+    next_number: isize,
     last_position: Option<(f64, f64)>,
 }
 
@@ -184,7 +198,6 @@ impl<S: InputSystem> EventInput<S> {
         Self {
             system,
             own_process: std::process::id() as i32,
-            source: CGEventSource::new(CGEventSourceStateID::CombinedSessionState),
             presses: HashMap::new(),
             hovered: None,
             next_number: 1,
@@ -227,6 +240,7 @@ impl<S: InputSystem> EventInput<S> {
                 process: window.process,
                 window: window.id,
                 source,
+                origin: (window.bounds.x, window.bounds.y),
             },
             bounds: window.bounds,
         })
@@ -316,9 +330,9 @@ impl<S: InputSystem> EventInput<S> {
         self.presses.entry(target.overlay).or_default().push(press);
         let receiver = receiver?;
         let kind = match button {
-            PointerButton::Left => CGEventType::LeftMouseDown,
-            PointerButton::Right => CGEventType::RightMouseDown,
-            PointerButton::Middle => CGEventType::OtherMouseDown,
+            PointerButton::Left => NSEventType::LeftMouseDown,
+            PointerButton::Right => NSEventType::RightMouseDown,
+            PointerButton::Middle => NSEventType::OtherMouseDown,
         };
         self.mouse(target, input, receiver, kind, Some(press))
     }
@@ -343,9 +357,9 @@ impl<S: InputSystem> EventInput<S> {
             return Ok(());
         };
         let kind = match button {
-            PointerButton::Left => CGEventType::LeftMouseUp,
-            PointerButton::Right => CGEventType::RightMouseUp,
-            PointerButton::Middle => CGEventType::OtherMouseUp,
+            PointerButton::Left => NSEventType::LeftMouseUp,
+            PointerButton::Right => NSEventType::RightMouseUp,
+            PointerButton::Middle => NSEventType::OtherMouseUp,
         };
         self.mouse(target, input, receiver, kind, Some(press))
     }
@@ -353,15 +367,15 @@ impl<S: InputSystem> EventInput<S> {
     fn moved(&mut self, target: &InputTarget, input: SourceInput) -> Result<(), InputRefusal> {
         let Some(press) = self.pressed(target) else {
             let receiver = self.find_hovered(target, input)?;
-            return self.mouse(target, input, receiver, CGEventType::MouseMoved, None);
+            return self.mouse(target, input, receiver, NSEventType::MouseMoved, None);
         };
         let Some(receiver) = press.receiver else {
             return Ok(());
         };
         let kind = match press.button {
-            PointerButton::Left => CGEventType::LeftMouseDragged,
-            PointerButton::Right => CGEventType::RightMouseDragged,
-            PointerButton::Middle => CGEventType::OtherMouseDragged,
+            PointerButton::Left => NSEventType::LeftMouseDragged,
+            PointerButton::Right => NSEventType::RightMouseDragged,
+            PointerButton::Middle => NSEventType::OtherMouseDragged,
         };
         self.mouse(target, input, receiver, kind, Some(press))
     }
@@ -370,39 +384,32 @@ impl<S: InputSystem> EventInput<S> {
         &mut self,
         target: &InputTarget,
         input: SourceInput,
-        receiver: Receiver,
-        kind: CGEventType,
+        mut receiver: Receiver,
+        kind: NSEventType,
         press: Option<Press>,
     ) -> Result<(), InputRefusal> {
         let at = place(target, input, receiver.source);
-        let button = match press.map(|press| press.button) {
-            None | Some(PointerButton::Left) => CGMouseButton::Left,
-            Some(PointerButton::Right) => CGMouseButton::Right,
-            Some(PointerButton::Middle) => CGMouseButton::Center,
-        };
-        let event = CGEvent::new_mouse_event(
-            self.source.as_deref(),
-            kind,
-            CGPoint::new(at.0, at.1),
-            button,
-        )
-        .ok_or(InputRefusal::Failed)?;
-        let set = |field, value| CGEvent::set_integer_value_field(Some(&event), field, value);
-        if let Some(press) = press {
-            set(CGEventField::MouseEventClickState, i64::from(press.clicks));
-            set(CGEventField::MouseEventNumber, press.number);
+        // An application that moves its window along with a drag measures
+        // from where the window is by now.
+        if press.is_some()
+            && !matches!(input.input, PointerInput::Down { .. })
+            && let Some(window) = self.system.window(receiver.window)
+        {
+            receiver.origin = (window.bounds.x, window.bounds.y);
         }
+        let event = event_in_window(kind, at, receiver, press).ok_or(InputRefusal::Failed)?;
+        let button = match press.map(|press| press.button) {
+            None | Some(PointerButton::Left) => 0,
+            Some(PointerButton::Right) => 1,
+            Some(PointerButton::Middle) => 2,
+        };
+        set(&event, CGEventField::MouseEventButtonNumber, button);
         if let Some(last) = self.last_position
             && !matches!(input.input, PointerInput::Down { .. })
         {
-            set(
-                CGEventField::MouseEventDeltaX,
-                (at.0 - last.0).round() as i64,
-            );
-            set(
-                CGEventField::MouseEventDeltaY,
-                (at.1 - last.1).round() as i64,
-            );
+            let (x, y) = ((at.0 - last.0).round(), (at.1 - last.1).round());
+            set(&event, CGEventField::MouseEventDeltaX, x as i64);
+            set(&event, CGEventField::MouseEventDeltaY, y as i64);
         }
         self.last_position = Some(at);
         self.post(&event, receiver);
@@ -421,16 +428,39 @@ impl<S: InputSystem> EventInput<S> {
             None => self.find_hovered(target, input)?,
         };
         let at = place(target, input, receiver.source);
-        let event = CGEvent::new_scroll_wheel_event2(
-            self.source.as_deref(),
-            CGScrollEventUnit::Pixel,
-            2,
-            y,
-            x,
-            0,
-        )
-        .ok_or(InputRefusal::Failed)?;
-        CGEvent::set_location(Some(&event), CGPoint::new(at.0, at.1));
+        // There is no way to make a scroll event for a window. One that says
+        // where it happened in a window can be turned into one.
+        let event = event_in_window(NSEventType::MouseMoved, at, receiver, None)
+            .ok_or(InputRefusal::Failed)?;
+        CGEvent::set_type(Some(&event), CGEventType::ScrollWheel);
+        set(&event, CGEventField::ScrollWheelEventIsContinuous, 1);
+        // Every distance is written, also a zero: what the event was made
+        // from had other values in the same places.
+        for (points, fixed, lines, distance) in [
+            (
+                CGEventField::ScrollWheelEventPointDeltaAxis1,
+                CGEventField::ScrollWheelEventFixedPtDeltaAxis1,
+                CGEventField::ScrollWheelEventDeltaAxis1,
+                y,
+            ),
+            (
+                CGEventField::ScrollWheelEventPointDeltaAxis2,
+                CGEventField::ScrollWheelEventFixedPtDeltaAxis2,
+                CGEventField::ScrollWheelEventDeltaAxis2,
+                x,
+            ),
+            (
+                CGEventField::ScrollWheelEventPointDeltaAxis3,
+                CGEventField::ScrollWheelEventFixedPtDeltaAxis3,
+                CGEventField::ScrollWheelEventDeltaAxis3,
+                0,
+            ),
+        ] {
+            let distance = i64::from(distance);
+            set(&event, lines, distance / PIXELS_PER_LINE);
+            set(&event, fixed, distance * 65536 / PIXELS_PER_LINE);
+            set(&event, points, distance);
+        }
         self.post(&event, receiver);
         Ok(())
     }
@@ -440,7 +470,7 @@ impl<S: InputSystem> EventInput<S> {
             CGEventField::MouseEventWindowUnderMousePointer,
             CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
         ] {
-            CGEvent::set_integer_value_field(Some(event), field, i64::from(receiver.window));
+            set(event, field, i64::from(receiver.window));
         }
         // Shift, Command and the others count as they do on a real click.
         // Option is the overlay's own key.
@@ -450,6 +480,55 @@ impl<S: InputSystem> EventInput<S> {
         CGEvent::set_timestamp(Some(event), (host_time_now().max(0.0) * 1e9) as u64);
         self.system.post(receiver.process, event);
     }
+}
+
+fn set(event: &CGEvent, field: CGEventField, value: i64) {
+    CGEvent::set_integer_value_field(Some(event), field, value);
+}
+
+/// A mouse event for a window of another process, at `at` in global points.
+///
+/// `NSEvent` takes the place of an event for a window it does not know, such
+/// as one of another process, for a point on the screen, and the event then
+/// carries that point as its place in the window, measured from the top left
+/// corner. So it is given the place in the window as if that were a point on
+/// the screen. Setting the place afterwards does not work: it takes the
+/// place in the window away again.
+fn event_in_window(
+    kind: NSEventType,
+    at: (f64, f64),
+    receiver: Receiver,
+    press: Option<Press>,
+) -> Option<Retained<CGEvent>> {
+    let inside = (at.0 - receiver.origin.0, at.1 - receiver.origin.1);
+    let make = |height: f64| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            CGPoint::new(inside.0, height - inside.1),
+            NSEventModifierFlags::empty(),
+            host_time_now().max(0.0),
+            isize::try_from(receiver.window).ok()?,
+            None,
+            press.map_or(0, |press| press.number),
+            press.map_or(0, |press| isize::from(press.clicks)),
+            if press.is_some() { 1.0 } else { 0.0 },
+        )?
+        .CGEvent()
+    };
+    let is_there = |event: &CGEvent| {
+        let made = CGEvent::location(Some(event));
+        (made.x - inside.0).abs() < 1.0 && (made.y - inside.1).abs() < 1.0
+    };
+    // AppKit counts from the bottom of the main display.
+    let height = CGDisplayBounds(CGMainDisplayID()).size.height;
+    let event = make(height)?;
+    if is_there(&event) {
+        return Some(event);
+    }
+    // While the displays are being rearranged it can still have the height
+    // from before. A click at a wrong place is worse than none.
+    let made = CGEvent::location(Some(&event));
+    make(height + made.y - inside.1).filter(|event| is_there(event))
 }
 
 /// Where an input is in global points, on a source that is at `source`.
@@ -519,6 +598,7 @@ mod tests {
         process: i32,
         window: i64,
         kind: CGEventType,
+        /// In the window, from its top left corner.
         at: (f64, f64),
         clicks: i64,
         number: i64,
@@ -529,7 +609,7 @@ mod tests {
         permitted: bool,
         windows: Vec<WindowRecord>,
         prompts: Vec<i32>,
-        posted: Vec<(i32, CFRetained<CGEvent>)>,
+        posted: Vec<(i32, objc2_core_foundation::CFRetained<CGEvent>)>,
     }
 
     impl InputSystem for Desk {
@@ -662,7 +742,7 @@ mod tests {
             let last = *posted(&injector).last().expect("an event");
             assert_eq!((last.process, last.window), (PROCESS, 7));
             // Pixel 200 is the 100th point; its middle is a quarter further.
-            assert_eq!(last.at, (200.25, 100.25));
+            assert_eq!(last.at, (100.25, 50.25));
             assert_eq!(last.clicks, clicks);
         }
         let posted = posted(&injector);
@@ -709,9 +789,11 @@ mod tests {
             .expect("accepted");
         let events = posted(&injector);
         assert_eq!(events[1].kind, CGEventType::RightMouseDragged);
-        assert_eq!(events[1].at, (150.25, 50.25));
+        // The pointer is where it would be without the move, which is left of
+        // the window now.
+        assert_eq!(events[1].at, (-449.75, 0.25));
         assert_eq!(events[2].kind, CGEventType::RightMouseUp);
-        assert_eq!(events[2].at, (150.25, 50.25));
+        assert_eq!(events[2].at, (-449.75, 0.25));
         assert_eq!(
             field(&injector.system.posted[1].1, CGEventField::MouseEventDeltaX),
             50
@@ -720,7 +802,7 @@ mod tests {
         injector
             .inject(&target, input(100, 0, down(Right, 1)))
             .expect("accepted");
-        assert_eq!(posted(&injector)[3].at, (650.25, 50.25));
+        assert_eq!(posted(&injector)[3].at, (50.25, 0.25));
     }
 
     #[test]
@@ -743,8 +825,15 @@ mod tests {
             field(event, CGEventField::ScrollWheelEventPointDeltaAxis2),
             -3
         );
+        for axis in [
+            CGEventField::ScrollWheelEventDeltaAxis2,
+            CGEventField::ScrollWheelEventDeltaAxis3,
+            CGEventField::ScrollWheelEventPointDeltaAxis3,
+        ] {
+            assert_eq!(field(event, axis), 0, "nothing left from another event");
+        }
         let at = CGEvent::location(Some(event));
-        assert_eq!((at.x, at.y), (100.25, 50.25));
+        assert_eq!((at.x, at.y), (0.25, 0.25));
     }
 
     #[test]
@@ -768,11 +857,22 @@ mod tests {
             injector
                 .inject(&target, input(x, y, up(PointerButton::Left)))
                 .expect("a release is never refused");
-            result.map(|()| posted(&injector).last().expect("an event").window)
+            result.map(|()| {
+                let last = *posted(&injector).last().expect("an event");
+                (last.window, last.at)
+            })
         };
-        assert_eq!(hit(20, 60), Ok(5));
-        assert_eq!(hit(100, 240), Ok(4), "a menu that is open");
-        assert_eq!(hit(1000, 1000), Ok(6), "behind the app's own overlay");
+        assert_eq!(hit(20, 60), Ok((5, (10.25, 6.25))));
+        assert_eq!(
+            hit(100, 240),
+            Ok((4, (10.25, 20.25))),
+            "a menu that is open"
+        );
+        assert_eq!(
+            hit(1000, 1000),
+            Ok((6, (500.25, 476.25))),
+            "behind the app's own overlay"
+        );
         assert_eq!(hit(20, 10), Err(InputRefusal::NotAccepted), "the menu bar");
         assert_eq!(
             hit(2900, 1900),

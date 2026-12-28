@@ -308,15 +308,18 @@ pub mod probe {
     ) {
         let (port, asked) = serve();
         let page = format!("http://127.0.0.1:{port}/page");
-        let mut open = Command::new("open");
+        let mut open = Command::new(if app == "Safari" {
+            "open"
+        } else {
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        });
         if app == "Safari" {
             open.args(["-g", "-a", app, &page]);
         } else {
-            open.args(["-g", "-n", "-a", app, "--args"]);
             open.args(["--user-data-dir=/tmp/ulo-probe", "--no-first-run"]);
             open.args(["--no-default-browser-check", "--new-window", &page]);
         }
-        println!("    PROBE {app} opened {:?}", open.status());
+        println!("    PROBE {app} opened {:?}", open.spawn().map(|_| ()));
         let mut ready = false;
         for _ in 0..60 {
             standalone::pump(mtm, Duration::from_millis(500));
@@ -347,21 +350,6 @@ pub mod probe {
             println!("    PROBE {app} {name}: {lines:#?}");
         });
         let _ = Command::new("kill").arg(pid.to_string()).status();
-    }
-
-    pub fn helper(mtm: MainThreadMarker, helper: &super::Helper) {
-        let aim = Aim {
-            pid: helper.process.id() as i32,
-            window: helper.window as isize,
-            origin: (60.0, height() - 60.0 - 332.0),
-        };
-        for (half, at) in [("left", (50.0, 232.0)), ("right", (350.0, 232.0))] {
-            all(aim, at, |name| {
-                standalone::pump(mtm, Duration::from_millis(500));
-                let lines: Vec<String> = helper.said.try_iter().collect();
-                println!("    PROBE {half} {name}: {lines:#?}");
-            });
-        }
     }
 }
 
