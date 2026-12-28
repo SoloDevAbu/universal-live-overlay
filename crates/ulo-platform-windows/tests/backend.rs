@@ -393,7 +393,8 @@ fn closing_the_source_window_marks_its_overlays_lost() {
     assert!(rig.wait_until(
         PATIENCE,
         || window.repaint(),
-        |rig| rig.presented(ids[0]) >= 1
+        // The first frame can be from before the window painted itself.
+        |rig| rig.shows(ids[0], SOURCE_COLOR)
     ));
     let target = CaptureTarget::window(window.id());
     window.close();

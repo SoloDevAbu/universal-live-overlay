@@ -35,6 +35,27 @@ pub fn has_failure(findings: &[Finding]) -> bool {
     findings.iter().any(|f| f.outcome == Outcome::Fail)
 }
 
+/// The failures that every one of several runs has: the scenarios that never
+/// passed as a whole, with what the last run found.
+///
+/// A hosted machine stalls now and then for longer than a scenario lasts,
+/// and then a single run says nothing about the code. Code that has become
+/// slower is slower in every run. A scenario passes only when all of its
+/// metrics are within their limits in the same run.
+pub fn failing_every_time(runs: &[Vec<Finding>]) -> Vec<&Finding> {
+    let Some((last, earlier)) = runs.split_last() else {
+        return Vec::new();
+    };
+    let fails_in = |run: &[Finding], scenario: &str| {
+        run.iter()
+            .any(|f| f.outcome == Outcome::Fail && f.scenario == scenario)
+    };
+    last.iter()
+        .filter(|f| f.outcome == Outcome::Fail)
+        .filter(|f| earlier.iter().all(|run| fails_in(run, &f.scenario)))
+        .collect()
+}
+
 /// Checks `current` against `baseline`.
 ///
 /// Fails when a metric moved past its tolerance in the bad direction, and
@@ -270,6 +291,30 @@ mod tests {
             &baseline(60.0, 10.0),
             &report(60.0, 40.0)
         )));
+    }
+
+    #[test]
+    fn only_a_scenario_that_never_passes_is_a_regression() {
+        let base = baseline(60.0, 10.0);
+        let good = compare(&base, &report(60.0, 10.0));
+        let slow = compare(&base, &report(20.0, 10.0));
+        let hot = compare(&base, &report(60.0, 90.0));
+        assert!(failing_every_time(&[slow.clone(), good]).is_empty());
+        // Other metrics each time, but never a run in which all are good.
+        let failing = [slow.clone(), hot];
+        let still = failing_every_time(&failing);
+        assert_eq!(still.len(), 1);
+        assert!(still[0].message.starts_with("cpu_percent:"));
+        assert_eq!(failing_every_time(&[slow]).len(), 1);
+    }
+
+    #[test]
+    fn a_missing_scenario_fails_however_often_it_is_run() {
+        let mut empty = report(60.0, 10.0);
+        empty.scenarios.clear();
+        let base = baseline(60.0, 10.0);
+        let run = compare(&base, &empty);
+        assert_eq!(failing_every_time(&[run.clone(), run]).len(), 1);
     }
 
     #[test]

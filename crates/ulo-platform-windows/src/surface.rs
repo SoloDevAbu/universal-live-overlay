@@ -679,14 +679,53 @@ fn draw_constants(
 /// Copies the content of `frame` into a texture of its own, so the picture
 /// can be drawn again after the source took its buffer back.
 pub(crate) fn copy_frame(gpu: &GpuDevice, frame: &Frame) -> Result<Frame> {
+    copy_frame_reusing(gpu, frame, None)
+}
+
+/// Like [`copy_frame`], into the texture of an `old` copy where that has the
+/// right size.
+pub(crate) fn copy_frame_reusing(
+    gpu: &GpuDevice,
+    frame: &Frame,
+    old: Option<Frame>,
+) -> Result<Frame> {
     let width = frame.content_size.width.min(frame.texture_size.width);
     let height = frame.content_size.height.min(frame.texture_size.height);
     if width == 0 || height == 0 {
         return Err(PlatformError::InvalidArgument("the frame has no content"));
     }
+    let size = PixelSize::new(width, height);
+    let texture = match old.filter(|old| old.texture_size == size) {
+        Some(old) => old.texture.clone(),
+        None => still_texture(gpu, size)?,
+    };
+    let part = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width,
+        bottom: height,
+        back: 1,
+    };
+    // SAFETY: the box outlives the call, and both textures belong to `gpu`'s
+    // device and are at least as large as the box.
+    unsafe {
+        gpu.context()
+            .CopySubresourceRegion(&texture, 0, 0, 0, 0, &frame.texture, 0, Some(&part));
+    }
+    Ok(Frame {
+        texture,
+        texture_size: size,
+        content_size: size,
+        timestamp: frame.timestamp,
+        lease: None,
+    })
+}
+
+fn still_texture(gpu: &GpuDevice, size: PixelSize) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
+        Width: size.width,
+        Height: size.height,
         MipLevels: 1,
         ArraySize: 1,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -698,34 +737,15 @@ pub(crate) fn copy_frame(gpu: &GpuDevice, frame: &Frame) -> Result<Frame> {
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         ..Default::default()
     };
-    let part = D3D11_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: width,
-        bottom: height,
-        back: 1,
-    };
     let mut texture = None;
-    // SAFETY: the descriptor and the box outlive the calls, the out pointer
-    // refers to a local `Option`, and both textures belong to `gpu`'s device.
-    let texture = unsafe {
+    // SAFETY: the descriptor outlives the call and the out pointer refers to
+    // a local `Option`.
+    unsafe {
         gpu.device()
             .CreateTexture2D(&desc, None, Some(&mut texture))
-            .map_err(|error| classify("create still texture", error))?;
-        let texture = created(texture, "create still texture")?;
-        gpu.context()
-            .CopySubresourceRegion(&texture, 0, 0, 0, 0, &frame.texture, 0, Some(&part));
-        texture
-    };
-    let size = PixelSize::new(width, height);
-    Ok(Frame {
-        texture,
-        texture_size: size,
-        content_size: size,
-        timestamp: frame.timestamp,
-        lease: None,
-    })
+    }
+    .map_err(|error| classify("create still texture", error))?;
+    created(texture, "create still texture")
 }
 
 #[cfg(test)]

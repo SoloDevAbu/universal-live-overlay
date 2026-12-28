@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod capture;
+mod compare;
 pub mod diagnostics;
 mod error;
 mod event;
