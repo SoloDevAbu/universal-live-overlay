@@ -1,6 +1,7 @@
 /** What the screens show and allow in the free version. */
+import { emit } from "@tauri-apps/api/event";
 import { screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { useLicenseStore } from "@/stores/license";
 import { makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 
@@ -47,6 +48,45 @@ describe("New capture in the free version", () => {
     await user.click(screen.getByRole("checkbox", { name: "Capture only part of it" }));
     expect(screen.queryByText(/whole monitor is part of Pro/)).toBeNull();
     expect(createButton()).toBeEnabled();
+  });
+});
+
+describe("Limits and the live preview", () => {
+  it("counts a region that covers its monitor as the whole monitor", async () => {
+    const { user } = await free("/capture?source=region");
+    await user.click(await screen.findByRole("radio", { name: /Display 2/ }));
+    expect(createButton()).toBeEnabled();
+
+    const width = screen.getByRole("spinbutton", { name: "Width" });
+    const height = screen.getByRole("spinbutton", { name: "Height" });
+    await user.clear(width);
+    await user.type(width, "1920");
+    await user.clear(height);
+    await user.type(height, "1080");
+
+    expect(screen.getByText(/this region covers all of it/)).toBeInTheDocument();
+    expect(createButton()).toBeDisabled();
+  });
+
+  it("moves the preview with its box when the notice above it goes away", async () => {
+    let top = 150;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () => ({ left: 400, top, right: 880, bottom: top + 270, width: 480, height: 270 }) as DOMRect,
+    );
+    const { user, backend } = await free("/capture", { overlays: [makeOverlayInfo("Mine", 7)] });
+    await user.click(await screen.findByRole("radio", { name: /Project notes/ }));
+    await screen.findByText(/Live preview of/);
+    const frame = () => backend.overlays().find((overlay) => overlay.preview)?.config.frame.y;
+    const before = frame() ?? 0;
+
+    // The user's overlay is closed with its own button, so no window event comes.
+    top = 90;
+    await emit(
+      "overlays:changed",
+      backend.overlays().filter((overlay) => overlay.preview),
+    );
+
+    await waitFor(() => expect(frame()).toBe(before - 60));
   });
 });
 

@@ -28,6 +28,22 @@ describe("How an overlay looks", () => {
     expect(config()?.style).toMatchObject({ cornerRadius: 2, borderWidth: 1, shadow: true });
   });
 
+  it("keeps a change that the engine has not answered yet when another one follows", async () => {
+    const { user, backend, config } = await open();
+    const release = backend.hold("overlay_update");
+    screen.getByRole("slider", { name: "Rounded corners" }).focus();
+    await user.keyboard("{ArrowRight}");
+    await user.click(screen.getByRole("switch", { name: "Shadow" }));
+    await user.click(screen.getByRole("switch", { name: "Shadow" }));
+    screen.getByRole("slider", { name: "Magnify" }).focus();
+    await user.keyboard("{ArrowRight}");
+    release();
+
+    await waitFor(() => expect(config()?.view.zoomPercent).toBe(125));
+    expect(config()?.style).toMatchObject({ cornerRadius: 1, shadow: true });
+    expect(backend.callsOf("overlay_update")).toHaveLength(2);
+  });
+
   it("sends a picked colour and keeps its transparency", async () => {
     const overlay = makeOverlayInfo();
     overlay.config.style = {

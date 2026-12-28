@@ -1981,3 +1981,24 @@ fn a_new_overlay_snaps_by_the_settings() {
         25
     );
 }
+
+#[test]
+fn the_free_version_can_reconnect_a_region_that_no_longer_fits_its_monitor() {
+    let (mut engine, fake) = setup();
+    engine.set_plan(Tier::Free.capabilities());
+    let request = CreateOverlay {
+        crop: Some(Rect::new(1500, 900, 300, 100)),
+        ..CreateOverlay::of(MONITOR)
+    };
+    let region = engine.create_overlay(&request).expect("region");
+    let session = fake.session_for(MONITOR).expect("session").id;
+    engine.handle_event(fake.end_session(session, SessionEndReason::SourceClosed));
+    let mut sources = sample_sources();
+    for monitor in &mut sources.monitors {
+        monitor.bounds.width = 1280;
+        monitor.bounds.height = 720;
+    }
+    fake.set_sources(sources);
+    let again = engine.reconnect_overlay(region.id).expect("reconnect");
+    assert_eq!(again.config.crop, None);
+}

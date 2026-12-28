@@ -225,7 +225,8 @@ impl<B: CaptureBackend> Engine<B> {
                 self.close_overlay(id)?;
             }
         } else {
-            self.plan.check_overlay(None, &config)?;
+            self.plan
+                .check_overlay(None, &config, Some(source.size()))?;
         }
         let mut lifecycle = Lifecycle::new();
         let _ = lifecycle.set_visible(config.shown(self.privacy_mode));
@@ -305,7 +306,20 @@ impl<B: CaptureBackend> Engine<B> {
         };
         let config = old_config.patched(patch, new_source.as_ref(), source_size)?;
         if !preview {
-            self.plan.check_overlay(Some(&old_config), &config)?;
+            // Capturing the same source again can lose a crop that no longer
+            // fits. The user did not ask for that, so it is no reason to refuse.
+            let same_source_again = OverlayPatch {
+                target: patch.target,
+                ..Default::default()
+            };
+            let before = match &new_source {
+                Some(source) if source.target() == old_config.source.target => {
+                    old_config.patched(&same_source_again, Some(source), source_size)?
+                }
+                _ => old_config.clone(),
+            };
+            self.plan
+                .check_overlay(Some(&before), &config, source_size)?;
         }
         let frozen = patch.frozen.unwrap_or(old_frozen);
         let key = self.session_key(&config);

@@ -148,9 +148,6 @@ export function CaptureScreen() {
 
   // What the user's version does not include is said here, before they choose anything.
   const limitReached = maxOverlays !== null && overlayCount >= maxOverlays;
-  const wholeMonitor = kind === "monitor" && !cropEnabled;
-  const locked = limitReached || (wholeMonitor && !monitorIncluded);
-
   const rows = useMemo(() => rowsOf(sources, kind), [sources, kind]);
   const selected = rows.find((row) => row.target.id === selectedId);
   const usesCrop = kind === "region" || cropEnabled;
@@ -165,6 +162,15 @@ export function CaptureScreen() {
   // The engine knows the exact size once the preview runs; the list's size is close enough before.
   const sourceSize = selectedPreview?.sourceSize ?? selected?.size;
   const effectiveCrop = selected && sourceSize && usesCrop ? fitCrop(crop, sourceSize) : null;
+  // The engine's rule: a region as large as its monitor is the whole monitor.
+  const coversMonitor =
+    kind !== "window" &&
+    effectiveCrop !== null &&
+    sourceSize !== undefined &&
+    effectiveCrop.width >= sourceSize.width &&
+    effectiveCrop.height >= sourceSize.height;
+  const wholeMonitor = (kind === "monitor" && !cropEnabled) || coversMonitor;
+  const locked = limitReached || (wholeMonitor && !monitorIncluded);
 
   const preview = useNativePreview(
     previewBoxRef,
@@ -263,8 +269,9 @@ export function CaptureScreen() {
         </ProNotice>
       ) : locked ? (
         <ProNotice>
-          Showing a whole monitor is part of Pro. In the free version, choose Screen region to show
-          a part of it.
+          {coversMonitor
+            ? "Showing a whole monitor is part of Pro, and this region covers all of it. Make the region smaller to use it in the free version."
+            : "Showing a whole monitor is part of Pro. In the free version, choose Screen region to show a part of it."}
         </ProNotice>
       ) : null}
 

@@ -19,6 +19,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use crate::engine::{CaptureTarget, OverlayConfig, OverlayStyle};
+use crate::geometry::{Rect, Size};
 use crate::settings::Settings;
 use crate::shortcuts::{Accelerator, ShortcutAction};
 use crate::view::ContentFit;
@@ -169,7 +170,9 @@ impl Capabilities {
     }
 
     /// Whether an overlay may become `after`. `before` is what it is now,
-    /// or `None` when it is being created.
+    /// or `None` when it is being created. `source_size` is the size of the
+    /// source `after` shows, as far as it is known: a region as large as its
+    /// monitor is the whole monitor.
     ///
     /// `snap` is not looked at: it is on by default and says what the user
     /// wants, and the engine only acts on it when the tier has snapping.
@@ -177,9 +180,14 @@ impl Capabilities {
         &self,
         before: Option<&OverlayConfig>,
         after: &OverlayConfig,
+        source_size: Option<Size>,
     ) -> Result<(), NeedsPro> {
+        let shows_all = |crop: Rect| {
+            source_size.is_some_and(|size| crop.width >= size.width && crop.height >= size.height)
+        };
         let whole_monitor = |config: &OverlayConfig| {
-            matches!(config.source.target, CaptureTarget::Monitor { .. }) && config.crop.is_none()
+            matches!(config.source.target, CaptureTarget::Monitor { .. })
+                && config.crop.is_none_or(shows_all)
         };
         if whole_monitor(after) && !before.is_some_and(whole_monitor) {
             self.require(Feature::MonitorCapture)?;
@@ -299,12 +307,13 @@ pub struct LicenseStatus {
 mod tests {
     use super::*;
     use crate::engine::{Color, OverlaySource, SensitiveText};
-    use crate::geometry::Rect;
     use crate::refresh::RefreshRate;
     use crate::view::ViewSpec;
 
     const FREE: Capabilities = Tier::Free.capabilities();
     const PRO: Capabilities = Tier::Pro.capabilities();
+    /// Of every source in these tests.
+    const SIZE: Option<Size> = Some(Size::new(1920, 1080));
 
     fn overlay(target: CaptureTarget) -> OverlayConfig {
         OverlayConfig {
@@ -434,8 +443,8 @@ mod tests {
         adjusted.show_controls = false;
         adjusted.frame = Rect::new(50, 50, 900, 700);
         for config in [window(), cropped, region, adjusted] {
-            assert_eq!(FREE.check_overlay(None, &config), Ok(()));
-            assert_eq!(FREE.check_overlay(Some(&window()), &config), Ok(()));
+            assert_eq!(FREE.check_overlay(None, &config, SIZE), Ok(()));
+            assert_eq!(FREE.check_overlay(Some(&window()), &config, SIZE), Ok(()));
         }
     }
 
@@ -443,10 +452,10 @@ mod tests {
     fn pro_looks_are_refused_in_the_free_version_and_allowed_in_pro() {
         for (config, feature) in pro_overlays() {
             let refused = Err(NeedsPro::Feature(feature));
-            assert_eq!(FREE.check_overlay(None, &config), refused);
-            assert_eq!(FREE.check_overlay(Some(&window()), &config), refused);
-            assert_eq!(PRO.check_overlay(None, &config), Ok(()));
-            assert_eq!(PRO.check_overlay(Some(&window()), &config), Ok(()));
+            assert_eq!(FREE.check_overlay(None, &config, SIZE), refused);
+            assert_eq!(FREE.check_overlay(Some(&window()), &config, SIZE), refused);
+            assert_eq!(PRO.check_overlay(None, &config, SIZE), Ok(()));
+            assert_eq!(PRO.check_overlay(Some(&window()), &config, SIZE), Ok(()));
         }
     }
 
@@ -457,8 +466,8 @@ mod tests {
             let mut safe = config.clone();
             safe.visible = false;
             safe.click_through = false;
-            assert_eq!(FREE.check_overlay(Some(&config), &safe), Ok(()));
-            assert_eq!(FREE.check_overlay(Some(&config), &window()), Ok(()));
+            assert_eq!(FREE.check_overlay(Some(&config), &safe, SIZE), Ok(()));
+            assert_eq!(FREE.check_overlay(Some(&config), &window(), SIZE), Ok(()));
         }
     }
 
@@ -475,16 +484,16 @@ mod tests {
         dressed.view.fit = ContentFit::Cover;
         let mut square = dressed.clone();
         square.style.corner_radius = 0;
-        assert_eq!(FREE.check_overlay(Some(&dressed), &square), Ok(()));
+        assert_eq!(FREE.check_overlay(Some(&dressed), &square, SIZE), Ok(()));
         let mut fitted = square.clone();
         fitted.view.fit = ContentFit::Contain;
         fitted.style.shadow = false;
-        assert_eq!(FREE.check_overlay(Some(&square), &fitted), Ok(()));
+        assert_eq!(FREE.check_overlay(Some(&square), &fitted, SIZE), Ok(()));
         // Only back to the default, not to another look.
         let mut rounder = dressed.clone();
         rounder.style.corner_radius = 4;
         assert_eq!(
-            FREE.check_overlay(Some(&dressed), &rounder),
+            FREE.check_overlay(Some(&dressed), &rounder, SIZE),
             Err(NeedsPro::Feature(Feature::Customization))
         );
     }
@@ -496,16 +505,33 @@ mod tests {
         let mut moved = zoomed.clone();
         moved.view.pan_x = 100;
         assert_eq!(
-            FREE.check_overlay(Some(&zoomed), &moved),
+            FREE.check_overlay(Some(&zoomed), &moved, SIZE),
             Err(NeedsPro::Feature(Feature::Magnification))
         );
         let mut region = overlay(CaptureTarget::monitor(1));
         region.crop = Some(Rect::new(0, 0, 640, 360));
         assert_eq!(
-            FREE.check_overlay(Some(&region), &overlay(CaptureTarget::monitor(1))),
+            FREE.check_overlay(Some(&region), &overlay(CaptureTarget::monitor(1)), SIZE),
             Err(NeedsPro::Feature(Feature::MonitorCapture)),
             "dropping the crop shows the whole monitor"
         );
+    }
+
+    #[test]
+    fn a_region_as_large_as_its_monitor_is_the_whole_monitor() {
+        let mut region = overlay(CaptureTarget::monitor(1));
+        region.crop = Some(Rect::new(0, 0, 1920, 1080));
+        let mut smaller = region.clone();
+        smaller.crop = Some(Rect::new(0, 0, 1920, 1040));
+        let refused = Err(NeedsPro::Feature(Feature::MonitorCapture));
+        assert_eq!(FREE.check_overlay(None, &region, SIZE), refused);
+        assert_eq!(FREE.check_overlay(Some(&smaller), &region, SIZE), refused);
+        assert_eq!(FREE.check_overlay(None, &smaller, SIZE), Ok(()));
+        assert_eq!(PRO.check_overlay(None, &region, SIZE), Ok(()));
+        // All of a window is free.
+        let mut mirrored = window();
+        mirrored.crop = region.crop;
+        assert_eq!(FREE.check_overlay(None, &mirrored, SIZE), Ok(()));
     }
 
     #[test]

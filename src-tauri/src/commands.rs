@@ -265,7 +265,10 @@ fn shortcut_action(host: &Arc<dyn OverlayService>, id: &str) -> CommandResult<Sh
         CommandError::new(ErrorCode::InvalidInput, "There is no such shortcut action.")
     })?;
     if let ShortcutAction::ToggleOverlay(overlay) = action
-        && !host.overlays().iter().any(|info| info.id == overlay)
+        && !host
+            .overlays()
+            .iter()
+            .any(|info| info.id == overlay && !info.preview)
     {
         return Err(CommandError::new(
             ErrorCode::NotFound,

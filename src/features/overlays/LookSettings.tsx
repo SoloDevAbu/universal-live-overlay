@@ -2,13 +2,12 @@ import { Select, Switch } from "@/components/ui";
 import { ProSettingRow } from "@/features/license/ProSettingRow";
 import type { Color } from "@/ipc/bindings/Color";
 import type { ContentFit } from "@/ipc/bindings/ContentFit";
-import type { OverlayStyle } from "@/ipc/bindings/OverlayStyle";
-import type { ViewSpec } from "@/ipc/bindings/ViewSpec";
 import type { OverlayInfo } from "@/ipc/commands";
 import { useOverlaysStore } from "@/stores/overlays";
 import { ColorField } from "./ColorField";
 import { DetailRows } from "./DetailRows";
 import { LiveSlider } from "./LiveSlider";
+import { useLookChanges } from "./useLookChanges";
 
 // The engine's own limits (`ulo_core::engine` and `ulo_core::view`).
 const MAX_CORNER_RADIUS = 64;
@@ -34,15 +33,7 @@ export function LookSettings({ overlay }: { overlay: OverlayInfo }) {
   const update = useOverlaysStore((store) => store.update);
   const { style, view, aspectLocked } = overlay.config;
 
-  /** The style and the view are replaced whole, so each change starts from the newest one. */
-  function newest() {
-    const { overlays } = useOverlaysStore.getState();
-    return overlays.find((candidate) => candidate.id === overlay.id)?.config ?? overlay.config;
-  }
-  const changeStyle = (patch: Partial<OverlayStyle>) =>
-    update(overlay.id, { style: { ...newest().style, ...patch } });
-  const changeView = (patch: Partial<ViewSpec>) =>
-    update(overlay.id, { view: { ...newest().view, ...patch } });
+  const { changeStyle, changeView } = useLookChanges(overlay);
 
   /** A reset for a value that is not at its default, and nothing for one that is. */
   const resetWhen = (changed: boolean, reset: () => void) => (changed ? reset : undefined);

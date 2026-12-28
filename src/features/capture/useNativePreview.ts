@@ -157,7 +157,7 @@ export function useNativePreview(
       );
       if (!frame) {
         controller.set(null);
-        setState({ status: "noRoom" });
+        setState((current) => (current.status === "noRoom" ? current : { status: "noRoom" }));
         return;
       }
       setState((current) => (current.status === "noRoom" ? { status: "starting" } : current));
@@ -248,6 +248,12 @@ export function useNativePreview(
     request?.sourceSize.width,
     request?.sourceSize.height,
   ]);
+
+  // Whatever the screen shows above the box can appear or go and move it,
+  // which nothing else reports. Placing it where it already is does nothing.
+  useEffect(() => {
+    actionsRef.current.place();
+  });
 
   return state;
 }

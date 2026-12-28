@@ -277,8 +277,16 @@ impl Actions {
         }
     }
 
+    /// The user's overlays. The capture screen's preview is left to that
+    /// screen: a shortcut neither shows it nor changes it.
+    fn overlays(&self) -> Vec<OverlayInfo> {
+        let mut overlays = self.host.overlays();
+        overlays.retain(|overlay| !overlay.preview);
+        overlays
+    }
+
     fn toggle_all(&mut self) {
-        let overlays = self.host.overlays();
+        let overlays = self.overlays();
         // What is on the screen: privacy mode takes a sensitive overlay
         // off it without changing the user's own choice.
         let visible: Vec<OverlayId> = overlays
@@ -322,8 +330,7 @@ impl Actions {
     /// which is the one most likely on top.
     fn overlay_under(&self, pointer: Option<&Pointer>) -> Option<OverlayInfo> {
         let pointer = pointer?;
-        self.host
-            .overlays()
+        self.overlays()
             .into_iter()
             .filter(|overlay| {
                 overlay.config.visible
@@ -546,6 +553,41 @@ mod tests {
                 .all(|overlay| overlay.id != stubborn),
             "an overlay that cannot be hidden is closed"
         );
+    }
+
+    #[test]
+    fn shortcuts_leave_the_capture_preview_alone() {
+        let rig = Rig::new();
+        let request = CreateOverlay {
+            frame: Some(A),
+            click_through: Some(true),
+            visible: Some(false),
+            preview: Some(true),
+            ..CreateOverlay::of(MONITOR)
+        };
+        let preview = rig.host.create(&request).expect("create").id;
+        let inside = Point {
+            x: A.x + 10,
+            y: A.y + 10,
+        };
+
+        // With nothing else there, "show all" must not bring it up.
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible(), []);
+        let show = OverlayPatch {
+            visible: Some(true),
+            ..Default::default()
+        };
+        rig.host.update(preview, &show).expect("update");
+        rig.run(ShortcutAction::ToggleClickThrough, Some(inside));
+        rig.run(ShortcutAction::ToggleFreeze, Some(inside));
+        let shown = &rig.host.overlays()[0];
+        assert!(shown.config.click_through && !shown.frozen);
+
+        // An emergency takes it off the screen for good.
+        rig.run(ShortcutAction::Emergency, None);
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert!(rig.host.overlays().is_empty());
     }
 
     #[test]

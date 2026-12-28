@@ -251,6 +251,12 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         let mut were_visible = Vec::new();
         self.batch(|engine| {
             for overlay in engine.overlays() {
+                if overlay.preview {
+                    // Not the user's: it must not come back with the others,
+                    // and the capture screen makes a new one when it needs it.
+                    let _ = engine.close_overlay(overlay.id);
+                    continue;
+                }
                 if overlay.config.visible {
                     were_visible.push(overlay.id);
                 }
