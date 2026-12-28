@@ -6,6 +6,7 @@ mod commands;
 mod desktop;
 #[cfg(test)]
 mod ipc_tests;
+mod licensing;
 mod overlays;
 mod platform;
 mod shortcuts;
@@ -23,6 +24,7 @@ use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 use ulo_core::shortcuts::SHORTCUTS_CHANGED_EVENT;
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::licensing::Licensing;
 use crate::overlays::{EngineHost, OverlayService};
 use crate::shortcuts::{HotkeyRegistrar, ShortcutService};
 use crate::startup::AutoLaunch;
@@ -68,6 +70,7 @@ pub fn run() {
                 hotkeys: Box::new(desktop::PluginHotkeys::new(handle.clone(), table)),
                 auto_launch: Arc::new(desktop::SystemAutoLaunch::new(&handle.package_info().name)),
                 shell: Box::new(desktop::DesktopShell(handle.clone())),
+                license_verifier: licensing::verifier(),
             };
             let settings = install_with(app, None, platform::create_backend, services)?;
             let tray = desktop::create_tray(&handle);
@@ -91,6 +94,7 @@ struct Services {
     hotkeys: Box<dyn HotkeyRegistrar>,
     auto_launch: Arc<dyn AutoLaunch>,
     shell: Box<dyn Shell>,
+    license_verifier: ulo_license::Verifier,
 }
 
 /// [`install_with`] on stand-ins: a hotkey table and a startup entry in
@@ -112,10 +116,15 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
     let auto_launch = startup::testing::FakeAutoLaunch::default();
     app.manage(hotkeys.clone());
     app.manage(auto_launch.clone());
+    // A license key signed by it unlocks Pro. Without one the app is free.
+    let seller = licensing::testing::TestSeller::new();
+    let license_verifier = seller.verifier();
+    app.manage(seller);
     let services = Services {
         hotkeys: Box::new(hotkeys),
         auto_launch: Arc::new(auto_launch),
         shell: Box::new(NoShell),
+        license_verifier,
     };
     install_with(app, database, create_backend, services).map(|_| ())
 }
@@ -176,6 +185,13 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     )?;
     app.manage(state);
 
+    let license_storage = app.handle().clone();
+    app.manage(Arc::new(Licensing::start(
+        services.license_verifier,
+        Box::new(move |work| work(&license_storage.state::<AppState>().storage())),
+        host.clone(),
+    )));
+
     let storage_handle = app.handle().clone();
     let events_handle = app.handle().clone();
     let shortcuts = Arc::new(ShortcutService::start(
@@ -221,6 +237,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::privacy_mode_get,
         commands::privacy_mode_set,
         commands::overlays_emergency_recover,
+        commands::license_status,
+        commands::license_activate,
+        commands::license_remove,
         commands::shortcuts_list,
         commands::shortcut_set,
         commands::shortcut_reset,

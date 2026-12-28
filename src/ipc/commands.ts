@@ -11,6 +11,7 @@ import type { AppInfo } from "./bindings/AppInfo";
 import type { CaptureStatus } from "./bindings/CaptureStatus";
 import type { CommandError } from "./bindings/CommandError";
 import type { CreateOverlay } from "./bindings/CreateOverlay";
+import type { LicenseStatus } from "./bindings/LicenseStatus";
 import type { OverlayId } from "./bindings/OverlayId";
 import type { OverlayInfo } from "./bindings/OverlayInfo";
 import type { OverlayPatch } from "./bindings/OverlayPatch";
@@ -27,6 +28,7 @@ export type {
   CaptureStatus,
   CommandError,
   CreateOverlay,
+  LicenseStatus,
   OverlayId,
   OverlayInfo,
   OverlayPatch,
@@ -127,7 +129,8 @@ export function listOverlays(): Promise<OverlayInfo[]> {
  * Creates an overlay. Everything the request leaves out comes from the
  * settings. Rejects with `sourceUnavailable` when the window or monitor is
  * gone, `sourceRefused` when the system will not capture it,
- * `permissionDenied`, or `invalidInput`.
+ * `permissionDenied`, `invalidInput`, or `needsPro` when the free version
+ * does not include it (see "License" below).
  */
 export function createOverlay(request: CreateOverlay): Promise<OverlayInfo> {
   return invoke<OverlayInfo>("overlay_create", { request });
@@ -167,6 +170,28 @@ export function getPrivacyMode(): Promise<boolean> {
 /** Switches privacy mode. Resolves to what it is then. */
 export function setPrivacyMode(on: boolean): Promise<boolean> {
   return invoke<boolean>("privacy_mode_set", { on });
+}
+
+// License (Phase 9). Any command that switches something on rejects with
+// `needsPro` when the current tier does not include it; the message says
+// what. Switching off, hiding, closing and emergency recovery never do.
+
+/** What this copy of the app includes, and the license it uses, if any. */
+export function getLicenseStatus(): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_status");
+}
+
+/**
+ * Checks a license key on this computer and switches Pro on. Rejects with
+ * `licenseInvalid`, changing nothing, when the key is not accepted.
+ */
+export function activateLicense(key: string): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_activate", { key });
+}
+
+/** Takes the license key off this device. Overlays, settings and shortcuts stay as they are. */
+export function removeLicense(): Promise<LicenseStatus> {
+  return invoke<LicenseStatus>("license_remove");
 }
 
 // Keyboard shortcuts and emergency recovery (Phase 7).

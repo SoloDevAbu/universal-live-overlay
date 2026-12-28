@@ -1967,7 +1967,7 @@ impl Runtime {
         };
         let keys = drag_keys();
         let options = DragOptions {
-            snap: state.spec.snap && !keys.no_snap,
+            snap: (state.spec.snap && !keys.no_snap).then_some(state.spec.snap_distance),
             lock_aspect: state.spec.aspect_locked != keys.flip_aspect_lock,
         };
         let layout = layout.get_or_insert_with(sources::desktop_layout);

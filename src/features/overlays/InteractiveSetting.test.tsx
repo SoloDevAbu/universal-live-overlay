@@ -88,4 +88,19 @@ describe("Interactive mode", () => {
     await waitFor(() => expect(overlay()?.interactive).toBe(true));
     expect(backend.callsOf("input_request_permission")).toEqual([]);
   });
+
+  it("leads to the license screen in the free version", async () => {
+    await open({ tier: "free" });
+    expect(await screen.findByRole("link", { name: /Interactive/ })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: "Interactive" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reset Interactive" })).toBeNull();
+  });
+
+  it("can still be turned off after the license was removed", async () => {
+    const overlays = [{ ...makeOverlayInfo("Tutorial video", 1), interactive: true }];
+    const { user, overlay } = await open({ tier: "free", overlays });
+    await user.click(await screen.findByRole("button", { name: "Reset Interactive" }));
+    await waitFor(() => expect(overlay()?.interactive).toBe(false));
+    expect(screen.queryByRole("button", { name: "Reset Interactive" })).toBeNull();
+  });
 });

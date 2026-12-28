@@ -87,6 +87,8 @@ export type NativePreviewState =
   /** The preview box is out of view or too small to hold a preview. */
   | { status: "noRoom" }
   | { status: "live"; overlay: OverlayInfo }
+  /** Something else closed the preview: emergency recovery. It must not come back by itself. */
+  | { status: "closed" }
   | { status: "error"; message: string };
 
 /**
@@ -134,6 +136,23 @@ export function useNativePreview(
       },
     });
 
+    // The engine lists the preview like any overlay, so one that leaves the
+    // list without being closed from here was closed by somebody else.
+    let listed: number | undefined;
+    const stopFollowing = useOverlaysStore.subscribe(({ overlays }) => {
+      const preview = overlays.find((overlay) => overlay.preview);
+      if (preview) {
+        listed = preview.id;
+      } else if (listed !== undefined) {
+        const closed = controller.shows(listed);
+        listed = undefined;
+        if (!closed || !active) return;
+        reported = true;
+        controller.set(null);
+        setState({ status: "closed" });
+      }
+    });
+
     async function place() {
       let geometry: Awaited<ReturnType<typeof getWindowGeometry>>;
       try {
@@ -157,7 +176,7 @@ export function useNativePreview(
       );
       if (!frame) {
         controller.set(null);
-        setState({ status: "noRoom" });
+        setState((current) => (current.status === "noRoom" ? current : { status: "noRoom" }));
         return;
       }
       setState((current) => (current.status === "noRoom" ? { status: "starting" } : current));
@@ -218,6 +237,7 @@ export function useNativePreview(
 
     return () => {
       active = false;
+      stopFollowing();
       stopWatching();
       observer.disconnect();
       window.removeEventListener("resize", schedule);
@@ -248,6 +268,12 @@ export function useNativePreview(
     request?.sourceSize.width,
     request?.sourceSize.height,
   ]);
+
+  // Whatever the screen shows above the box can appear or go and move it,
+  // which nothing else reports. Placing it where it already is does nothing.
+  useEffect(() => {
+    actionsRef.current.place();
+  });
 
   return state;
 }

@@ -120,6 +120,7 @@ pub(crate) struct Manner {
     pub visible: bool,
     pub click_through: bool,
     pub snap: bool,
+    pub snap_distance: u8,
     pub aspect_locked: bool,
     pub show_controls: bool,
     pub frozen: bool,
@@ -141,6 +142,7 @@ impl Manner {
             visible: spec.visible,
             click_through: spec.click_through,
             snap: spec.snap,
+            snap_distance: spec.snap_distance,
             aspect_locked: spec.aspect_locked,
             show_controls: spec.show_controls,
             frozen: spec.frozen,
@@ -669,7 +671,7 @@ impl OverlayView {
             return;
         };
         let options = DragOptions {
-            snap: hands.manner.snap && !keys.no_snap,
+            snap: (hands.manner.snap && !keys.no_snap).then_some(hands.manner.snap_distance),
             lock_aspect: hands.manner.aspect_locked != keys.flip_aspect_lock,
         };
         let frame = dragging

@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use crate::desktop::DesktopLayout;
 use crate::engine::{FRAME_MAX_SIDE, FRAME_MIN_SIDE};
 use crate::geometry::{Point, Rect, Size};
-use crate::snap::{Edges, SNAP_DISTANCE, SnapTargets, snap_move, snap_resize};
+use crate::snap::{Edges, SnapTargets, snap_move, snap_resize};
 
 /// Width of the band along an overlay's edges that resizes it, in logical
 /// units. Corners are twice as long.
@@ -73,8 +73,9 @@ pub fn grip_at(size: Size, x: i32, y: i32, band: u32) -> Grip {
 /// What the user holds down or has set while dragging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragOptions {
-    /// Snap to monitor edges and other overlays.
-    pub snap: bool,
+    /// How far to snap to monitor edges and other overlays from, in logical
+    /// units. `None` does not snap.
+    pub snap: Option<u8>,
     /// Keep the proportions the overlay had when the drag began.
     pub lock_aspect: bool,
 }
@@ -142,11 +143,9 @@ impl Drag {
             layout.scale_percent_at(pointer)
         };
         let distance = |scale_percent: u32| {
-            if options.snap {
-                scaled(SNAP_DISTANCE, scale_percent)
-            } else {
-                0
-            }
+            options
+                .snap
+                .map_or(0, |distance| scaled(u32::from(distance), scale_percent))
         };
         match self.grip {
             Grip::Move => {
@@ -412,17 +411,18 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::snap::SNAP_DISTANCE;
 
     const FREE: DragOptions = DragOptions {
-        snap: false,
+        snap: None,
         lock_aspect: false,
     };
     const SNAP: DragOptions = DragOptions {
-        snap: true,
+        snap: Some(SNAP_DISTANCE),
         lock_aspect: false,
     };
     const LOCKED: DragOptions = DragOptions {
-        snap: true,
+        snap: Some(SNAP_DISTANCE),
         lock_aspect: true,
     };
 
@@ -862,7 +862,7 @@ mod tests {
             let layout = one_monitor();
             let pointer = point(start.x, start.y);
             let drag = Drag::begin(Grip::Resize(held), start, pointer, &layout, Vec::new());
-            let options = DragOptions { snap: false, lock_aspect: lock };
+            let options = DragOptions { snap: None, lock_aspect: lock };
             let to = point(pointer.x.saturating_add(dx), pointer.y.saturating_add(dy));
             let frame = drag.frame_at(to, &layout, options);
             let sides = FRAME_MIN_SIDE..=FRAME_MAX_SIDE;

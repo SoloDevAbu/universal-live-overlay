@@ -39,6 +39,8 @@ needs a line here saying why it is safe to sell with.
 | objc2-foundation | macOS Foundation | MIT |
 | objc2-app-kit, objc2-screen-capture-kit, objc2-metal, objc2-quartz-core, objc2-core-foundation, objc2-core-graphics, objc2-core-media, objc2-core-video, objc2-io-surface | macOS windows, capture and GPU rendering APIs | Zlib OR Apache-2.0 OR MIT |
 | libc | System calls on macOS | MIT OR Apache-2.0 |
+| ed25519-dalek | Checks the signature of license keys | BSD-3-Clause |
+| data-encoding | The base32 text form of license keys | MIT |
 | react, react-dom | UI | MIT |
 | @tauri-apps/api | Frontend side of IPC | MIT OR Apache-2.0 |
 | react-router | Navigation between screens | MIT |
@@ -52,5 +54,6 @@ is generated for the installers in Phase 12.
 ## Development-only tools
 
 Vite, Vitest, TypeScript, Tailwind CSS, Biome, Testing Library, jsdom, Tauri CLI, cargo-deny,
-proptest (property tests of the snapping, drag and zoom arithmetic in `ulo-core`; MIT or Apache-2.0).
+proptest (property tests of the snapping, drag and zoom arithmetic in `ulo-core`; MIT or Apache-2.0),
+getrandom (throwaway signing keys in tests; MIT or Apache-2.0).
 `ulo-bench` (the benchmark harness) is a development tool and is not shipped.

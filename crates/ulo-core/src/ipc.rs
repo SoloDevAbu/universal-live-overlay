@@ -85,6 +85,12 @@ pub enum ErrorCode {
     /// The system refused the key combination, usually because another
     /// program has it.
     ShortcutUnavailable,
+    /// The user's version of the app does not include this. The message
+    /// says what and is made for the user.
+    NeedsPro,
+    /// The license key was not accepted. The message says why and is made
+    /// for the user.
+    LicenseInvalid,
 }
 
 /// Result of the `capture_status` command: what the system can do and

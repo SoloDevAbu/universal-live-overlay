@@ -5,6 +5,7 @@ import { listOverlays, type OverlayInfo } from "@/ipc/commands";
 import { onIpcEvent } from "@/ipc/events";
 import { applyTheme } from "@/lib/theme";
 import { useAppInfoStore } from "@/stores/appInfo";
+import { useLicenseStore } from "@/stores/license";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
 import { useStorageStore } from "@/stores/storage";
@@ -25,6 +26,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     void useAppInfoStore.getState().load();
     void useSettingsStore.getState().load();
     void useStorageStore.getState().load();
+    void useLicenseStore.getState().load();
     closeLeftoverPreview();
 
     // The event only reports changes, so overlays that exist before this

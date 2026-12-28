@@ -36,4 +36,9 @@ lostReason: SessionEndReason | null,
  * The overlay is off the screen because privacy mode is on, not
  * because the user hid it. It comes back when privacy mode ends.
  */
-hiddenByPrivacyMode: boolean, };
+hiddenByPrivacyMode: boolean, 
+/**
+ * The capture screen's live preview. Lists of the user's overlays and
+ * everything that saves overlays leave it out.
+ */
+preview: boolean, };

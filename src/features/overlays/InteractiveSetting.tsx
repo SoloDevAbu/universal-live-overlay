@@ -1,6 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
-import { Button, Dialog, SettingRow, Switch } from "@/components/ui";
+import { Button, Dialog, Switch } from "@/components/ui";
+import { ProSettingRow } from "@/features/license/ProSettingRow";
 import type { InputRefusal } from "@/ipc/bindings/InputRefusal";
 import type { OverlayInfo, OverlayPatch } from "@/ipc/commands";
 import { useAppInfoStore } from "@/stores/appInfo";
@@ -50,7 +51,9 @@ export function InteractiveSetting({ overlay, change }: InteractiveSettingProps)
   const refused = overlay.interactive ? overlay.inputRefused : null;
 
   return (
-    <SettingRow
+    <ProSettingRow
+      feature="interactiveMode"
+      onReset={overlay.interactive ? () => change({ interactive: false }) : undefined}
       label="Interactive"
       description={
         <>
@@ -89,7 +92,7 @@ export function InteractiveSetting({ overlay, change }: InteractiveSettingProps)
           />
         </>
       )}
-    </SettingRow>
+    </ProSettingRow>
   );
 }
 

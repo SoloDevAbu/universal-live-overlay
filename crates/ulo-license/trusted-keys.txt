@@ -1,0 +1,8 @@
+# Public keys that license keys may be signed with: 64 hexadecimal digits,
+# one key per line. A public key is no secret. The private key that belongs
+# to it is, and must never be in this repository.
+#
+# There is no key yet: the owner makes the pair before the first release with
+#   node scripts/license-keys.mjs keypair
+# and puts the public half here. Until then this app accepts no license key.
+# See docs/LICENSING.md.
