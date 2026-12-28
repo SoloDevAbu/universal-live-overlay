@@ -38,7 +38,14 @@ impl TestApp {
             std::env::temp_dir().join(format!("ulo-ipc-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("create temp dir");
+        Self::start_in(directory, create_backend)
+    }
 
+    /// The app on a data directory that may hold data from an earlier run.
+    fn start_in<B: CaptureBackend + 'static>(
+        directory: std::path::PathBuf,
+        create_backend: impl FnOnce(EventSink) -> B,
+    ) -> Self {
         let app = crate::with_commands(mock_builder())
             .build(crate::context())
             .expect("build app");
@@ -58,6 +65,16 @@ impl TestApp {
             announced,
             directory,
         }
+    }
+
+    /// Ends the app and starts it again on the same data.
+    fn restart<B: CaptureBackend + 'static>(
+        mut self,
+        create_backend: impl FnOnce(EventSink) -> B,
+    ) -> Self {
+        let directory = std::mem::take(&mut self.directory);
+        drop(self);
+        Self::start_in(directory, create_backend)
     }
 
     /// Calls a command the way `invoke(cmd, args)` does.
@@ -105,7 +122,10 @@ impl TestApp {
 
 impl Drop for TestApp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+        // Empty after a restart, which keeps the data.
+        if !self.directory.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
     }
 }
 
@@ -597,4 +617,269 @@ fn recording_can_be_switched_through_ipc() {
         app.ok("shortcuts_set_recording", json!({ "active": false })),
         Value::Null
     );
+}
+
+// Phase 8: saved layouts and lost sources.
+
+/// Two overlays, one of them with a shortcut of its own, saved as "Work".
+fn save_work(app: &TestApp) -> (Vec<Value>, Value) {
+    let video = json!({ "request": {
+        "target": { "kind": "window", "id": 101 },
+        "name": "Video",
+        "crop": { "x": 10, "y": 20, "width": 300, "height": 200 },
+    } });
+    let monitor = json!({ "request": {
+        "target": { "kind": "monitor", "id": 2 },
+        "name": "Second screen",
+        "sensitive": true,
+    } });
+    let ids: Vec<Value> = [video, monitor]
+        .into_iter()
+        .map(|request| app.ok("overlay_create", request)["id"].clone())
+        .collect();
+    app.ok(
+        "shortcut_set",
+        json!({ "action": format!("overlay:{}:toggle", ids[0]), "accelerator": "Alt+1" }),
+    );
+    let layout = app.ok("layout_save", json!({ "name": " Work ", "overlays": ids }));
+    (ids, layout)
+}
+
+/// The accelerator of the overlay with this id.
+fn accelerator_of(app: &TestApp, id: &Value) -> Value {
+    let list = app.ok("shortcuts_list", json!({}));
+    shortcut(&list, &format!("overlay:{id}:toggle"))["accelerator"].clone()
+}
+
+#[test]
+fn a_layout_is_saved_listed_and_described() {
+    let app = TestApp::start("layout-save");
+    let changes = app.listen(ulo_core::ipc::LAYOUTS_CHANGED_EVENT);
+    assert_eq!(app.ok("layouts_list", json!({})), json!([]));
+    let (_, layout) = save_work(&app);
+    assert_eq!(layout["name"], "Work");
+    assert_eq!(layout["overlayCount"], 2);
+    assert!(layout["createdAt"].is_i64() && layout["lastUsedAt"].is_i64());
+    let list = json!([layout]);
+    assert_eq!(app.ok("layouts_list", json!({})), list);
+    assert_eq!(changes.recv_timeout(Duration::from_secs(10)), Ok(list));
+
+    let details = app.ok("layout_details", json!({ "id": layout["id"] }));
+    assert_eq!(details["layout"], layout);
+    assert_eq!(details["unreadableItems"], 0);
+    let video = &details["items"][0];
+    assert_eq!(video["name"], "Video");
+    assert_eq!(video["source"]["label"], "Sample video");
+    assert_eq!(
+        video["source"]["target"],
+        json!({ "kind": "window", "id": 0 })
+    );
+    assert_eq!(video["crop"]["width"], 300);
+    assert_eq!(video["shortcut"], "Alt+1");
+    assert_eq!(details["items"][1]["sensitive"], true);
+    assert_eq!(details["items"][1]["shortcut"], Value::Null);
+}
+
+#[test]
+fn restoring_replaces_what_is_open_and_brings_the_shortcut_back() {
+    let app = TestApp::start("layout-restore");
+    let (old, layout) = save_work(&app);
+    let restored = app.ok("layout_restore", json!({ "id": layout["id"] }));
+    assert_eq!(
+        restored,
+        json!({ "connected": 2, "waiting": 0, "failed": 0, "shortcutsLost": 0 })
+    );
+    let open = app.ok("overlay_list", json!({}));
+    let open = open.as_array().expect("a list");
+    assert_eq!(open.len(), 2);
+    assert!(open.iter().all(|overlay| !old.contains(&overlay["id"])));
+    assert_eq!(open[0]["config"]["name"], "Video");
+    assert_eq!(open[0]["config"]["crop"]["width"], 300);
+    assert_eq!(open[0]["state"], "live");
+    assert_eq!(accelerator_of(&app, &open[0]["id"]), "Alt+1");
+
+    // Beside what is open, the combination already has its use.
+    let again = json!({ "id": layout["id"], "keepOpen": true });
+    assert_eq!(
+        app.ok("layout_restore", again),
+        json!({ "connected": 2, "waiting": 0, "failed": 0, "shortcutsLost": 1 })
+    );
+    let all = app.ok("overlay_list", json!({}));
+    assert_eq!(all.as_array().map(Vec::len), Some(4));
+    assert_eq!(accelerator_of(&app, &open[0]["id"]), "Alt+1");
+}
+
+#[test]
+fn a_layout_can_be_changed_ordered_and_deleted() {
+    let app = TestApp::start("layout-edit");
+    let (ids, work) = save_work(&app);
+    let play = app.ok(
+        "layout_save",
+        json!({ "name": "Play", "overlays": [ids[1]] }),
+    );
+
+    let renamed = app.ok(
+        "layout_rename",
+        json!({ "id": play["id"], "name": "Games" }),
+    );
+    assert_eq!(renamed["name"], "Games");
+    let order = json!({ "ids": [play["id"], work["id"]] });
+    let list = app.ok("layouts_reorder", order);
+    assert_eq!(list[0]["name"], "Games");
+    assert_eq!(list[1]["name"], "Work");
+
+    let updated = app.ok(
+        "layout_update",
+        json!({ "id": play["id"], "overlays": ids }),
+    );
+    assert_eq!(updated["overlayCount"], 2);
+    let details = app.ok("layout_details", json!({ "id": play["id"] }));
+    let item = json!({ "id": play["id"], "item": details["items"][0]["id"] });
+    let left = app.ok("layout_item_remove", item.clone());
+    assert_eq!(left["layout"]["overlayCount"], 1);
+    assert_eq!(left["items"][0]["name"], "Second screen");
+    let error = app.invoke("layout_item_remove", item).expect_err("gone");
+    assert_eq!(error["code"], "layoutNotFound");
+
+    app.ok("layout_delete", json!({ "id": play["id"] }));
+    let list = app.ok("layouts_list", json!({}));
+    assert_eq!(list.as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn layout_commands_reject_what_they_cannot_use() {
+    let app = TestApp::start("layout-errors");
+    let (ids, work) = save_work(&app);
+    let missing = json!({ "id": 99, "name": "x", "overlays": ids, "item": 1 });
+    for command in [
+        "layout_update",
+        "layout_rename",
+        "layout_delete",
+        "layout_details",
+        "layout_item_remove",
+        "layout_restore",
+    ] {
+        let error = app.invoke(command, missing.clone()).expect_err(command);
+        assert_eq!(error["code"], "layoutNotFound", "{command}");
+    }
+    let cases = [
+        (json!({ "name": "", "overlays": ids }), "invalidInput"),
+        (json!({ "name": "New", "overlays": [] }), "invalidInput"),
+        (json!({ "name": "New", "overlays": [77] }), "notFound"),
+        (
+            json!({ "name": "WORK", "overlays": ids }),
+            "layoutNameTaken",
+        ),
+    ];
+    for (arguments, code) in cases {
+        let error = app.invoke("layout_save", arguments).expect_err(code);
+        assert_eq!(error["code"], code);
+    }
+    let error = app
+        .invoke("layouts_reorder", json!({ "ids": [] }))
+        .expect_err("a layout is missing");
+    assert_eq!(error["code"], "invalidInput");
+    assert_eq!(app.ok("layouts_list", json!({})), json!([work]));
+    assert_eq!(app.next_announcement().as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn the_last_layout_opens_with_the_app_when_the_user_wants_it() {
+    let app = TestApp::start("layout-startup");
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "restoreLastLayout": true } }),
+    );
+    let (ids, _) = save_work(&app);
+    app.ok(
+        "layout_save",
+        json!({ "name": "Other", "overlays": [ids[1]] }),
+    );
+    let work = app.ok("layouts_list", json!({}))[0]["id"].clone();
+    // Both were used within one second. The later one counts.
+    app.ok("layout_restore", json!({ "id": work }));
+
+    // One of its windows is not open at the next start.
+    let app = app.restart(|events| {
+        let backend = FakeBackend::with_events(events);
+        let mut sources = ulo_core::engine::fake::sample_sources();
+        sources.windows.clear();
+        backend.handle().set_sources(sources);
+        backend
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let open = loop {
+        let open = app.ok("overlay_list", json!({}));
+        if open.as_array().is_some_and(|list| !list.is_empty()) {
+            break open;
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing was opened");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let find = |name: &str| {
+        open.as_array()
+            .expect("a list")
+            .iter()
+            .find(|overlay| overlay["config"]["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is open"))
+    };
+    assert_eq!(find("Second screen")["state"], "live");
+    assert_eq!(find("Video")["state"], "sourceLost");
+    assert_eq!(find("Video")["lostReason"], "notRestored");
+}
+
+#[test]
+fn a_lost_overlay_is_reconnected_by_itself_or_by_the_user() {
+    let mut fake = None;
+    let app = TestApp::start_on("reconnect", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    let fake = fake.expect("backend was created");
+    let request = json!({ "request": { "target": { "kind": "window", "id": 101 } } });
+    let id = app.ok("overlay_create", request)["id"].clone();
+    app.next_announcement();
+
+    let close = |id| {
+        let mut sources = ulo_core::engine::fake::sample_sources();
+        sources.windows.remove(0);
+        fake.set_sources(sources);
+        let target = ulo_core::engine::CaptureTarget::window(id);
+        let session = fake.session_for(target).expect("session").id;
+        fake.end_session(session, ulo_core::engine::SessionEndReason::SourceClosed);
+        assert_eq!(app.next_announcement()[0]["state"], "sourceLost");
+    };
+    let open = |id, title: &str| {
+        let mut sources = ulo_core::engine::fake::sample_sources();
+        sources.windows[0].id = id;
+        sources.windows[0].title = title.into();
+        fake.set_sources(sources);
+    };
+
+    close(101);
+    open(201, "Sample video");
+    let back = app.next_announcement();
+    assert_eq!(back[0]["state"], "live");
+    assert_eq!(back[0]["config"]["source"]["target"]["id"], 201);
+
+    close(201);
+    open(301, "Sample video, part 2");
+    let error = app
+        .invoke("overlay_reconnect", json!({ "id": id }))
+        .expect_err("it is not certain");
+    assert_eq!(error["code"], "sourceUnavailable");
+    let candidates = app.ok("overlay_recovery_candidates", json!({ "id": id }));
+    assert_eq!(
+        candidates[0],
+        json!({
+            "target": { "kind": "window", "id": 301 },
+            "label": "Sample video, part 2",
+            "appName": "Player",
+            "likeness": "similar",
+        })
+    );
+    let target = candidates[0]["target"].clone();
+    let back = app.ok("overlay_reconnect", json!({ "id": id, "target": target }));
+    assert_eq!(back["state"], "live");
 }

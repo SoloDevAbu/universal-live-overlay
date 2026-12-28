@@ -6,6 +6,7 @@ mod commands;
 mod desktop;
 #[cfg(test)]
 mod ipc_tests;
+mod layouts;
 mod overlays;
 mod platform;
 mod shortcuts;
@@ -19,10 +20,11 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime};
 use ulo_core::Settings;
 use ulo_core::engine::{CaptureBackend, EventSink};
-use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
+use ulo_core::ipc::{LAYOUTS_CHANGED_EVENT, OVERLAYS_CHANGED_EVENT};
 use ulo_core::shortcuts::SHORTCUTS_CHANGED_EVENT;
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::layouts::LayoutService;
 use crate::overlays::{EngineHost, OverlayService};
 use crate::shortcuts::{HotkeyRegistrar, ShortcutService};
 use crate::startup::AutoLaunch;
@@ -192,6 +194,23 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     shortcuts.retain_overlays(&[]);
     let queue = ActionQueue::start(host.clone(), shortcuts.clone(), services.shell)?;
 
+    let storage_handle = app.handle().clone();
+    let events_handle = app.handle().clone();
+    let layouts = Arc::new(LayoutService::new(
+        host.clone(),
+        shortcuts.clone(),
+        Box::new(move |work| work(&storage_handle.state::<AppState>().storage())),
+        Box::new(move |layouts| {
+            if let Err(error) = events_handle.emit(LAYOUTS_CHANGED_EVENT, layouts) {
+                tracing::warn!(%error, "could not announce the layouts");
+            }
+        }),
+    ));
+    if settings.restore_last_layout {
+        layouts::restore_last_in_background(layouts.clone())?;
+    }
+
+    app.manage(layouts);
     app.manage(host);
     app.manage(shortcuts);
     app.manage(queue);
@@ -216,6 +235,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::overlay_create,
         commands::overlay_update,
         commands::overlay_close,
+        commands::overlay_recovery_candidates,
+        commands::overlay_reconnect,
         commands::overlays_bring_on_screen,
         commands::privacy_mode_get,
         commands::privacy_mode_set,
@@ -225,5 +246,14 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::shortcut_reset,
         commands::shortcuts_reset_all,
         commands::shortcuts_set_recording,
+        commands::layouts_list,
+        commands::layout_save,
+        commands::layout_update,
+        commands::layout_rename,
+        commands::layouts_reorder,
+        commands::layout_delete,
+        commands::layout_details,
+        commands::layout_item_remove,
+        commands::layout_restore,
     ])
 }
