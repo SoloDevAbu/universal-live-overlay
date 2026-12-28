@@ -506,8 +506,15 @@ fn one_of_two_equal_monitors_is_waited_for_under_its_id() {
     fake.set_sources(asleep);
     assert!(!engine.recover());
     assert!(info(&engine, overlay.id).looks_for_source);
+    assert!(!engine.recover());
+    assert!(engine.recover(), "it is not waited for without end");
+    assert!(!info(&engine, overlay.id).looks_for_source);
+    assert_eq!(engine.recovery_wanted(), None);
+    // The system tells when it is back.
     fake.set_sources(twins);
+    engine.handle_event(BackendEvent::DesktopChanged);
     assert!(engine.recover());
+    assert_eq!(info(&engine, overlay.id).state, OverlayState::Live);
 }
 
 #[test]
@@ -1125,7 +1132,7 @@ fn a_layout_made_for_a_missing_monitor_opens_within_reach() {
 
 #[test]
 fn a_new_resolution_limits_a_crop_to_what_is_left() {
-    let area = Rect::new(1000, 500, 800, 500);
+    let area = Rect::new(1000, 400, 500, 500);
     let small = Size::new(1280, 720);
     for changes_while_live in [true, false] {
         let (mut engine, fake) = setup();
@@ -1164,7 +1171,7 @@ fn a_new_resolution_limits_a_crop_to_what_is_left() {
             let back = engine
                 .reconnect_overlay_to(overlay.id, CaptureTarget::monitor(5))
                 .expect("the user says so");
-            assert_eq!(back.config.crop, Some(Rect::new(1000, 500, 280, 220)));
+            assert_eq!(back.config.crop, Some(Rect::new(1000, 400, 280, 320)));
         }
     }
 }

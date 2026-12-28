@@ -191,8 +191,12 @@ impl Capabilities {
     ) -> Result<(), NeedsPro> {
         let is_monitor =
             |config: &OverlayConfig| matches!(config.source.target, CaptureTarget::Monitor { .. });
-        let covers =
-            |crop: Rect, size: Size| crop.width >= size.width && crop.height >= size.height;
+        // A crop can reach beyond a source that has become smaller. One that
+        // lies outside altogether is not applied: the whole source is shown.
+        let covers = |crop: Rect, size: Size| {
+            crop.clamped_to(Rect::new(0, 0, size.width, size.height))
+                .is_none_or(|seen| seen.width >= size.width && seen.height >= size.height)
+        };
         // Only the same monitor is something the overlay already had.
         let same_source = before.filter(|config| config.source.target == after.source.target);
 
@@ -554,6 +558,13 @@ mod tests {
         assert_eq!(FREE.check_overlay(Some(&smaller), &region, SIZE), refused);
         assert_eq!(FREE.check_overlay(None, &smaller, SIZE), Ok(()));
         assert_eq!(PRO.check_overlay(None, &region, SIZE), Ok(()));
+        // What counts is what can be seen of it, on a monitor that has become
+        // smaller than the region reaches.
+        let mut beyond = region.clone();
+        beyond.crop = Some(Rect::new(600, 300, 1920, 1080));
+        assert_eq!(FREE.check_overlay(None, &beyond, SIZE), Ok(()));
+        beyond.crop = Some(Rect::new(1920, 0, 100, 100));
+        assert_eq!(FREE.check_overlay(None, &beyond, SIZE), refused);
         // All of a window is free.
         let mut mirrored = window();
         mirrored.crop = region.crop;

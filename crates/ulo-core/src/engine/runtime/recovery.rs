@@ -461,16 +461,15 @@ impl<B: CaptureBackend> Engine<B> {
 
     /// Gives up on an overlay whose capture had failed when its window has
     /// been closed since and could be mistaken for another one: it was only
-    /// to be found under its old id. A monitor can come back under its id.
+    /// to be found under its old id. A monitor can come back under its id,
+    /// so its absence counts like a failed attempt: that ends the looking,
+    /// and the next change of the desktop starts it again.
     fn notice_closing(&mut self, id: OverlayId) {
         let Some(entry) = self.overlays.get_mut(&id) else {
             return;
         };
         let source = &entry.config.source;
-        if source.ambiguous
-            && !source.target.is_monitor()
-            && entry.lost != Some(SessionEndReason::NotRestored)
-        {
+        if source.ambiguous && entry.lost != Some(SessionEndReason::NotRestored) {
             let gone = match self.backend.source_info(source.target) {
                 Ok(now) => {
                     // Some minimized windows do not say whose they are.
@@ -479,7 +478,9 @@ impl<B: CaptureBackend> Engine<B> {
                 }
                 Err(error) => error == BackendError::SourceNotFound,
             };
-            if gone {
+            if gone && source.target.is_monitor() {
+                entry.recovery.failures += 1;
+            } else if gone {
                 entry.lost = Some(SessionEndReason::SourceClosed);
             }
         }
