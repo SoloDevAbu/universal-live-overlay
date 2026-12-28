@@ -28,6 +28,8 @@ import type { ShortcutStatus } from "./bindings/ShortcutStatus";
 import type { SourceCandidate } from "./bindings/SourceCandidate";
 import type { SourceList } from "./bindings/SourceList";
 import type { StorageStatus } from "./bindings/StorageStatus";
+import type { SystemPermission } from "./bindings/SystemPermission";
+import type { UpdateStatus } from "./bindings/UpdateStatus";
 
 export type {
   AppInfo,
@@ -43,6 +45,7 @@ export type {
   SettingsPatch,
   SourceList,
   StorageStatus,
+  UpdateStatus,
 };
 
 /** Narrows an unknown rejection to the error shape every command returns. */
@@ -339,4 +342,61 @@ export function removeLayoutItem(id: number, item: number): Promise<LayoutDetail
  */
 export function restoreLayout(id: number, keepOpen: boolean): Promise<LayoutRestoreResult> {
   return invoke<LayoutRestoreResult>("layout_restore", { id, keepOpen });
+}
+
+// First start, permissions, help and updates (Phase 11).
+
+/** Whether to show the introduction: the user has neither finished nor skipped it. */
+export function isOnboardingNeeded(): Promise<boolean> {
+  return invoke<boolean>("onboarding_needed");
+}
+
+/**
+ * Records that the user has finished or skipped the introduction. From now on
+ * the app may look for updates by itself, if the setting is on.
+ */
+export function finishOnboarding(): Promise<void> {
+  return invoke<void>("onboarding_finish");
+}
+
+/**
+ * Opens the page of the system settings where the user gives the permission.
+ * Rejects with `unsupported` on a system that does not ask for it.
+ */
+export function openPermissionSettings(permission: SystemPermission): Promise<void> {
+  return invoke<void>("permission_settings_open", { permission });
+}
+
+/** Closes every overlay and starts the app again. A new permission takes effect then. */
+export function restartApp(): Promise<void> {
+  return invoke<void>("app_restart");
+}
+
+/** Shows the folder with the log file. The app never sends it anywhere. */
+export function openLogs(): Promise<void> {
+  return invoke<void>("logs_open");
+}
+
+/** How far an update is. Later changes arrive as "updates:changed". */
+export function getUpdateStatus(): Promise<UpdateStatus> {
+  return invoke<UpdateStatus>("update_status");
+}
+
+/**
+ * Looks for a new version now. Resolves at once; the answer arrives as
+ * "updates:changed". Rejects with `updatesOff` when the setting is off and
+ * with `unsupported` in a build without updates. So does the next one.
+ */
+export function checkForUpdate(): Promise<UpdateStatus> {
+  return invoke<UpdateStatus>("update_check");
+}
+
+/** Downloads the new version that was found. */
+export function downloadUpdate(): Promise<UpdateStatus> {
+  return invoke<UpdateStatus>("update_download");
+}
+
+/** Closes every overlay, installs the downloaded version and starts it. */
+export function installUpdate(): Promise<UpdateStatus> {
+  return invoke<UpdateStatus>("update_install");
 }

@@ -7,9 +7,11 @@ import { applyTheme } from "@/lib/theme";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useLayoutsStore } from "@/stores/layouts";
 import { useLicenseStore } from "@/stores/license";
+import { useOnboardingStore } from "@/stores/onboarding";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
 import { useStorageStore } from "@/stores/storage";
+import { useUpdatesStore } from "@/stores/updates";
 
 /**
  * Everything the screens rely on that lives outside the router: tooltips,
@@ -28,8 +30,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
     void useSettingsStore.getState().load();
     void useStorageStore.getState().load();
     void useLicenseStore.getState().load();
+    void useOnboardingStore.getState().load();
     closeLeftoverPreview();
     const stopFollowingLayouts = useLayoutsStore.getState().follow();
+    const stopFollowingUpdates = useUpdatesStore.getState().follow();
 
     // The event only reports changes, so overlays that exist before this
     // window listens (a reload, a window opened later) are asked for once.
@@ -55,6 +59,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       current = false;
       stopListening();
       stopFollowingLayouts();
+      stopFollowingUpdates();
     };
   }, []);
 

@@ -1,8 +1,8 @@
 // End-to-end smoke test of the real desktop app on Windows.
 //
 // It starts the app's debug build, drives its window through the WebDriver
-// protocol and walks the main flow against the real capture engine: unlock Pro
-// with a license key, list the sources, preview a monitor, create an overlay,
+// protocol and walks the main flow against the real capture engine, with the
+// app cut off from the network: the introduction, unlock Pro with a license key, list the sources, preview a monitor, create an overlay,
 // freeze it, remove it, and check that a setting survives a reload. Screenshots of each stage are
 // written to the output folder.
 //
@@ -24,12 +24,14 @@
 // macOS has no WebDriver for WKWebView, so its flows are covered by the
 // command tests in src-tauri/src/ipc_tests.rs.
 import { execFileSync, spawn } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import {
+  copyFileSync,
   createReadStream,
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -43,10 +45,24 @@ const FRONTEND_PORT = 1420;
 const DRIVER_PORT = 4445;
 /** Where the app's webview offers the debugging protocol the driver attaches to. */
 const DEBUG_PORT = 9515;
+/** An update server that never answers: names under `.invalid` do not exist. */
+const NO_SERVER = "https://updates.invalid/latest.json";
+
+/**
+ * A key for update packages in the form the updater takes, made for this
+ * build and thrown away: without a key and a server the app offers no
+ * updates, and nothing is ever signed with this one.
+ */
+function throwawayUpdateKey() {
+  const spki = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" });
+  const key = Buffer.concat([Buffer.from("Ed"), randomBytes(8), spki.subarray(-32)]);
+  const file = `untrusted comment: end-to-end test\n${key.toString("base64")}\n`;
+  return Buffer.from(file).toString("base64");
+}
 
 // `--tauri-config` prints what the app under test is built with (through the
 // TAURI_CONFIG variable): the main window as configured, with the webview's
-// debugging port open. The webview takes its arguments from the app, and the
+// debugging port open, and an update server that cannot be reached. The webview takes its arguments from the app, and the
 // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS variable is not applied on top of
 // them, so the port has to be compiled into the test build. The release
 // build never has it.
@@ -59,7 +75,10 @@ if (process.argv[2] === "--tauri-config") {
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection " +
     `--remote-debugging-port=${DEBUG_PORT}`;
   console.log(
-    JSON.stringify({ app: { windows: [{ ...main, additionalBrowserArgs: args }, ...others] } }),
+    JSON.stringify({
+      app: { windows: [{ ...main, additionalBrowserArgs: args }, ...others] },
+      plugins: { updater: { pubkey: throwawayUpdateKey(), endpoints: [NO_SERVER] } },
+    }),
   );
   process.exit(0);
 }
@@ -170,6 +189,69 @@ function describeApp(pid) {
       console.error(`[e2e] ${name}: could not be read: ${error.message.split("\n")[0]}`);
     }
   }
+}
+
+// ----------------------------------------------------------------- network
+
+const FIREWALL_RULES = "ULO end-to-end test";
+
+/** Whether the program (a copy of curl) gets an answer from outside this machine. */
+function reachesNetwork(program) {
+  try {
+    execFileSync(program, ["-sS", "-m", "10", "-o", "NUL", "https://github.com"], {
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Cuts the app and its webview off from the network, so that the whole flow
+ * proves that the app works without one. Only on a CI machine: this changes
+ * the firewall. What the app does on this machine itself (the page server
+ * and the debugging port) does not pass the firewall.
+ *
+ * Returns what puts everything back.
+ */
+function cutOffNetwork() {
+  if (!process.env.CI) {
+    log("not a CI machine: the network stays as it is");
+    return () => {};
+  }
+  const off = powershell(
+    "(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Name -join ','",
+  );
+  const restore = () => {
+    powershell(`Remove-NetFirewallRule -Group '${FIREWALL_RULES}' -ErrorAction SilentlyContinue`);
+    if (off) powershell(`Set-NetFirewallProfile -Name ${off} -Enabled False`);
+  };
+  // Blocked like the app, to see that the rules do what they say.
+  const probe = join(tmpdir(), "ulo-e2e-probe.exe");
+  try {
+    copyFileSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "curl.exe"), probe);
+    if (!reachesNetwork(probe)) throw new Error("The network check does not work here.");
+    // The rules want the real path, and the temporary folder comes as a short one.
+    const [app, blocked] = [appPath, probe].map((path) =>
+      realpathSync.native(path).replaceAll("'", "''"),
+    );
+    powershell(
+      "$ErrorActionPreference = 'Stop'; " +
+        `$programs = @('${app}', '${blocked}') + @(Get-ChildItem 'C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application' ` +
+        "-Recurse -Filter msedgewebview2.exe | ForEach-Object { $_.FullName }); " +
+        "if ($programs.Count -lt 3) { throw 'the webview was not found' }; " +
+        "foreach ($program in $programs) { New-NetFirewallRule -DisplayName $program " +
+        `-Group '${FIREWALL_RULES}' -Direction Outbound -Action Block -Program $program | Out-Null }`,
+    );
+    if (off) powershell(`Set-NetFirewallProfile -Name ${off} -Enabled True`);
+    if (reachesNetwork(probe)) throw new Error("The firewall rules do not block anything.");
+  } catch (error) {
+    restore();
+    throw error;
+  }
+  log("the app and its webview are cut off from the network");
+  return restore;
 }
 
 // ------------------------------------------------------------------ driver
@@ -358,7 +440,16 @@ function desktopShot(name) {
 // -------------------------------------------------------------------- flow
 
 async function run() {
-  log("the app starts on Home and has talked to the native side");
+  log("the first start opens the introduction, step by step");
+  await find(heading("Welcome to Universal Live Overlay"));
+  await windowShot("0-introduction");
+  await click(button("Continue"));
+  await find(heading("There is always a way back"));
+  await click(button("Continue"));
+  await find(heading("Two choices before you start"));
+  await click(button("Look around first"));
+
+  log("after it the app is on Home and has talked to the native side");
   await find(heading("Home"));
   await find("//p[starts-with(normalize-space(), 'Version ')]");
   await find(`//*[${text("No overlays yet")}]`);
@@ -467,6 +558,15 @@ async function run() {
   // Put it back, so a second run on the same machine starts the same way.
   await click(startup);
   await waitFor("the switch to change back", async () => (await checked()) === before);
+
+  log("without a network the update check says so, and nothing else is in the way");
+  const updates = "//section[.//h2[normalize-space()='Updates']]";
+  // The app may be looking by itself at this moment.
+  await waitFor("the update check to be free", async () =>
+    inSession("GET", `/element/${await find(`${updates}${button("Check now")}`)}/enabled`),
+  );
+  await click(`${updates}${button("Check now")}`);
+  await find(`${updates}//*[@role='alert'][contains(., 'could not be reached')]`);
   await windowShot("5-settings");
 }
 
@@ -515,8 +615,10 @@ async function main() {
   let driver;
   let app;
   let failed = false;
+  let reconnect;
   try {
     driver = await startDriver();
+    reconnect = cutOffNetwork();
     app = await startApp();
     const created = await call("POST", "/session", {
       capabilities: {
@@ -543,6 +645,7 @@ async function main() {
     app?.kill();
     driver?.kill();
     server.close();
+    reconnect?.();
   }
   process.exit(failed ? 1 : 0);
 }

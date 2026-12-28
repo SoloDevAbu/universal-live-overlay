@@ -1256,13 +1256,28 @@ impl Runtime {
         });
     }
 
-    fn want_fresh_frame(&mut self, session: Option<SessionId>) {
+    /// Sees to it that the source sends its present picture soon, unless a
+    /// frame comes by itself. `empty`: an overlay has nothing to show yet.
+    fn want_fresh_frame(&mut self, session: Option<SessionId>, empty: bool) {
         let now = self.now();
+        let due = now + FRESH_FRAME_WAIT;
         if let Some(session) = session.and_then(|id| self.sessions.get_mut(&id))
             && session.capture.is_some()
-            && session.fresh_due.is_none()
         {
-            session.fresh_due = Some(now + FRESH_FRAME_WAIT);
+            if empty {
+                // Not held up by a pause that is meant for overlays which
+                // have a picture, only not the newest.
+                session.restarted_at = None;
+                // A source that was asked keeps its full time to answer: one
+                // that is only slow must not be started anew.
+                let latest = if session.fresh_asked {
+                    now + fresh_frame_answer(session.demand)
+                } else {
+                    due
+                };
+                session.fresh_due = session.fresh_due.map(|earlier| earlier.min(latest));
+            }
+            session.fresh_due.get_or_insert(due);
         }
     }
 
@@ -1655,8 +1670,8 @@ impl Runtime {
             // than the freeze.
             return;
         }
-        let session = state.session;
-        self.want_fresh_frame(session);
+        let (session, empty) = (state.session, state.blank);
+        self.want_fresh_frame(session, empty);
     }
 
     /// Puts the windows back where they belong some time after the monitors
@@ -2318,7 +2333,7 @@ impl Runtime {
         state.pacer.reset();
         let wants_frame = state.spec.visible && (!state.spec.frozen || state.blank);
         if wants_frame {
-            self.want_fresh_frame(Some(session));
+            self.want_fresh_frame(Some(session), true);
         }
         Ok(())
     }

@@ -29,4 +29,11 @@ export const APP_ROUTES: readonly AppRoute[] = [
 /** Reached from the foot of the sidebar and from wherever Pro is mentioned. */
 export const LICENSE_ROUTE: AppRoute = { path: "/license", label: "License", icon: KeyRound };
 
+export const SCREENS: readonly AppRoute[] = [...APP_ROUTES, LICENSE_ROUTE];
+
+/** Whether the native side may ask for the screen at `path`. */
+export function isScreen(path: string): boolean {
+  return SCREENS.some((route) => route.path === path);
+}
+
 export const APP_NAME = "Universal Live Overlay";

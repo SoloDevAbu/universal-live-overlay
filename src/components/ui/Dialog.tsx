@@ -45,7 +45,7 @@ export function Dialog({ open, onOpenChange, title, description, children, foote
                 : document.querySelector<HTMLElement>("main h1");
             target?.focus();
           }}
-          className="-translate-x-1/2 -translate-y-1/2 fixed top-1/2 left-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] animate-pop-in rounded-xl border border-border bg-surface p-5 shadow-popover"
+          className="-translate-x-1/2 -translate-y-1/2 fixed top-1/2 left-1/2 z-50 max-h-[calc(100vh-2rem)] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto animate-pop-in rounded-xl border border-border bg-surface p-5 shadow-popover"
         >
           <RadixDialog.Title className="pr-8 font-semibold text-base">{title}</RadixDialog.Title>
           {description ? (

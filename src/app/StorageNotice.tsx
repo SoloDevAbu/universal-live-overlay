@@ -1,6 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import { Button, Dialog } from "@/components/ui";
 import { useStorageStore } from "@/stores/storage";
+import { useUpdatesStore } from "@/stores/updates";
 
 /**
  * Tells the user when the settings database did not come up well.
@@ -13,6 +14,7 @@ import { useStorageStore } from "@/stores/storage";
 export function StorageNotice() {
   const status = useStorageStore((store) => store.status);
   const acknowledgeRecovery = useStorageStore((store) => store.acknowledgeRecovery);
+  const supportsUpdates = useUpdatesStore((store) => store.status?.supported);
   if (!status) return null;
 
   if (status.health === "recoveredFromCorruption") {
@@ -29,6 +31,9 @@ export function StorageNotice() {
             The file that holds your settings, shortcuts and saved layouts was damaged and could not
             be read. The app has set it aside and started with a new one, so your earlier choices
             are back to their defaults.
+            {supportsUpdates
+              ? " The daily check for updates is on again, too; you can switch it off under Settings."
+              : ""}
             {status.persistent ? "" : " Changes made now will not be kept after the app closes."}
           </>
         }

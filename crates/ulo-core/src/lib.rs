@@ -19,6 +19,7 @@ pub mod settings;
 pub mod shadow;
 pub mod shortcuts;
 pub mod snap;
+pub mod update;
 pub mod view;
 
 pub use geometry::{Point, Rect, Size};

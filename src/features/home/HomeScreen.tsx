@@ -1,4 +1,5 @@
-import { ArrowRight, Layers, LayoutGrid } from "lucide-react";
+import { ArrowRight, Layers, LayoutGrid, ShieldAlert } from "lucide-react";
+import { useEffect } from "react";
 import { Link } from "react-router";
 import { Button, EmptyState, List, ListItem, PageHeader, Section } from "@/components/ui";
 import { useRestoreLayout } from "@/features/layouts/useRestoreLayout";
@@ -9,7 +10,9 @@ import {
   type SourceKind,
   sourceKindOf,
 } from "@/features/overlays/presentation";
+import { useNeedsScreenRecording } from "@/features/permission/ScreenRecordingGuide";
 import { formatDate, overlayCountText } from "@/lib/format";
+import { useCaptureStore } from "@/stores/capture";
 import { byLastUse, useLayoutsStore } from "@/stores/layouts";
 import { useIncludes } from "@/stores/license";
 import { useOverlayList } from "@/stores/overlays";
@@ -26,8 +29,15 @@ const VISIBLE_OVERLAYS = 5;
 export function HomeScreen() {
   const overlays = useOverlayList();
   const layouts = useLayoutsStore((store) => store.layouts);
+  const layoutsUnreadable = useLayoutsStore((store) => store.unreadable);
+  const reloadLayouts = useLayoutsStore((store) => store.reload);
   const { restore, dialog } = useRestoreLayout();
   const hasLayouts = useIncludes("savedLayouts");
+  const needsPermission = useNeedsScreenRecording();
+
+  useEffect(() => {
+    void useCaptureStore.getState().loadStatus();
+  }, []);
 
   return (
     <>
@@ -35,6 +45,19 @@ export function HomeScreen() {
         title="Home"
         description="Turn any part of your screen into a live, floating mini-window."
       />
+
+      {needsPermission ? (
+        <div className="mb-6 flex items-center gap-3 rounded-lg border border-border bg-surface-raised px-3.5 py-2.5 text-sm">
+          <ShieldAlert className="size-4 shrink-0 text-warning" aria-hidden="true" />
+          <p className="min-w-0 flex-1">
+            <span className="font-medium">macOS does not let the app show your screen yet. </span>
+            <span className="text-muted">Overlays need the Screen Recording permission.</span>
+          </p>
+          <Button asChild size="sm">
+            <Link to="/capture">Allow it</Link>
+          </Button>
+        </div>
+      ) : null}
 
       <Section title="Start a capture">
         <ul className="grid grid-cols-3 gap-3">
@@ -115,7 +138,14 @@ export function HomeScreen() {
             ) : null
           }
         >
-          {layouts.length === 0 ? (
+          {layoutsUnreadable && layouts.length === 0 ? (
+            <EmptyState
+              icon={<LayoutGrid />}
+              title="Your saved layouts could not be read"
+              description="They have not been changed."
+              action={<Button onClick={() => void reloadLayouts()}>Try again</Button>}
+            />
+          ) : layouts.length === 0 ? (
             <EmptyState
               icon={<LayoutGrid />}
               title="No saved layouts"

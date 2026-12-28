@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SAMPLE_SOURCES } from "@/dev/fakeBackend";
 import { emergencyRecover } from "@/ipc/commands";
@@ -476,6 +476,26 @@ describe("Capture selector: permission and failures", () => {
     expect(await windowList()).toBeInTheDocument();
     // The system's prompt is asked for once only.
     expect(backend.callsOf("capture_request_permission")).toHaveLength(1);
+  });
+
+  it("keeps the instructions and the focus while it looks again", async () => {
+    const backend = mockBackend({ appInfo: { platform: "macos" }, permission: "denied" });
+    renderApp("/capture");
+    const restart = await screen.findByRole("button", { name: "Quit and reopen" });
+    restart.focus();
+
+    // Back from System Settings: the app looks again by itself.
+    const release = backend.hold("sources_list");
+    const before = backend.callsOf("sources_list").length;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(backend.callsOf("sources_list").length).toBe(before + 1));
+    expect(restart).toBeInTheDocument();
+    expect(restart).toHaveFocus();
+    release();
+    await waitFor(() => expect(backend.callsOf("capture_status").length).toBeGreaterThan(1));
+    expect(restart).toHaveFocus();
   });
 
   it("offers to try again when the list cannot be read", async () => {

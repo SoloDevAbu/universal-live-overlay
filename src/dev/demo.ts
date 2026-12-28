@@ -3,10 +3,12 @@
  * memory, with a few overlays and layouts already there. Loaded only in
  * development, by opening the app with "?demo" (see main.tsx), so none of it
  * is part of a release build. Add "&platform=macos", "&permission=denied",
- * "&tier=free" or "&storage=recoveredFromCorruption" to see those states.
+ * "&tier=free", "&storage=recoveredFromCorruption", "&introduction" or
+ * "&update=available" (or another stage) to see those states.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { AppInfo, PermissionState, StorageStatus } from "@/ipc/commands";
+import type { AppInfo, PermissionState, StorageStatus, UpdateStatus } from "@/ipc/commands";
+import { INTRODUCED_HINT_KEY } from "@/stores/onboarding";
 import { installFakeBackend, SAMPLE_SOURCES } from "./fakeBackend";
 
 export function loadDemoData(): void {
@@ -17,7 +19,19 @@ export function loadDemoData(): void {
   const empty = params.has("empty");
   const tier = params.get("tier") === "free" ? "free" : "pro";
 
+  const stage = params.get("update") as UpdateStatus["stage"] | null;
+  // The page may have been opened before with the introduction finished.
+  if (params.has("introduction")) localStorage.removeItem(INTRODUCED_HINT_KEY);
+
   const backend = installFakeBackend({
+    introduced: !params.has("introduction"),
+    updates: stage
+      ? {
+          stage,
+          update: { version: "0.2.0", notes: "Overlays open faster.\nFixes for two displays." },
+          progressPercent: stage === "downloading" ? 40 : null,
+        }
+      : {},
     appInfo: { platform, arch: platform === "macos" ? "aarch64" : "x86_64" },
     permission,
     tier,

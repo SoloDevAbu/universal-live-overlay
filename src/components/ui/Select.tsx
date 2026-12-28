@@ -38,7 +38,7 @@ export function Select<T extends string>({
       <RadixSelect.Trigger
         id={id}
         className={cn(
-          "inline-flex h-8 min-w-32 items-center justify-between gap-2 rounded-md border border-border-strong",
+          "inline-flex h-8 min-w-32 items-center justify-between gap-2 rounded-md border border-control",
           "bg-surface px-2.5 text-sm hover:bg-surface-hover disabled:opacity-50",
           className,
         )}

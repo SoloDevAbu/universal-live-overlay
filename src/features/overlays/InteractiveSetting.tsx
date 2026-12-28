@@ -2,6 +2,7 @@ import { TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button, Dialog, Switch } from "@/components/ui";
 import { ProSettingRow } from "@/features/license/ProSettingRow";
+import { openSystemSettings } from "@/features/permission/openSystemSettings";
 import type { InputRefusal } from "@/ipc/bindings/InputRefusal";
 import type { OverlayInfo, OverlayPatch } from "@/ipc/commands";
 import { useAppInfoStore } from "@/stores/appInfo";
@@ -139,6 +140,11 @@ function PermissionDialog({ open, onOpenChange, onGranted }: PermissionDialogPro
       footer={
         <>
           <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          {asked ? (
+            <Button onClick={() => void openSystemSettings("accessibility")}>
+              Open System Settings
+            </Button>
+          ) : null}
           <Button
             variant="primary"
             disabled={busy}

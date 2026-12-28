@@ -242,4 +242,16 @@ describe("Saved layouts", () => {
 
     expect(await screen.findByText("That layout no longer exists.")).toBeInTheDocument();
   });
+
+  it("does not call layouts that cannot be read empty, and reads them on request", async () => {
+    const backend = mockBackend({ layouts: twoLayouts() });
+    backend.failNext("layouts_list", { code: "storage", message: "Unreadable." });
+    const { user } = renderApp("/layouts");
+
+    expect(await screen.findByText("Your saved layouts could not be read")).toBeInTheDocument();
+    expect(screen.queryByText("No saved layouts")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByRole("list", { name: "Saved layouts" })).toBeInTheDocument();
+  });
 });

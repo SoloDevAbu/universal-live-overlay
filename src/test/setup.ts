@@ -1,16 +1,18 @@
 import "@testing-library/jest-dom/vitest";
 import { clearMocks } from "@tauri-apps/api/mocks";
 import { cleanup } from "@testing-library/react";
-import { afterEach } from "vitest";
+import { afterEach, beforeEach } from "vitest";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
 import { useLayoutsStore } from "@/stores/layouts";
 import { useLicenseStore } from "@/stores/license";
+import { INTRODUCED_HINT_KEY, useOnboardingStore } from "@/stores/onboarding";
 import { useOverlaysStore } from "@/stores/overlays";
 import { useSettingsStore } from "@/stores/settings";
 import { useShortcutsStore } from "@/stores/shortcuts";
 import { useStorageStore } from "@/stores/storage";
 import { useToastsStore } from "@/stores/toasts";
+import { useUpdatesStore } from "@/stores/updates";
 
 // Browser APIs the UI primitives use and jsdom does not have.
 class ResizeObserverStub {
@@ -29,12 +31,19 @@ const STORES = [
   useCaptureStore,
   useLayoutsStore,
   useLicenseStore,
+  useOnboardingStore,
   useOverlaysStore,
   useSettingsStore,
   useShortcutsStore,
   useStorageStore,
   useToastsStore,
+  useUpdatesStore,
 ];
+
+// Somebody who has used the app before. Tests of the introduction remove it.
+beforeEach(() => {
+  localStorage.setItem(INTRODUCED_HINT_KEY, "1");
+});
 
 afterEach(() => {
   cleanup();

@@ -4,6 +4,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { WindowErrorBoundary } from "./app/ErrorBoundary";
 import { APP_ROUTES } from "./app/routes";
 import { useLayoutsStore } from "./stores/layouts";
 import { useOverlaysStore } from "./stores/overlays";
@@ -63,6 +64,8 @@ describe("navigation", () => {
     const { user } = renderApp();
 
     await user.tab();
+    expect(screen.getByRole("button", { name: "Skip to content" })).toHaveFocus();
+    await user.tab();
     expect(screen.getByRole("link", { name: "Home" })).toHaveFocus();
     await user.tab();
     await user.tab();
@@ -70,6 +73,16 @@ describe("navigation", () => {
     await user.keyboard("{Enter}");
 
     expect(screen.getByRole("heading", { level: 1, name: "Overlays" })).toBeInTheDocument();
+  });
+
+  it("lets the keyboard skip the navigation", async () => {
+    mockAppInfo();
+    const { user } = renderApp("/settings");
+
+    await user.tab();
+    await user.keyboard("{Enter}");
+
+    expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toHaveFocus();
   });
 
   it("opens screens with Control and a digit", async () => {
@@ -254,6 +267,25 @@ describe("error boundary", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeInTheDocument();
     expect(screen.queryByText("This screen ran into a problem")).not.toBeInTheDocument();
+  });
+});
+
+function Broken(): never {
+  throw new Error("Secret window title");
+}
+
+describe("window error boundary", () => {
+  it("offers to load the window again when everything around the screens fails", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    render(
+      <WindowErrorBoundary>
+        <Broken />
+      </WindowErrorBoundary>,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Your overlays keep running");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Secret");
+    expect(screen.getByRole("button", { name: "Load again" })).toBeEnabled();
   });
 });
 

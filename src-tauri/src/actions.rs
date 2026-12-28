@@ -31,6 +31,9 @@ pub trait Shell: Send {
     fn key_recorded(&self, accelerator: &str);
     /// Ends the process. Every overlay is already closed.
     fn exit(&self);
+    /// Ends the process and starts the app again. Every overlay is already
+    /// closed.
+    fn restart(&self);
 }
 
 /// Where the mouse pointer was when a shortcut was pressed, as the answer
@@ -99,6 +102,8 @@ pub enum Job {
     Recording(bool),
     /// Closes every overlay, then ends the process.
     Quit,
+    /// Closes every overlay, then starts the app anew.
+    Restart,
 }
 
 /// How long the shortcut editor may hold key presses back without asking
@@ -113,8 +118,8 @@ pub struct ActionQueue {
 }
 
 impl ActionQueue {
-    /// Starts the actions thread. It ends after [`Job::Quit`], or when the
-    /// queue is dropped.
+    /// Starts the actions thread. It ends after [`Job::Quit`] or
+    /// [`Job::Restart`], or when the queue is dropped.
     pub fn start(
         host: Arc<dyn OverlayService>,
         shortcuts: Arc<ShortcutService>,
@@ -224,6 +229,11 @@ impl Actions {
             Job::Quit => {
                 self.host.shutdown();
                 self.shell.exit();
+                return Next::Stop;
+            }
+            Job::Restart => {
+                self.host.shutdown();
+                self.shell.restart();
                 return Next::Stop;
             }
         }
@@ -368,6 +378,7 @@ mod tests {
         Show(Option<String>),
         Recorded(String),
         Exit,
+        Restart,
     }
 
     struct RecordingShell(Sender<ShellCall>);
@@ -383,6 +394,10 @@ mod tests {
 
         fn exit(&self) {
             let _ = self.0.send(ShellCall::Exit);
+        }
+
+        fn restart(&self) {
+            let _ = self.0.send(ShellCall::Restart);
         }
     }
 
@@ -877,6 +892,7 @@ mod tests {
             }
             fn key_recorded(&self, _accelerator: &str) {}
             fn exit(&self) {}
+            fn restart(&self) {}
         }
         let rig = Rig::new();
         let (calls, shell) = channel();
@@ -905,15 +921,20 @@ mod tests {
     }
 
     #[test]
-    fn quit_closes_every_overlay_before_the_process_ends() {
-        let rig = Rig::new();
-        rig.overlay(WINDOW, A, false);
-        rig.overlay(MONITOR, B, false);
-        rig.queue.send(Job::Quit);
-        assert_eq!(rig.shell.recv_timeout(WAIT).expect("exit"), ShellCall::Exit);
-        let stats = rig.fake.stats();
-        assert_eq!((stats.live_sessions, stats.live_surfaces), (0, 0));
-        // Later jobs go nowhere and do not panic.
-        rig.queue.send(Job::ShowMainWindow);
+    fn quit_and_restart_close_every_overlay_before_the_process_ends() {
+        for (job, end) in [
+            (Job::Quit, ShellCall::Exit),
+            (Job::Restart, ShellCall::Restart),
+        ] {
+            let rig = Rig::new();
+            rig.overlay(WINDOW, A, false);
+            rig.overlay(MONITOR, B, false);
+            rig.queue.send(job);
+            assert_eq!(rig.shell.recv_timeout(WAIT).expect("the end"), end);
+            let stats = rig.fake.stats();
+            assert_eq!((stats.live_sessions, stats.live_surfaces), (0, 0));
+            // Later jobs go nowhere and do not panic.
+            rig.queue.send(Job::ShowMainWindow);
+        }
     }
 }

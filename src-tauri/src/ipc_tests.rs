@@ -3,19 +3,55 @@
 //! catches a command that was renamed, lost an argument or was never
 //! registered, which no unit test of the functions behind it can.
 
+use std::ffi::{OsStr, OsString};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Listener, WebviewWindow, WebviewWindowBuilder};
-use ulo_core::engine::fake::FakeBackend;
-use ulo_core::engine::{CaptureBackend, EventSink, UnavailableBackend};
+use tauri::{App, Listener, Manager, WebviewWindow, WebviewWindowBuilder};
+use ulo_core::engine::fake::{FakeBackend, FakeCall};
+use ulo_core::engine::{
+    BackendCapabilities, BackendError, CaptureBackend, EventSink, PermissionState,
+    UnavailableBackend,
+};
 use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
 
 use crate::licensing::testing::TestSeller;
+use crate::updates::testing::FakeUpdates;
+
+/// What the app asked of the system around it.
+#[derive(Clone, Default)]
+pub struct Outside(Arc<Mutex<OutsideCalls>>);
+
+#[derive(Default)]
+struct OutsideCalls {
+    opened: Vec<OsString>,
+    refuse_to_open: bool,
+    restarts: usize,
+}
+
+impl Outside {
+    fn calls(&self) -> MutexGuard<'_, OutsideCalls> {
+        self.0.lock().expect("outside")
+    }
+
+    pub fn open(&self, what: &OsStr) -> bool {
+        let mut calls = self.calls();
+        if calls.refuse_to_open {
+            return false;
+        }
+        calls.opened.push(what.to_owned());
+        true
+    }
+
+    pub fn restart(&self) {
+        self.calls().restarts += 1;
+    }
+}
 
 struct TestApp {
     // Kept alive for the test: dropping it tears the commands' state down.
@@ -24,6 +60,8 @@ struct TestApp {
     /// Payloads of the "overlays changed" event, in order.
     announced: Receiver<Value>,
     directory: std::path::PathBuf,
+    /// Whether this start followed on something the user did in the app.
+    was_asked_for: bool,
 }
 
 impl TestApp {
@@ -55,7 +93,8 @@ impl TestApp {
             std::env::temp_dir().join(format!("ulo-ipc-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("create temp dir");
-        Self::start_in(directory, TestSeller::new(), create_backend)
+        let (seller, updates) = (TestSeller::new(), FakeUpdates::default());
+        Self::start_in(directory, seller, updates, create_backend)
     }
 
     /// The app on a data directory that may hold data from an earlier run.
@@ -63,13 +102,20 @@ impl TestApp {
     fn start_in<B: CaptureBackend + 'static>(
         directory: std::path::PathBuf,
         seller: TestSeller,
+        updates: FakeUpdates,
         create_backend: impl FnOnce(EventSink) -> B,
     ) -> Self {
         let app = crate::with_commands(mock_builder())
             .build(crate::context())
             .expect("build app");
-        crate::install(&app, Some(directory.join("app.db")), create_backend, seller)
-            .expect("install state");
+        let started = crate::install(
+            &app,
+            Some(directory.join("app.db")),
+            create_backend,
+            seller,
+            updates,
+        )
+        .expect("install state");
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("create webview");
@@ -83,6 +129,7 @@ impl TestApp {
             webview,
             announced,
             directory,
+            was_asked_for: started.was_asked_for,
         }
     }
 
@@ -92,9 +139,9 @@ impl TestApp {
         create_backend: impl FnOnce(EventSink) -> B,
     ) -> Self {
         let directory = std::mem::take(&mut self.directory);
-        let seller = self.seller();
+        let (seller, updates) = (self.seller(), self.updates());
         drop(self);
-        Self::start_in(directory, seller, create_backend)
+        Self::start_in(directory, seller, updates, create_backend)
     }
 
     /// A key this app accepts.
@@ -103,8 +150,15 @@ impl TestApp {
     }
 
     fn seller(&self) -> TestSeller {
-        use tauri::Manager;
         self._app.state::<TestSeller>().inner().clone()
+    }
+
+    fn updates(&self) -> FakeUpdates {
+        self._app.state::<FakeUpdates>().inner().clone()
+    }
+
+    fn outside(&self) -> Outside {
+        self._app.state::<Outside>().inner().clone()
     }
 
     /// Calls a command the way `invoke(cmd, args)` does.
@@ -1262,4 +1316,394 @@ fn the_capture_preview_is_no_part_of_a_layout() {
     let open = open.as_array().expect("a list");
     assert_eq!(open.len(), 3);
     assert!(open.iter().any(|overlay| overlay["id"] == preview));
+}
+
+// Phase 11: first start, permissions, updates, working offline and the log.
+
+fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !holds() {
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn version_99() -> ulo_core::update::UpdateDetails {
+    ulo_core::update::UpdateDetails {
+        version: "99.0.0".into(),
+        notes: Some("Better.".into()),
+    }
+}
+
+#[test]
+fn the_introduction_is_shown_once_and_the_app_stays_offline_before_it() {
+    let app = TestApp::start("introduction");
+    let updates = app.updates();
+    assert_eq!(app.ok("onboarding_needed", json!({})), json!(true));
+    // The switch is on, but the user has not seen it yet.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(updates.went_online().is_empty());
+
+    app.ok("onboarding_finish", json!({}));
+    assert_eq!(app.ok("onboarding_needed", json!({})), json!(false));
+    wait_until("it looks for updates", || !updates.went_online().is_empty());
+
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert_eq!(app.ok("onboarding_needed", json!({})), json!(false));
+    app.ok("settings_reset", json!({}));
+    assert_eq!(app.ok("onboarding_needed", json!({})), json!(false));
+}
+
+#[test]
+fn switched_off_in_the_introduction_the_app_never_looks_for_updates() {
+    let app = TestApp::start("updates-off");
+    let updates = app.updates();
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "checkForUpdates": false } }),
+    );
+    app.ok("onboarding_finish", json!({}));
+    let error = app
+        .invoke("update_check", json!({}))
+        .expect_err("switched off");
+    assert_eq!(error["code"], "updatesOff");
+    let app = app.restart(FakeBackend::with_sample_sources);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(updates.went_online().is_empty());
+
+    // On again, it does.
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "checkForUpdates": true } }),
+    );
+    wait_until("it looks for updates", || !updates.went_online().is_empty());
+}
+
+#[test]
+fn the_introduction_goes_by_the_switch_that_is_stored() {
+    let app = TestApp::start("updates-stored");
+    // The app started on a stand-in that says "on"; the user has it off.
+    let patch = ulo_core::SettingsPatch {
+        check_for_updates: Some(false),
+        ..Default::default()
+    };
+    let state = app.webview.state::<crate::state::AppState>();
+    state.storage().settings().update(&patch).expect("update");
+
+    app.ok("onboarding_finish", json!({}));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(app.updates().went_online().is_empty());
+}
+
+#[test]
+fn a_database_that_was_damaged_does_not_bring_the_introduction_back() {
+    // A folder of its own: Windows does not let anyone write over the
+    // database of an app that ran in this process.
+    let other = TestApp::start("damaged");
+    let (seller, updates) = (other.seller(), other.updates());
+    let directory = other.directory.join("damaged");
+    std::fs::create_dir(&directory).expect("create directory");
+    std::fs::write(directory.join(crate::DATABASE_FILE), "no database").expect("damage");
+    let start = || {
+        TestApp::start_in(
+            directory.clone(),
+            seller.clone(),
+            updates.clone(),
+            FakeBackend::with_sample_sources,
+        )
+    };
+    let app = start();
+    assert_eq!(
+        app.ok("storage_status", json!({}))["health"],
+        "recoveredFromCorruption"
+    );
+    assert_eq!(app.ok("onboarding_needed", json!({})), json!(false));
+    // The settings are defaults now. Whether the user had the update check
+    // on is not known, so this run does not go online by itself.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(updates.went_online().is_empty());
+    app.ok("storage_acknowledge_recovery", json!({}));
+    assert_eq!(app.ok("onboarding_needed", json!({})), json!(false));
+}
+
+#[test]
+fn an_update_goes_through_the_commands_and_the_event() {
+    let app = TestApp::start("update");
+    let updates = app.updates();
+    let events = app.listen(ulo_core::update::UPDATES_CHANGED_EVENT);
+    let next = |stage: &str| loop {
+        let status = events
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the updates were announced");
+        if status["stage"] == stage {
+            return status;
+        }
+    };
+    assert_eq!(
+        app.ok("update_status", json!({})),
+        json!({
+            "supported": true,
+            "stage": "idle",
+            "update": null,
+            "progressPercent": null,
+            "problem": null,
+            "checkedAt": null,
+            "updatedFrom": null,
+        })
+    );
+    app.ok("overlay_create", create_window(101));
+
+    updates.answer_check(Ok(Some(version_99())));
+    assert_eq!(app.ok("update_check", json!({}))["stage"], "checking");
+    let status = next("available");
+    assert_eq!(
+        status["update"],
+        json!({ "version": "99.0.0", "notes": "Better." })
+    );
+    assert!(status["checkedAt"].is_number());
+
+    updates.answer_download(Ok(()));
+    app.ok("update_download", json!({}));
+    next("ready");
+    assert_eq!(
+        app.ok("overlay_list", json!({})).as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // The installer gets as far as ending the app, as on Windows.
+    updates.answer_install(true, Ok(()));
+    app.ok("update_install", json!({}));
+    next("installing");
+    let outside = app.outside();
+    wait_until("the app restarts", || outside.calls().restarts == 1);
+    assert_eq!(app.ok("overlay_list", json!({})), json!([]));
+
+    // The next start knows that it was updated. In this test it is still
+    // the same version, so the update did not work.
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert!(app.was_asked_for);
+    assert_eq!(
+        app.ok("update_status", json!({}))["problem"],
+        "installFailed"
+    );
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert!(!app.was_asked_for);
+    assert_eq!(app.ok("update_status", json!({}))["problem"], json!(null));
+}
+
+#[test]
+fn a_restart_the_user_asked_for_shows_the_window_again_once() {
+    let app = TestApp::start("restart");
+    app.ok("app_restart", json!({}));
+    assert_eq!(app.outside().calls().restarts, 1);
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert!(app.was_asked_for);
+    let app = app.restart(FakeBackend::with_sample_sources);
+    assert!(!app.was_asked_for);
+}
+
+#[test]
+fn the_log_folder_and_the_permission_page_are_opened_by_the_system() {
+    let app = TestApp::start("open");
+    let outside = app.outside();
+    app.ok("logs_open", json!({}));
+    let folder = outside.calls().opened.pop().expect("opened");
+    assert!(std::path::Path::new(&folder).is_dir());
+
+    for (permission, page) in [
+        ("screenRecording", "Privacy_ScreenCapture"),
+        ("accessibility", "Privacy_Accessibility"),
+    ] {
+        let arguments = json!({ "permission": permission });
+        if cfg!(target_os = "macos") {
+            app.ok("permission_settings_open", arguments);
+            let opened = outside.calls().opened.pop().expect("opened");
+            assert!(opened.to_string_lossy().ends_with(page));
+        } else {
+            let error = app
+                .invoke("permission_settings_open", arguments)
+                .expect_err("only macOS has it");
+            assert_eq!(error["code"], "unsupported");
+            assert!(outside.calls().opened.is_empty());
+        }
+    }
+
+    outside.calls().refuse_to_open = true;
+    let error = app
+        .invoke("logs_open", json!({}))
+        .expect_err("the system refused");
+    assert_eq!(error["code"], "internal");
+}
+
+/// A Mac on which the user has said no: everything that needs the
+/// permission says so, everything else works, and nothing has to be set up
+/// again once the permission is there.
+#[test]
+fn without_the_permission_the_app_says_so_and_recovers() {
+    let mut fake = None;
+    let app = TestApp::start_on("permission", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        let handle = backend.handle();
+        handle.set_permission(PermissionState::Denied);
+        handle.set_capabilities(BackendCapabilities {
+            needs_permission: true,
+            ..handle_capabilities()
+        });
+        fake = Some(handle);
+        backend
+    });
+    let fake = fake.expect("backend was created");
+
+    let status = app.ok("capture_status", json!({}));
+    assert_eq!(status["permission"], "denied");
+    assert_eq!(status["capabilities"]["needsPermission"], true);
+    // Asking again changes nothing: the system only asks once.
+    assert_eq!(app.ok("capture_request_permission", json!({})), "denied");
+    for (command, arguments) in [
+        ("sources_list", json!({})),
+        ("overlay_create", create_window(101)),
+    ] {
+        let error = app.invoke(command, arguments).expect_err("no permission");
+        assert_eq!(error["code"], "permissionDenied", "{command}");
+    }
+    assert_eq!(app.ok("overlay_list", json!({})), json!([]));
+    app.ok("settings_get", json!({}));
+    app.ok("overlays_emergency_recover", json!({}));
+
+    fake.set_permission(PermissionState::Granted);
+    assert_eq!(app.ok("capture_status", json!({}))["permission"], "granted");
+    app.ok("overlay_create", create_window(101));
+}
+
+/// What a fake backend can do unless a test changes it.
+fn handle_capabilities() -> BackendCapabilities {
+    FakeBackend::new().capabilities()
+}
+
+/// Goes through the core of the app with no network: the update server
+/// cannot be reached and nothing else is ever asked for.
+#[test]
+fn every_core_feature_works_without_a_network() {
+    let app = TestApp::start_free("offline");
+    let updates = app.updates();
+    app.ok("onboarding_finish", json!({}));
+    wait_until("it tries once", || updates.went_online() == ["check"]);
+
+    // A license key is checked on this computer.
+    let status = app.ok("license_activate", json!({ "key": app.license_key() }));
+    assert_eq!(status["tier"], "pro");
+
+    app.ok("sources_list", json!({}));
+    let id = app.ok("overlay_create", create_window(101))["id"].clone();
+    app.ok("overlay_create", create_window(102));
+    for patch in [
+        json!({ "visible": false }),
+        json!({ "visible": true, "opacityPercent": 40, "clickThrough": true }),
+        json!({ "frozen": true }),
+    ] {
+        app.ok("overlay_update", json!({ "id": id, "patch": patch }));
+    }
+    app.ok("privacy_mode_set", json!({ "on": true }));
+    app.ok("privacy_mode_set", json!({ "on": false }));
+    app.ok(
+        "settings_update",
+        json!({ "patch": { "appearance": "dark" } }),
+    );
+    app.ok(
+        "shortcut_set",
+        json!({ "action": "toggleAll", "accelerator": "Ctrl+Alt+F9" }),
+    );
+    let ids: Vec<Value> = app
+        .ok("overlay_list", json!({}))
+        .as_array()
+        .expect("list")
+        .iter()
+        .map(|overlay| overlay["id"].clone())
+        .collect();
+    let layout = app.ok("layout_save", json!({ "name": "Offline", "overlays": ids }));
+    app.ok("layout_restore", json!({ "id": layout["id"] }));
+    app.ok("overlays_emergency_recover", json!({}));
+
+    // Asked for, the update check says why it did not work, and that is all.
+    app.ok("update_check", json!({}));
+    wait_until("it reports", || {
+        app.ok("update_status", json!({}))["problem"] == "offline"
+    });
+    assert_eq!(updates.went_online(), ["check", "check"]);
+}
+
+/// Goes through what the app logs about with sources, layouts and a key
+/// that carry telltale words, and looks for them in the log.
+#[test]
+fn nothing_personal_reaches_the_log() {
+    let log = crate::logging::testing::of_this_run();
+    let mut fake = None;
+    let app = TestApp::start_on("log", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    let fake = fake.expect("backend was created");
+    let mut sources = ulo_core::engine::fake::sample_sources();
+    for window in &mut sources.windows {
+        window.title = "Zebrafish salary letter".into();
+        window.app_name = "Zebrafish app".into();
+        window.app_key = "zebrafish.exe".into();
+    }
+    for monitor in &mut sources.monitors {
+        monitor.name = "Zebrafish monitor".into();
+    }
+    fake.set_sources(sources);
+
+    for (opacity, call) in [
+        (51, FakeCall::ListSources),
+        (52, FakeCall::StartSession),
+        (53, FakeCall::CreateSurface),
+        (54, FakeCall::Connect),
+        (55, FakeCall::Apply),
+    ] {
+        fake.fail_next(call, BackendError::Failed("telltale-log-marker".into()));
+        let _ = app.invoke("sources_list", json!({}));
+        let _ = app.invoke("overlay_create", create_window(101));
+        for overlay in app.ok("overlay_list", json!({})).as_array().expect("list") {
+            let patch = json!({ "id": overlay["id"], "patch": { "opacityPercent": opacity } });
+            let _ = app.invoke("overlay_update", patch);
+            // Closed, or the next round shares its capture and starts none.
+            app.ok("overlay_close", json!({ "id": overlay["id"] }));
+        }
+    }
+    let created = app.ok("overlay_create", create_window(102));
+    assert_eq!(
+        created["config"]["source"]["label"],
+        "Zebrafish salary letter"
+    );
+    let id = created["id"].clone();
+    app.ok("input_request_permission", json!({}));
+    app.ok(
+        "overlay_update",
+        json!({ "id": id, "patch": { "interactive": true } }),
+    );
+    let layout = app.ok(
+        "layout_save",
+        json!({ "name": "Zebrafish layout", "overlays": [id] }),
+    );
+    let session = fake
+        .session_for(ulo_core::engine::CaptureTarget::window(102))
+        .expect("session");
+    fake.end_session(session.id, ulo_core::engine::SessionEndReason::SourceClosed);
+    let _ = app.invoke("overlay_reconnect", json!({ "id": id }));
+    let _ = app.invoke("overlay_recovery_candidates", json!({ "id": id }));
+    app.ok("layout_restore", json!({ "id": layout["id"] }));
+    let _ = app.invoke(
+        "license_activate",
+        json!({ "key": "ULO-ZEBRAFISH-NOT-A-KEY" }),
+    );
+
+    // The frontend's part: a command that fails to read its arguments.
+    let _ = app.invoke("layout_save", json!({ "name": 5 }));
+
+    let text = log.text();
+    // It did log: the failures are there.
+    assert!(text.contains("telltale-log-marker"), "{text}");
+    assert!(!text.to_lowercase().contains("zebrafish"), "{text}");
 }

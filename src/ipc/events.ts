@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import type { LayoutInfo } from "./bindings/LayoutInfo";
 import type { OverlayInfo } from "./bindings/OverlayInfo";
 import type { ShortcutInfo } from "./bindings/ShortcutInfo";
+import type { UpdateStatus } from "./bindings/UpdateStatus";
 
 /** Every event the frontend may receive, with its payload type. */
 export interface IpcEventMap {
@@ -21,6 +22,8 @@ export interface IpcEventMap {
   "shortcuts:changed": ShortcutInfo[];
   /** Every saved layout in order, sent after any of them was saved, changed, used or deleted. */
   "layouts:changed": LayoutInfo[];
+  /** How far an update is, sent after every change of it. */
+  "updates:changed": UpdateStatus;
   /**
    * A combination the app has registered, pressed while the shortcut editor
    * records (see `setShortcutRecording`), in its canonical spelling.

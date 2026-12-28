@@ -8,22 +8,28 @@ mod desktop;
 mod ipc_tests;
 mod layouts;
 mod licensing;
+mod logging;
 mod overlays;
 mod platform;
 mod shortcuts;
 mod startup;
 mod state;
+mod updater;
+mod updates;
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
-
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{Emitter, Manager, Runtime};
 use ulo_core::Settings;
 use ulo_core::engine::{CaptureBackend, EventSink};
-use ulo_core::ipc::{LAYOUTS_CHANGED_EVENT, OVERLAYS_CHANGED_EVENT};
+use ulo_core::ipc::{LAYOUTS_CHANGED_EVENT, OVERLAYS_CHANGED_EVENT, StorageHealth};
 use ulo_core::plan::Feature;
 use ulo_core::shortcuts::SHORTCUTS_CHANGED_EVENT;
+use ulo_core::update::UPDATES_CHANGED_EVENT;
+use ulo_storage::Fact;
 
 use crate::actions::{ActionQueue, Job, Shell};
 use crate::layouts::LayoutService;
@@ -32,6 +38,7 @@ use crate::overlays::{EngineHost, OverlayService};
 use crate::shortcuts::{HotkeyRegistrar, ShortcutService};
 use crate::startup::AutoLaunch;
 use crate::state::AppState;
+use crate::updates::{UpdateHooks, UpdateService, UpdateSource};
 
 /// File name of the settings database inside the app data directory.
 const DATABASE_FILE: &str = "app.db";
@@ -63,25 +70,41 @@ pub fn run() {
                 })
                 .build(),
         )
+        // Only used from Rust: its own commands are not granted to the
+        // window (see `capabilities/default.json`).
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(desktop::on_window_event);
     with_commands(builder)
         .setup(|app| {
             let handle = app.handle().clone();
+            // The app works without a log, too.
+            if let Ok(directory) = app.path().app_log_dir() {
+                logging::start(&directory);
+            }
             let table = desktop::HotkeyTable::default();
             app.manage(table.clone());
+            let handle_for_restart = handle.clone();
             let services = Services {
                 hotkeys: Box::new(desktop::PluginHotkeys::new(handle.clone(), table)),
                 auto_launch: Arc::new(desktop::SystemAutoLaunch::new(&handle.package_info().name)),
                 shell: Box::new(desktop::DesktopShell(handle.clone())),
                 license_verifier: licensing::verifier(),
+                updates: Arc::new(updater::PluginUpdates::new(handle.clone())),
+                first_update_check: updates::FIRST_CHECK_DELAY,
+                opener: SystemOpener(Box::new(desktop::open_with_system)),
+                restarter: Restarter(Arc::new(move || desktop::restart(&handle_for_restart))),
             };
-            let settings = install_with(app, None, platform::create_backend, services)?;
+            let started = install_with(app, None, platform::create_backend, services)?;
             let tray = desktop::create_tray(&handle);
             // The window is created hidden (see tauri.conf.json), so that a
             // start at sign-in with "start minimized" never flashes it.
             // Without a tray icon it is shown all the same: the app must
-            // never run with nothing to see or click.
-            if !(tray && startup::starts_hidden(std::env::args_os(), &settings)) {
+            // never run with nothing to see or click. A restart that the
+            // user asked for ends where they were: in front of the app.
+            let hidden = tray
+                && !started.was_asked_for
+                && startup::starts_hidden(std::env::args_os(), &started.settings);
+            if !hidden {
                 desktop::show_main_window(&handle, None);
             }
             Ok(())
@@ -98,6 +121,26 @@ struct Services {
     auto_launch: Arc<dyn AutoLaunch>,
     shell: Box<dyn Shell>,
     license_verifier: ulo_license::Verifier,
+    updates: Arc<dyn UpdateSource>,
+    /// How long after the start the app first looks for updates by itself.
+    first_update_check: Duration,
+    opener: SystemOpener,
+    restarter: Restarter,
+}
+
+/// Opens a folder or an address with the program the system has for it, and
+/// says whether that worked.
+struct SystemOpener(Box<dyn Fn(&OsStr) -> bool + Send + Sync>);
+
+/// Closes every overlay and starts the app again. Returns at once.
+#[derive(Clone)]
+struct Restarter(Arc<dyn Fn() + Send + Sync>);
+
+/// How a start of the app went.
+struct Started {
+    settings: Settings,
+    /// The user made the app start itself again, or install an update.
+    was_asked_for: bool,
 }
 
 /// [`install_with`] on stand-ins: a hotkey table and a startup entry in
@@ -109,18 +152,25 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
     create_backend: impl FnOnce(EventSink) -> B,
     // A license key signed by it unlocks Pro. Without one the app is free.
     seller: licensing::testing::TestSeller,
-) -> Result<(), Box<dyn std::error::Error>> {
+    // Offline unless the test says otherwise.
+    updates: updates::testing::FakeUpdates,
+) -> Result<Started, Box<dyn std::error::Error>> {
     struct NoShell;
     impl Shell for NoShell {
         fn show_main_window(&self, _path: Option<&str>) {}
         fn key_recorded(&self, _accelerator: &str) {}
         fn exit(&self) {}
+        fn restart(&self) {}
     }
     // Also kept as state under their own types, so a test can steer them.
     let hotkeys = shortcuts::testing::FakeHotkeys::default();
     let auto_launch = startup::testing::FakeAutoLaunch::default();
     app.manage(hotkeys.clone());
     app.manage(auto_launch.clone());
+    app.manage(updates.clone());
+    let outside = ipc_tests::Outside::default();
+    app.manage(outside.clone());
+    let (opened, restarts) = (outside.clone(), outside);
     let license_verifier = seller.verifier();
     app.manage(seller);
     let services = Services {
@@ -128,20 +178,24 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
         auto_launch: Arc::new(auto_launch),
         shell: Box::new(NoShell),
         license_verifier,
+        updates: Arc::new(updates),
+        first_update_check: Duration::ZERO,
+        opener: SystemOpener(Box::new(move |what| opened.open(what))),
+        restarter: Restarter(Arc::new(move || restarts.restart())),
     };
-    install_with(app, database, create_backend, services).map(|_| ())
+    install_with(app, database, create_backend, services)
 }
 
 /// Opens the database, starts the capture engine on the backend that
 /// `create_backend` builds, registers the shortcuts, and hands all of it to
 /// the commands. `database` replaces the database file in the app data
-/// directory, for tests. Returns the settings the app started with.
+/// directory, for tests.
 fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     app: &tauri::App<R>,
     database: Option<PathBuf>,
     create_backend: impl FnOnce(EventSink) -> B,
     services: Services,
-) -> Result<Settings, Box<dyn std::error::Error>> {
+) -> Result<Started, Box<dyn std::error::Error>> {
     let database = match database {
         Some(path) => path,
         None => app.path().app_data_dir()?.join(DATABASE_FILE),
@@ -150,8 +204,17 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     // Settings that cannot be read must not keep the app from starting.
     let loaded = state.storage().settings().load();
     // A database that was just replaced after damage holds defaults too.
-    let settings_are_real =
-        loaded.is_ok() && state.storage_status().health == ulo_core::ipc::StorageHealth::Ok;
+    let health = state.storage_status().health;
+    let settings_are_real = loaded.is_ok() && health == StorageHealth::Ok;
+    if health == StorageHealth::RecoveredFromCorruption {
+        // They have used the app before; only its memory of that is gone.
+        finish_introduction(&state);
+    }
+    let restart_asked = state
+        .storage()
+        .facts()
+        .take(Fact::RestartAsked)
+        .is_ok_and(|asked| asked.is_some());
     let mut settings = loaded.unwrap_or_default();
     // With stand-in settings the startup entry is left as it is: they say
     // "off" for a user who may have it on.
@@ -230,12 +293,57 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
         layouts::restore_last_in_background(layouts.clone())?;
     }
 
+    let storage_handle = app.handle().clone();
+    let events_handle = app.handle().clone();
+    let restarter = services.restarter.clone();
+    let closing = host.clone();
+    let hooks = UpdateHooks {
+        storage: Box::new(move |work| work(&storage_handle.state::<AppState>().storage())),
+        announce: Box::new(move |status| {
+            if let Err(error) = events_handle.emit(UPDATES_CHANGED_EVENT, status) {
+                tracing::warn!(%error, "could not announce the state of the updates");
+            }
+        }),
+        close: Arc::new(move || desktop::close_overlays(&closing)),
+        restart: Box::new(move || (restarter.0)()),
+    };
+    // The app looks by itself only after the user has seen the switch for
+    // it, and never on settings that only stand in for the user's.
+    let introduced = introduction_done(&app.state::<AppState>());
+    let updates = UpdateService::start(
+        services.updates,
+        hooks,
+        settings.check_for_updates,
+        settings_are_real && introduced,
+        services.first_update_check,
+    )?;
+    let was_asked_for = restart_asked || updates.follows_an_update();
+
+    app.manage(updates);
+    app.manage(services.opener);
+    app.manage(services.restarter);
     app.manage(layouts);
     app.manage(host);
     app.manage(shortcuts);
     app.manage(queue);
     app.manage(services.auto_launch);
-    Ok(settings)
+    Ok(Started {
+        settings,
+        was_asked_for,
+    })
+}
+
+/// Whether the user has been through the introduction, or skipped it. When
+/// that cannot be read they have: it must not come back at every start.
+fn introduction_done(state: &AppState) -> bool {
+    let done = state.storage().facts().get(Fact::IntroductionDone);
+    done.map_or(true, |done| done.is_some())
+}
+
+fn finish_introduction(state: &AppState) {
+    if let Err(error) = state.storage().facts().set(Fact::IntroductionDone, "1") {
+        tracing::warn!(error = %error.log_safe(), "could not note that the introduction was shown");
+    }
 }
 
 /// Registers every command. Generic over the runtime so tests can call the
@@ -279,5 +387,14 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::layout_details,
         commands::layout_item_remove,
         commands::layout_restore,
+        commands::onboarding_needed,
+        commands::onboarding_finish,
+        commands::permission_settings_open,
+        commands::app_restart,
+        commands::logs_open,
+        commands::update_status,
+        commands::update_check,
+        commands::update_download,
+        commands::update_install,
     ])
 }

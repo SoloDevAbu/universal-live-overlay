@@ -6,12 +6,13 @@ use rusqlite_migration::{M, Migrations};
 
 /// Append new migrations at the end. Never edit, reorder or remove one that
 /// has shipped: its position is the schema version stored in user databases.
-const MIGRATION_SQL: [&str; 5] = [
+const MIGRATION_SQL: [&str; 6] = [
     include_str!("../migrations/0001_settings.sql"),
     include_str!("../migrations/0002_layouts.sql"),
     include_str!("../migrations/0003_overlays.sql"),
     include_str!("../migrations/0004_shortcuts.sql"),
     include_str!("../migrations/0005_license.sql"),
+    include_str!("../migrations/0006_facts.sql"),
 ];
 
 /// Schema version of a fully migrated database.
@@ -48,6 +49,7 @@ mod tests {
         0xe7b8_6f78_5d40_e2bd,
         0xa020_17a3_185e_f14f,
         0x882d_8e6d_5960_c067,
+        0x3962_7065_ed67_f9d8,
     ];
 
     #[test]
@@ -92,6 +94,7 @@ mod tests {
         assert_eq!(
             tables,
             [
+                "facts",
                 "layout_items",
                 "layouts",
                 "license",
@@ -105,7 +108,7 @@ mod tests {
     /// Data written by the app at each schema version: `(version, statements)`.
     /// A database at version N holds the rows of every entry up to N.
     /// When a migration adds a table or column, add an entry with rows for it.
-    const SEED: [(u32, &str); 5] = [
+    const SEED: [(u32, &str); 6] = [
         (
             1,
             "INSERT INTO settings (key, value, updated_at) VALUES ('appearance', '\"dark\"', 111);",
@@ -131,6 +134,10 @@ mod tests {
             5,
             "INSERT INTO license (id, license_key, activated_at) VALUES (1, 'KEY-1', 555);",
         ),
+        (
+            6,
+            "INSERT INTO facts (key, value) VALUES ('introductionDone', '1');",
+        ),
     ];
 
     /// Reads every seeded row back, as text, from a fully migrated database.
@@ -147,6 +154,7 @@ mod tests {
             "SELECT group_concat(action || '=' || coalesce(accelerator, 'off') || '@' || updated_at, ';')
                  FROM (SELECT * FROM shortcuts ORDER BY action)",
             "SELECT group_concat(id || ':' || license_key || ':' || activated_at, ';') FROM license",
+            "SELECT group_concat(key || '=' || value, ';') FROM facts",
         ]
         .iter()
         .map(|sql| {
@@ -157,13 +165,14 @@ mod tests {
         .collect()
     }
 
-    const EXPECTED_DUMP: [(u32, &str); 6] = [
+    const EXPECTED_DUMP: [(u32, &str); 7] = [
         (1, "appearance=\"dark\"@111"),
         (2, "7:Work:3:222:223:224"),
         (2, "7:0:{\"source\":\"a\"};7:1:{\"source\":\"b\"}"),
         (3, "5:2:{\"source\":\"c\"}:333:334"),
         (4, "emergency=off@445;toggleAll=Ctrl+H@444"),
         (5, "1:KEY-1:555"),
+        (6, "introductionDone=1"),
     ];
 
     #[test]
@@ -245,6 +254,10 @@ mod tests {
                 .set("added", Some("Ctrl+9"))
                 .expect("set shortcut");
             storage.license().set("KEY-2").expect("set license");
+            storage
+                .facts()
+                .set(crate::Fact::UpdatingFrom, "1.0.0")
+                .expect("set fact");
         }
     }
 }

@@ -32,7 +32,11 @@ interface CaptureStore {
   /** True once the system prompt was asked for in this session and the answer was still no. */
   permissionRefused: boolean;
   loadStatus: () => Promise<void>;
-  /** Asks for the current windows and monitors. The last list stays visible meanwhile. */
+  /**
+   * Asks for the current windows and monitors. The last list stays visible
+   * meanwhile, and so does a missing permission: its instructions must not
+   * vanish under the user's hands each time the app looks again.
+   */
   refreshSources: () => Promise<void>;
   /** Shows the system's permission prompt. Call only from a button the user pressed. */
   requestPermission: () => Promise<void>;
@@ -62,7 +66,10 @@ export const useCaptureStore = create<CaptureStore>()((set, get) => ({
   },
   refreshSources: async () => {
     const mine = ++newestRefresh;
-    set({ sourcesState: { status: "loading" } });
+    const last = get().sourcesState;
+    if (!(last.status === "error" && last.code === "permissionDenied")) {
+      set({ sourcesState: { status: "loading" } });
+    }
     try {
       const sources = await listSources();
       if (mine === newestRefresh) set({ sources, sourcesState: { status: "ready" } });

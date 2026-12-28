@@ -1,12 +1,14 @@
 import { useEffect, useRef } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { Button } from "@/components/ui";
 import { LicenseBadge } from "@/features/license/LicenseBadge";
+import { UpdateBanner } from "@/features/updates/UpdateBanner";
 import { onIpcEvent } from "@/ipc/events";
 import { cn } from "@/lib/cn";
 import { isMac } from "@/lib/platform";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { APP_NAME, APP_ROUTES, type AppRoute, LICENSE_ROUTE } from "./routes";
+import { APP_NAME, APP_ROUTES, isScreen, LICENSE_ROUTE, SCREENS } from "./routes";
 import { StorageNotice } from "./StorageNotice";
 
 /** The route a Ctrl / Cmd + digit press asks for, if any. */
@@ -16,8 +18,6 @@ function routeForKey(event: KeyboardEvent) {
   const match = /^Digit([1-9])$/.exec(event.code);
   return match ? APP_ROUTES[Number(match[1]) - 1] : undefined;
 }
-
-const SCREENS: readonly AppRoute[] = [...APP_ROUTES, LICENSE_ROUTE];
 
 function navLinkClasses({ isActive }: { isActive: boolean }) {
   return cn(
@@ -55,7 +55,7 @@ export function AppShell() {
   useEffect(
     () =>
       onIpcEvent("app:navigate", (path) => {
-        if (SCREENS.some((route) => route.path === path)) navigate(path);
+        if (isScreen(path)) navigate(path);
       }),
     [navigate],
   );
@@ -74,6 +74,13 @@ export function AppShell() {
 
   return (
     <div className="flex h-full">
+      {/* A button and not a link: the address after the # is the screen. */}
+      <Button
+        className="-translate-y-20 absolute top-3 left-3 z-30 focus:translate-y-0"
+        onClick={() => mainRef.current?.querySelector("h1")?.focus()}
+      >
+        Skip to content
+      </Button>
       <div className="flex w-56 shrink-0 flex-col border-border border-r bg-surface-sunken p-3">
         <nav aria-label="Main">
           <div className="mb-4 px-2 pt-1 font-semibold tracking-tight">{APP_NAME}</div>
@@ -93,7 +100,7 @@ export function AppShell() {
             ))}
           </ul>
         </nav>
-        <div className="mt-auto flex flex-col gap-2 pt-3">
+        <footer className="mt-auto flex flex-col gap-2 pt-3">
           <NavLink to={LICENSE_ROUTE.path} className={navLinkClasses}>
             <LICENSE_ROUTE.icon className="size-4 shrink-0" aria-hidden="true" />
             {LICENSE_ROUTE.label} <LicenseBadge />
@@ -101,10 +108,11 @@ export function AppShell() {
           {appInfo.status === "ready" ? (
             <p className="px-2 text-muted text-xs">Version {appInfo.info.version}</p>
           ) : null}
-        </div>
+        </footer>
       </div>
       <main ref={mainRef} className="min-w-0 flex-1 overflow-y-auto">
         <StorageNotice />
+        <UpdateBanner />
         <div className="mx-auto max-w-4xl px-8 py-7">
           <ErrorBoundary key={location.pathname}>
             <Outlet />

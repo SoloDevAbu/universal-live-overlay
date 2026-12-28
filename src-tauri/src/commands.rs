@@ -4,17 +4,21 @@
 
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Manager, Runtime, State};
 use ulo_core::engine::{
     CaptureTarget, CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState,
     SourceCandidate, SourceList,
 };
-use ulo_core::ipc::{AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, StorageStatus};
+use ulo_core::ipc::{
+    AppInfo, CaptureStatus, CommandError, ErrorCode, Platform, StorageHealth, StorageStatus,
+    SystemPermission,
+};
 use ulo_core::layout::{LayoutDetails, LayoutInfo, LayoutRestoreResult};
 use ulo_core::plan::{Feature, LicenseStatus};
 use ulo_core::shortcuts::{Accelerator, ShortcutAction, ShortcutInfo};
+use ulo_core::update::UpdateStatus;
 use ulo_core::{Settings, SettingsPatch};
-use ulo_storage::{Storage, StorageError};
+use ulo_storage::{Fact, Storage, StorageError};
 
 use crate::actions::{ActionQueue, Job};
 use crate::layouts::LayoutService;
@@ -23,6 +27,8 @@ use crate::overlays::OverlayService;
 use crate::shortcuts::ShortcutService;
 use crate::startup::AutoLaunch;
 use crate::state::AppState;
+use crate::updates::UpdateService;
+use crate::{Restarter, SystemOpener, finish_introduction, introduction_done};
 
 /// The engine as commands receive it.
 type Host<'a> = State<'a, Arc<dyn OverlayService>>;
@@ -92,6 +98,7 @@ pub fn settings_update(
     host: Host<'_>,
     auto_launch: State<'_, Arc<dyn AutoLaunch>>,
     licensing: State<'_, Arc<Licensing>>,
+    updates: Updates<'_>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
@@ -107,6 +114,7 @@ pub fn settings_update(
         &state,
         &host,
         auto_launch.as_ref(),
+        &updates,
         patch.launch_at_startup,
         |storage| storage.settings().update(&patch),
     )
@@ -118,19 +126,22 @@ pub fn settings_reset(
     state: State<'_, AppState>,
     host: Host<'_>,
     auto_launch: State<'_, Arc<dyn AutoLaunch>>,
+    updates: Updates<'_>,
 ) -> CommandResult<Settings> {
     let _in_order = state.settings_order();
     change_settings(
         &state,
         &host,
         auto_launch.as_ref(),
+        &updates,
         Some(Settings::default().launch_at_startup),
         |storage| storage.settings().reset(),
     )
 }
 
 /// Saves changed settings and applies them where they take effect outside
-/// the database: the capture engine and the system's startup entry.
+/// the database: the capture engine, the update check and the system's
+/// startup entry.
 /// `launch_at_startup` is what the change makes of that setting, if it
 /// touches it. The caller holds `AppState::settings_order`.
 ///
@@ -141,6 +152,7 @@ fn change_settings(
     state: &AppState,
     host: &Arc<dyn OverlayService>,
     auto_launch: &dyn AutoLaunch,
+    updates: &UpdateService,
     launch_at_startup: Option<bool>,
     change: impl FnOnce(&Storage) -> Result<Settings, StorageError>,
 ) -> CommandResult<Settings> {
@@ -171,6 +183,7 @@ fn change_settings(
         }
     };
     host.apply_settings(&settings);
+    updates.set_allowed(settings.check_for_updates);
     Ok(settings)
 }
 
@@ -478,6 +491,128 @@ pub fn layout_restore(
 ) -> CommandResult<LayoutRestoreResult> {
     licensing.require(Feature::SavedLayouts)?;
     layouts.restore(id, keep_open.unwrap_or(false))
+}
+
+// First start, help and updates.
+
+/// Whether to show the introduction. Not on a database that only stands in
+/// for the user's: they may have seen it long ago.
+#[tauri::command]
+pub fn onboarding_needed(state: State<'_, AppState>) -> bool {
+    state.storage_status().health == StorageHealth::Ok && !introduction_done(&state)
+}
+
+/// Call when the user has finished the introduction or skipped it. The app
+/// may look for updates by itself from now on, if the setting is on.
+#[tauri::command(async)]
+pub fn onboarding_finish(state: State<'_, AppState>, updates: Updates<'_>) {
+    finish_introduction(&state);
+    if state.storage_status().health != StorageHealth::Ok {
+        return;
+    }
+    // What the start found can have been a stand-in for settings it could not
+    // read. Then the user's switch is not known, and nothing goes online.
+    // In order with a change of the switch that is just being saved.
+    let _in_order = state.settings_order();
+    let settings = state.storage().settings().load();
+    if let Ok(settings) = settings {
+        updates.set_allowed(settings.check_for_updates);
+        updates.may_look_by_itself();
+    }
+}
+
+/// Where the user gives the app `permission`. `None` on systems that do not
+/// ask for it.
+fn permission_settings(platform: Platform, permission: SystemPermission) -> Option<&'static str> {
+    match (platform, permission) {
+        (Platform::Macos, SystemPermission::ScreenRecording) => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        }
+        (Platform::Macos, SystemPermission::Accessibility) => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        }
+        _ => None,
+    }
+}
+
+/// Opens the page of the system settings where the user gives `permission`.
+#[tauri::command(async)]
+pub fn permission_settings_open(
+    opener: State<'_, SystemOpener>,
+    permission: SystemPermission,
+) -> CommandResult<()> {
+    let page = permission_settings(Platform::current(), permission).ok_or_else(|| {
+        CommandError::new(
+            ErrorCode::Unsupported,
+            "This system does not ask for this permission.",
+        )
+    })?;
+    if (opener.0)(page.as_ref()) {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorCode::Internal,
+        "The system settings could not be opened.",
+    ))
+}
+
+/// Closes every overlay and starts the app again: a permission that was
+/// just given only takes effect then.
+#[tauri::command(async)]
+pub fn app_restart(restarter: State<'_, Restarter>, state: State<'_, AppState>) {
+    if let Err(error) = state.storage().facts().set(Fact::RestartAsked, "1") {
+        tracing::warn!(error = %error.log_safe(), "could not note the restart");
+    }
+    (restarter.0)();
+}
+
+/// Opens the folder with the log file, for a user who wants to send it to
+/// somebody. The app itself never sends it.
+#[tauri::command(async)]
+pub fn logs_open<R: Runtime>(
+    app: AppHandle<R>,
+    opener: State<'_, SystemOpener>,
+) -> CommandResult<()> {
+    let opened = app.path().app_log_dir().is_ok_and(|directory| {
+        // Missing only if the log could not be started.
+        std::fs::create_dir_all(&directory).is_ok() && (opener.0)(directory.as_os_str())
+    });
+    if opened {
+        return Ok(());
+    }
+    Err(CommandError::new(
+        ErrorCode::Internal,
+        "The folder with the log could not be opened.",
+    ))
+}
+
+type Updates<'a> = State<'a, Arc<UpdateService>>;
+
+#[tauri::command]
+pub fn update_status(updates: Updates<'_>) -> UpdateStatus {
+    updates.status()
+}
+
+/// Looks for a new version now. This and the two commands below return at
+/// once; how it goes arrives with the `updates:changed` event. They fail
+/// with `updatesOff` when the setting is off and with `unsupported` in a
+/// build without updates.
+#[tauri::command]
+pub fn update_check(updates: Updates<'_>) -> CommandResult<UpdateStatus> {
+    updates.check()
+}
+
+/// Downloads the new version that was found.
+#[tauri::command]
+pub fn update_download(updates: Updates<'_>) -> CommandResult<UpdateStatus> {
+    updates.download()
+}
+
+/// Closes every overlay, installs the downloaded version and starts it.
+/// Needs no network, so it also works with the setting off.
+#[tauri::command]
+pub fn update_install(updates: Updates<'_>) -> CommandResult<UpdateStatus> {
+    updates.install()
 }
 
 #[cfg(test)]

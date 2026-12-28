@@ -48,13 +48,13 @@ export function Slider({
         className,
       )}
     >
-      <RadixSlider.Track className="relative h-1 grow rounded-full bg-border-strong">
-        <RadixSlider.Range className="absolute h-full rounded-full bg-accent" />
+      <RadixSlider.Track className="ulo-slider-track relative h-1 grow rounded-full bg-control">
+        <RadixSlider.Range className="ulo-slider-range absolute h-full rounded-full bg-accent" />
       </RadixSlider.Track>
       <RadixSlider.Thumb
         aria-label={label}
         aria-valuetext={valueText}
-        className="block size-4 rounded-full border border-border-strong bg-white shadow-sm"
+        className="block size-4 rounded-full border border-control bg-white shadow-sm"
       />
     </RadixSlider.Root>
   );

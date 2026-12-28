@@ -1,8 +1,8 @@
 //! Local SQLite persistence.
 //!
 //! The database stores configuration only: settings, saved layouts, the
-//! overlays of the working session, shortcuts and the license key. Captured
-//! screen content is never written here.
+//! overlays of the working session, shortcuts, the license key and a few facts
+//! about the app itself. Captured screen content is never written here.
 //!
 //! Schema changes are made by adding a new numbered file to `migrations/` and
 //! appending it to the list in `migrations.rs`. A migration that has shipped
@@ -10,11 +10,13 @@
 //!
 //! [`Storage`] owns the connection. Each kind of data has its own small
 //! repository, reached through [`Storage::settings`], [`Storage::layouts`],
-//! [`Storage::overlays`], [`Storage::shortcuts`] and [`Storage::license`].
+//! [`Storage::overlays`], [`Storage::shortcuts`], [`Storage::license`] and
+//! [`Storage::facts`].
 //!
 //! Nothing in this crate logs stored values: window titles, layout names and
 //! the license key must stay out of the logs.
 
+mod facts;
 mod layouts;
 mod license;
 mod migrations;
@@ -29,6 +31,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+pub use facts::{Fact, Facts};
 pub use layouts::{Layout, LayoutSummary, Layouts, MAX_LAYOUT_NAME_CHARS};
 pub use license::{License, StoredLicense};
 pub use migrations::LATEST_SCHEMA_VERSION;
@@ -145,6 +148,11 @@ impl Storage {
     /// The license key entered on this device.
     pub fn license(&self) -> License<'_> {
         License::new(&self.conn)
+    }
+
+    /// What the app remembers about itself.
+    pub fn facts(&self) -> Facts<'_> {
+        Facts::new(&self.conn)
     }
 }
 
