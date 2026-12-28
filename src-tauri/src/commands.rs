@@ -305,7 +305,7 @@ pub fn privacy_mode_get(host: Host<'_>) -> CommandResult<bool> {
 /// app starts with it off.
 #[tauri::command(async)]
 pub fn privacy_mode_set(host: Host<'_>, on: bool) -> CommandResult<bool> {
-    guarded(|| Ok(host.set_privacy_mode(on)))
+    guarded(|| host.set_privacy_mode(on))
 }
 
 /// Emergency recovery, for a button in the interface: turns click-through

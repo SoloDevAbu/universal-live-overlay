@@ -32,6 +32,8 @@ pub enum FakeCall {
     StartSession,
     CreateSurface,
     Connect,
+    /// Only for [`FakeHandle::panic_next`]: it cannot fail.
+    Disconnect,
     Tune,
     Apply,
 }
@@ -640,6 +642,7 @@ impl CaptureBackend for FakeBackend {
 
     fn disconnect(&mut self, session: &mut FakeSession, surface: &mut FakeSurface) {
         let mut state = lock(&self.shared);
+        let _ = state.fail(FakeCall::Disconnect);
         if let Some(surface) = state.surfaces.get_mut(&surface.native_window)
             && surface.session == Some(session.id)
         {

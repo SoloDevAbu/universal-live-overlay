@@ -283,7 +283,13 @@ fn commands_reject_what_they_cannot_use_with_a_stable_code() {
 /// and brings them back.
 #[test]
 fn privacy_mode_hides_sensitive_overlays_and_says_so() {
-    let app = TestApp::start("privacy");
+    let mut fake = None;
+    let app = TestApp::start_on("privacy", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    let fake = fake.expect("backend was created");
     assert_eq!(app.ok("privacy_mode_get", json!({})), json!(false));
     let request = json!({ "request": {
         "target": { "kind": "window", "id": 101 },
@@ -320,6 +326,23 @@ fn privacy_mode_hides_sensitive_overlays_and_says_so() {
     );
     assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], false);
     assert_eq!(app.ok("privacy_mode_get", json!({})), json!(false));
+
+    // The mode is on, but the window did not follow, not even when it was
+    // asked twice: the user has to know.
+    for _ in 0..2 {
+        let refusal = BackendError::Failed("busy".into());
+        fake.fail_next(FakeCall::Apply, refusal);
+    }
+    let error = app
+        .invoke("privacy_mode_set", json!({ "on": true }))
+        .expect_err("it is still on the screen");
+    assert_eq!(error["code"], "internal");
+    assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], false);
+    assert_eq!(app.ok("privacy_mode_get", json!({})), json!(true));
+    app.ok("privacy_mode_set", json!({ "on": true }));
+    assert_eq!(app.next_announcement()[0]["hiddenByPrivacyMode"], true);
+    app.ok("privacy_mode_set", json!({ "on": false }));
+    app.next_announcement();
 
     // Nothing is off screen, so nothing moves.
     assert_eq!(app.ok("overlays_bring_on_screen", json!({})), json!(false));

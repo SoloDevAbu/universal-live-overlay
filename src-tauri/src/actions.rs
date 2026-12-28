@@ -624,6 +624,26 @@ mod tests {
     }
 
     #[test]
+    fn emergency_closes_only_what_it_could_not_hide() {
+        let rig = Rig::new();
+        rig.overlay(WINDOW, A, true);
+        // Its window is hidden already when this goes wrong.
+        rig.fake.panic_next(FakeCall::Tune);
+        rig.run(ShortcutAction::Emergency, None);
+        rig.assert_nothing_visible_or_click_through();
+        assert_eq!(rig.host.overlays().len(), 1);
+
+        // The window can neither be hidden nor closed at the first try.
+        rig.run(ShortcutAction::ToggleAll, None);
+        assert_eq!(rig.visible().len(), 1);
+        rig.fake.panic_next(FakeCall::Apply);
+        rig.fake.panic_next(FakeCall::Disconnect);
+        rig.run(ShortcutAction::Emergency, None);
+        assert!(rig.host.overlays().is_empty());
+        assert_eq!(rig.fake.stats().live_surfaces, 0);
+    }
+
+    #[test]
     fn a_second_emergency_does_not_forget_what_the_first_hid() {
         let rig = Rig::new();
         let first = rig.overlay(WINDOW, A, false);
@@ -708,7 +728,7 @@ mod tests {
             ..Default::default()
         };
         rig.host.update(private, &sensitive).expect("update");
-        rig.host.set_privacy_mode(true);
+        rig.host.set_privacy_mode(true).expect("privacy mode");
         let click_through = |id: OverlayId| {
             let overlays = rig.host.overlays();
             let overlay = overlays.iter().find(|overlay| overlay.id == id);

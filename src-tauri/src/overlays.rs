@@ -46,8 +46,9 @@ pub trait OverlayService: Send + Sync {
     fn set_plan(&self, plan: Capabilities);
     /// Whether privacy mode is on: overlays marked sensitive are hidden.
     fn privacy_mode(&self) -> bool;
-    /// Switches privacy mode and returns what it is then.
-    fn set_privacy_mode(&self, on: bool) -> bool;
+    /// Switches privacy mode and returns what it is then. Fails when it is on
+    /// but could not hide every overlay it is for.
+    fn set_privacy_mode(&self, on: bool) -> Result<bool, CommandError>;
     /// Moves every overlay that is on no monitor any more back onto one.
     /// Returns whether any had to be moved.
     fn bring_on_screen(&self) -> Result<bool, CommandError>;
@@ -255,20 +256,19 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
     }
 }
 
-/// Makes one overlay invisible, solid to the mouse and cut off from its
-/// source's input, or closes it.
-fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
-    let is_safe = |engine: &Engine<B>| {
-        engine
-            .overlay(id)
-            .map(|overlay| {
-                !overlay.config.visible && !overlay.config.click_through && !overlay.interactive
-            })
-            .unwrap_or(true)
-    };
-    if is_safe(engine) {
-        return;
-    }
+/// Whether an overlay is invisible, solid to the mouse and cut off from its
+/// source's input, or closed.
+fn is_safe<B: CaptureBackend>(engine: &Engine<B>, id: OverlayId) -> bool {
+    engine
+        .overlay(id)
+        .map(|overlay| {
+            !overlay.config.visible && !overlay.config.click_through && !overlay.interactive
+        })
+        .unwrap_or(true)
+}
+
+/// Hides an overlay and makes it solid.
+fn hide_and_make_solid<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
     let solid = OverlayPatch {
         click_through: Some(false),
         interactive: Some(false),
@@ -291,12 +291,26 @@ fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
             }
         }
     }
-    if !is_safe(engine) {
+}
+
+/// Sees to it that [`is_safe`] holds, whatever goes wrong. An overlay that
+/// cannot be made safe otherwise is closed.
+fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
+    if is_safe(engine, id) {
+        return;
+    }
+    // A panic may come after the change, so what counts is what holds now.
+    let _ = catch_unwind(AssertUnwindSafe(|| hide_and_make_solid(engine, id)));
+    // The first try to close may get only as far as leaving the source.
+    for _ in 0..2 {
+        if is_safe(engine, id) {
+            return;
+        }
         tracing::error!(
             overlay = id.0,
             "emergency recovery closes an overlay it could not hide"
         );
-        let _ = engine.close_overlay(id);
+        let _ = catch_unwind(AssertUnwindSafe(|| engine.close_overlay(id)));
     }
 }
 
@@ -350,7 +364,7 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         self.engine().privacy_mode()
     }
 
-    fn set_privacy_mode(&self, on: bool) -> bool {
+    fn set_privacy_mode(&self, on: bool) -> Result<bool, CommandError> {
         let mut engine = self.engine();
         let result = catch_unwind(AssertUnwindSafe(|| engine.set_privacy_mode(on)));
         if !matches!(result, Ok(false)) {
@@ -359,7 +373,13 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         if let Err(panic) = result {
             resume_unwind(panic);
         }
-        engine.privacy_mode()
+        if on && !engine.privacy_mode_settled() {
+            return Err(CommandError::new(
+                ErrorCode::Internal,
+                "An overlay marked as sensitive could not be hidden. Close it if nobody should see it.",
+            ));
+        }
+        Ok(engine.privacy_mode())
     }
 
     fn bring_on_screen(&self) -> Result<bool, CommandError> {
@@ -373,21 +393,13 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
                 if overlay.preview {
                     // Not the user's: it must not come back with the others,
                     // and the capture screen makes a new one when it needs it.
-                    let _ = engine.close_overlay(overlay.id);
+                    let _ = catch_unwind(AssertUnwindSafe(|| engine.close_overlay(overlay.id)));
                     continue;
                 }
                 if overlay.config.visible {
                     were_visible.push(overlay.id);
                 }
-                // One that panics must not keep the others on the screen.
-                let safe = catch_unwind(AssertUnwindSafe(|| make_safe(engine, overlay.id)));
-                if safe.is_err() {
-                    tracing::error!(
-                        overlay = overlay.id.0,
-                        "emergency recovery closes an overlay"
-                    );
-                    let _ = catch_unwind(AssertUnwindSafe(|| engine.close_overlay(overlay.id)));
-                }
+                make_safe(engine, overlay.id);
             }
         });
         were_visible
