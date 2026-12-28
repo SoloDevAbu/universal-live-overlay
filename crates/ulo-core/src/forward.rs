@@ -204,6 +204,11 @@ impl Interaction {
         !self.held.is_empty()
     }
 
+    /// The buttons the source thinks are down.
+    pub fn held(&self) -> &[PointerButton] {
+        &self.held
+    }
+
     /// Whether what the pointer does at `local` is for the source. When it
     /// is not, it is the overlay's own: moving it, resizing it.
     pub fn takes(&self, map: &SourceMap, local: Point) -> bool {

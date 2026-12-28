@@ -481,6 +481,19 @@ fn clicks_drags_and_scrolling_reach_the_matching_point_of_a_window() {
     );
     assert_eq!(rig.probe(id).frame, FRAME, "the overlay did not move");
 
+    // The release of a press can go to another window. The next move tells.
+    send(&rig, id, WM_LBUTTONDOWN, MIDDLE, 1);
+    assert_eq!(helper.next_deed(&mut rig).message, WM_LBUTTONDOWN);
+    send(&rig, id, WM_MOUSEMOVE, (MIDDLE.0 + 2, MIDDLE.1), 0);
+    assert_eq!(helper.next_deed(&mut rig).message, WM_LBUTTONUP);
+
+    // With the keys that were held at the time.
+    const CONTROL_KEY: usize = 8;
+    send(&rig, id, WM_LBUTTONDOWN, MIDDLE, 1 | CONTROL_KEY);
+    send(&rig, id, WM_LBUTTONUP, MIDDLE, 0);
+    assert_eq!(helper.next_deed(&mut rig).wparam, 1 | CONTROL_KEY);
+    assert_eq!(helper.next_deed(&mut rig).wparam, 0);
+
     // An application that moves its window along with a drag measures from
     // where the window is by then.
     send(&rig, id, WM_LBUTTONDOWN, MIDDLE, 1);

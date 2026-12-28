@@ -55,14 +55,14 @@ use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
 use crate::frame::{Frame, FrameSource, PixelSize};
 use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
-use crate::input::{WindowInput, held_keys, window_hit};
+use crate::input::{WindowInput, holds, keys_in, window_hit};
 use crate::overlay::pump_messages;
 use crate::sources;
 use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
 use crate::time::QpcTime;
 use crate::window::{
-    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, alt_held, drag_keys,
-    show_cursor_for, show_forwarding_cursor, take_pointer_events,
+    HeldKeys, OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, drag_keys,
+    is_released_elsewhere, show_cursor_for, show_forwarding_cursor, take_pointer_events,
     use_physical_pixels_on_this_thread,
 };
 
@@ -1583,40 +1583,69 @@ impl Runtime {
             if events.is_empty() {
                 break;
             }
+            let mut pressed = Vec::new();
             for event in events {
+                if let (PointerAction::Down { button, .. }, true) =
+                    (event.action, event.held.by_hand)
+                {
+                    pressed.push((event.window, button));
+                }
                 self.pointer_event(event, &mut layout);
+            }
+            for (window, button) in pressed {
+                self.end_missed_press(window, button);
             }
         }
     }
 
-    fn pointer_event(&mut self, event: PointerEvent, layout: &mut Option<DesktopLayout>) {
-        let Some(key) = self
-            .surfaces
+    fn surface_with(&self, window: isize) -> Option<u32> {
+        self.surfaces
             .iter()
-            .find(|(_, state)| state.native.window.raw_handle() == event.window)
+            .find(|(_, state)| state.native.window.raw_handle() == window)
             .map(|(key, _)| *key)
-        else {
+    }
+
+    /// Ends a press whose release went to another window, because this
+    /// thread was too busy to capture the pointer in time.
+    fn end_missed_press(&mut self, window: isize, button: PointerButton) {
+        let Some(key) = self.surface_with(window) else {
             return;
         };
+        let is_held = self
+            .surfaces
+            .get(&key)
+            .is_some_and(|state| state.interaction.held().contains(&button));
+        if is_held && is_released_elsewhere(button) {
+            self.interrupt(key);
+        }
+    }
+
+    fn pointer_event(&mut self, event: PointerEvent, layout: &mut Option<DesktopLayout>) {
+        let Some(key) = self.surface_with(event.window) else {
+            return;
+        };
+        let held = event.held;
         match event.action {
             PointerAction::Down { button, clicks } => {
-                if !self.forward_press(key, event.at, button, clicks)
+                if !self.forward_press(key, event.at, held, button, clicks)
                     && button == PointerButton::Left
                 {
                     self.pointer_down(key, event.at, layout);
                 }
             }
             PointerAction::Move => {
-                if !self.forward_held_move(key, event.at) {
-                    self.pointer_move(key, event.at, layout);
+                if !self.forward_held_move(key, event.at, held) {
+                    self.pointer_move(key, event.at, held, layout);
                 }
             }
             PointerAction::Up { button } => {
-                if !self.forward_release(key, event.at, button) && button == PointerButton::Left {
+                if !self.forward_release(key, event.at, held, button)
+                    && button == PointerButton::Left
+                {
                     self.pointer_up(key, Some(event.at));
                 }
             }
-            PointerAction::Wheel { x, y } => self.forward_wheel(key, event.at, x, y),
+            PointerAction::Wheel { x, y } => self.forward_wheel(key, event.at, held, x, y),
             PointerAction::CaptureLost => {
                 // Said late, about an earlier press: the window took the
                 // pointer again for one that came right behind it.
@@ -1652,7 +1681,7 @@ impl Runtime {
 
     /// What an overlay forwards to and which source pixel is where, while
     /// it is interactive and shows a running source.
-    fn source_of(&self, key: u32) -> Option<(InputTarget, SourceMap)> {
+    fn source_of(&self, key: u32, held: HeldKeys) -> Option<(InputTarget, SourceMap)> {
         let state = self.surfaces.get(&key)?;
         if !forwards_input(&state.spec) {
             return None;
@@ -1671,7 +1700,7 @@ impl Runtime {
             overlay: state.overlay,
             source: session.target,
             source_size: session.source_size,
-            keys: held_keys(),
+            keys: keys_in(held.named),
             window: None,
         };
         Some((target, map))
@@ -1702,14 +1731,14 @@ impl Runtime {
     /// Whether what the pointer does at `at` is for the source: on the
     /// picture, but not on the resize band or the controls, and not while
     /// Alt asks for the overlay itself.
-    fn is_for_source(&self, key: u32, map: &SourceMap, at: Point) -> bool {
+    fn is_for_source(&self, key: u32, map: &SourceMap, at: Point, held: HeldKeys) -> bool {
         let Some(state) = self.surfaces.get(&key) else {
             return false;
         };
         if state.interaction.is_holding() {
             return true;
         }
-        if state.drag.is_some() || state.pressed.is_some() || alt_held() {
+        if state.drag.is_some() || state.pressed.is_some() || held.alt {
             return false;
         }
         let local = local_point(state.placed, at);
@@ -1724,14 +1753,21 @@ impl Runtime {
 
     /// Gives a press to the source. Returns whether it was for the source;
     /// otherwise it is the overlay's.
-    fn forward_press(&mut self, key: u32, at: Point, button: PointerButton, clicks: u8) -> bool {
+    fn forward_press(
+        &mut self,
+        key: u32,
+        at: Point,
+        held: HeldKeys,
+        button: PointerButton,
+        clicks: u8,
+    ) -> bool {
         self.settle_interactive(key);
-        let Some((mut target, map)) = self.source_of(key) else {
+        let Some((mut target, map)) = self.source_of(key, held) else {
             // The source went away while a button was held.
             self.interrupt(key);
             return false;
         };
-        if !self.is_for_source(key, &map, at) {
+        if !self.is_for_source(key, &map, at, held) {
             return false;
         }
         let Some(state) = self.surfaces.get_mut(&key) else {
@@ -1750,15 +1786,20 @@ impl Runtime {
 
     /// Gives a move during a press to the source. Returns whether there is
     /// such a press.
-    fn forward_held_move(&mut self, key: u32, at: Point) -> bool {
-        let holding = self
-            .surfaces
-            .get(&key)
-            .is_some_and(|state| state.interaction.is_holding());
-        if !holding {
+    fn forward_held_move(&mut self, key: u32, at: Point, held: HeldKeys) -> bool {
+        let Some(state) = self.surfaces.get(&key) else {
+            return false;
+        };
+        if !state.interaction.is_holding() {
             return false;
         }
-        let Some((target, map)) = self.source_of(key) else {
+        // The release went to another window.
+        let mut buttons = state.interaction.held().iter();
+        if buttons.any(|button| !holds(held.named, *button)) {
+            self.interrupt(key);
+            return false;
+        }
+        let Some((target, map)) = self.source_of(key, held) else {
             self.interrupt(key);
             return false;
         };
@@ -1773,8 +1814,14 @@ impl Runtime {
 
     /// Gives a release to the source. Returns whether its press was the
     /// source's.
-    fn forward_release(&mut self, key: u32, at: Point, button: PointerButton) -> bool {
-        let Some((target, map)) = self.source_of(key) else {
+    fn forward_release(
+        &mut self,
+        key: u32,
+        at: Point,
+        held: HeldKeys,
+        button: PointerButton,
+    ) -> bool {
+        let Some((target, map)) = self.source_of(key, held) else {
             self.interrupt(key);
             return false;
         };
@@ -1807,11 +1854,11 @@ impl Runtime {
         true
     }
 
-    fn forward_wheel(&mut self, key: u32, at: Point, x: i32, y: i32) {
-        let Some((mut target, map)) = self.source_of(key) else {
+    fn forward_wheel(&mut self, key: u32, at: Point, held: HeldKeys, x: i32, y: i32) {
+        let Some((mut target, map)) = self.source_of(key, held) else {
             return;
         };
-        if !self.is_for_source(key, &map, at) {
+        if !self.is_for_source(key, &map, at, held) {
             return;
         }
         let Some(state) = self.surfaces.get_mut(&key) else {
@@ -1828,12 +1875,12 @@ impl Runtime {
     /// The pointer moved over an overlay with no button held. Tells the
     /// source where it is, or that it is gone, and returns whether a press
     /// here would go to the source.
-    fn forward_hover(&mut self, key: u32, at: Point) -> bool {
+    fn forward_hover(&mut self, key: u32, at: Point, held: HeldKeys) -> bool {
         self.settle_interactive(key);
-        let source = self.source_of(key);
+        let source = self.source_of(key, held);
         let on_source = source
             .as_ref()
-            .is_some_and(|(_, map)| self.is_for_source(key, map, at));
+            .is_some_and(|(_, map)| self.is_for_source(key, map, at, held));
         let Some(state) = self.surfaces.get_mut(&key) else {
             return false;
         };
@@ -1886,7 +1933,7 @@ impl Runtime {
             overlay: state.map_or(OverlayId(0), |state| state.overlay),
             source: session.map_or(SourceTarget::window(0), |session| session.target),
             source_size: session.map_or(Size::new(1, 1), |session| session.source_size),
-            keys: held_keys(),
+            keys: 0,
             window: None,
         }
     }
@@ -1945,8 +1992,14 @@ impl Runtime {
         }
     }
 
-    fn pointer_move(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
-        let on_source = self.forward_hover(key, at);
+    fn pointer_move(
+        &mut self,
+        key: u32,
+        at: Point,
+        held: HeldKeys,
+        layout: &mut Option<DesktopLayout>,
+    ) {
+        let on_source = self.forward_hover(key, at, held);
         let excluded = self
             .surfaces
             .get(&key)

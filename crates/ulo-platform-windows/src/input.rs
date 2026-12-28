@@ -33,9 +33,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, GetWindowDpiAwarenessContext, PhysicalToLogicalPointForPerMonitorDPI,
     SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, IsWindowEnabled, VK_CONTROL, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, GA_ROOT, GCL_STYLE, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor,
     GetClassLongPtrW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect,
@@ -627,27 +625,28 @@ fn packed(point: POINT) -> LPARAM {
 fn held(target: &InputTarget, buttons: &[PointerButton]) -> usize {
     let mut keys = target.keys as u16;
     for button in buttons {
-        keys |= match button {
-            PointerButton::Left => MK_LBUTTON,
-            PointerButton::Right => MK_RBUTTON,
-            PointerButton::Middle => MK_MBUTTON,
-        };
+        keys |= bit_of(*button);
     }
     usize::from(keys)
 }
 
-/// The keys the user holds now, for [`InputTarget::keys`].
-pub(crate) fn held_keys() -> u64 {
-    // SAFETY: the call takes any key code.
-    let held = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
-    let mut keys = 0;
-    if held(VK_SHIFT.0) {
-        keys |= MK_SHIFT;
+/// The keys among what a mouse message says is held, for
+/// [`InputTarget::keys`].
+pub(crate) fn keys_in(named: u16) -> u64 {
+    u64::from(named & (MK_SHIFT | MK_CONTROL))
+}
+
+/// Whether a mouse message says that a button is held.
+pub(crate) fn holds(named: u16, button: PointerButton) -> bool {
+    named & bit_of(button) != 0
+}
+
+fn bit_of(button: PointerButton) -> u16 {
+    match button {
+        PointerButton::Left => MK_LBUTTON,
+        PointerButton::Right => MK_RBUTTON,
+        PointerButton::Middle => MK_MBUTTON,
     }
-    if held(VK_CONTROL.0) {
-        keys |= MK_CONTROL;
-    }
-    u64::from(keys)
 }
 
 fn contains(rect: Rect, point: POINT) -> bool {

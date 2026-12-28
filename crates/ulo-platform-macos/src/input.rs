@@ -30,8 +30,8 @@ use objc2::rc::Retained;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
-    CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
-    CGEventType, CGMainDisplayID, CGPreflightPostEventAccess, CGRequestPostEventAccess,
+    CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventType, CGMainDisplayID,
+    CGPreflightPostEventAccess, CGRequestPostEventAccess,
 };
 use ulo_core::engine::{CaptureTarget, OverlayId};
 use ulo_core::forward::{
@@ -92,11 +92,12 @@ pub(crate) fn request_permission() {
     CGRequestPostEventAccess();
 }
 
-/// The keys the user holds now, for [`InputTarget::keys`]. Option is the
-/// overlay's own key and does not count.
-pub(crate) fn held_keys() -> u64 {
-    let held = CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState);
-    (held & !CGEventFlags::MaskAlternate).0
+/// The keys an event names, for [`InputTarget::keys`]. Option is the
+/// overlay's own key and does not count. The bits are those of
+/// [`CGEventFlags`].
+pub(crate) fn keys_of(flags: NSEventModifierFlags) -> u64 {
+    let keys = flags & NSEventModifierFlags::DeviceIndependentFlagsMask;
+    (keys & !NSEventModifierFlags::Option).0 as u64
 }
 
 /// The window a real click at a point of a display would reach if none of

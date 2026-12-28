@@ -40,7 +40,7 @@ use ulo_core::{Point, Rect};
 use crate::backend::HubLink;
 use crate::desktop::{Desktop, PointRect};
 use crate::hub::{SharedView, lock};
-use crate::input::{held_keys, window_hit};
+use crate::input::{keys_of, window_hit};
 use crate::overlay::place_window;
 
 /// How long the arrangement of the displays is trusted while the pointer
@@ -63,7 +63,8 @@ pub enum PointerAction {
     Leave,
 }
 
-/// Keys held while dragging.
+/// The keys held when the pointer did something. The main thread can be
+/// behind, and by the time it acts on the event they may be up again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DragKeys {
     /// Option: do not snap. On an interactive overlay it also makes the
@@ -71,6 +72,8 @@ pub struct DragKeys {
     pub no_snap: bool,
     /// Shift: resize as if the aspect lock were the other way round.
     pub flip_aspect_lock: bool,
+    /// The keys a source is told of, see [`InputTarget::keys`].
+    pub held: u64,
 }
 
 /// Where the visible overlays of one backend are, in desktop pixels, so a
@@ -489,6 +492,7 @@ impl OverlayView {
         let keys = DragKeys {
             no_snap: flags.contains(NSEventModifierFlags::Option),
             flip_aspect_lock: flags.contains(NSEventModifierFlags::Shift),
+            held: keys_of(flags),
         };
         // A press and a release happened where the event says, which is
         // not where the pointer is by the time a busy main thread gets to
@@ -577,12 +581,12 @@ impl OverlayView {
                 }
             }
             PointerAction::Move => {
-                if !forward_held_move(hands, at) {
+                if !forward_held_move(hands, at, keys) {
                     self.moved(hands, at, keys);
                 }
             }
             PointerAction::Up { button } => {
-                if forward_release(hands, at, button) {
+                if forward_release(hands, at, keys, button) {
                     if !hands.interaction.is_holding() {
                         // Nothing says that the pointer left while it was held.
                         hands.hover = hands.placed.contains(at);
@@ -830,7 +834,7 @@ fn other_button(event: &NSEvent) -> Option<PointerButton> {
 
 /// What an overlay gives its input to and which source pixel is where,
 /// while it is interactive and shows a running source.
-fn source_of(hands: &mut Hands) -> Option<(InputTarget, SourceMap)> {
+fn source_of(hands: &mut Hands, keys: DragKeys) -> Option<(InputTarget, SourceMap)> {
     let found = hands.manner.forwards_input().then(|| {
         let binding = hands.binding.as_ref()?;
         let hub = lock(&binding.hub).upgrade()?;
@@ -848,7 +852,7 @@ fn source_of(hands: &mut Hands) -> Option<(InputTarget, SourceMap)> {
             overlay: binding.overlay,
             source,
             source_size,
-            keys: held_keys(),
+            keys: keys.held,
             window: None,
         };
         Some((target, map))
@@ -901,7 +905,7 @@ fn forward_press(
     button: PointerButton,
     clicks: u8,
 ) -> bool {
-    let Some((target, map)) = source_of(hands) else {
+    let Some((target, map)) = source_of(hands, keys) else {
         return false;
     };
     if !is_for_source(hands, &map, at, keys) {
@@ -915,11 +919,11 @@ fn forward_press(
 
 /// Gives a move during a press to the source. Returns whether there is such
 /// a press.
-fn forward_held_move(hands: &mut Hands, at: Point) -> bool {
+fn forward_held_move(hands: &mut Hands, at: Point, keys: DragKeys) -> bool {
     if !hands.interaction.is_holding() {
         return false;
     }
-    let source = source_of(hands);
+    let source = source_of(hands, keys);
     let Some((target, map)) = source.filter(|_| hands.interaction.is_holding()) else {
         return false;
     };
@@ -929,8 +933,8 @@ fn forward_held_move(hands: &mut Hands, at: Point) -> bool {
 }
 
 /// Gives a release to the source. Returns whether its press was the source's.
-fn forward_release(hands: &mut Hands, at: Point, button: PointerButton) -> bool {
-    let Some((target, map)) = source_of(hands) else {
+fn forward_release(hands: &mut Hands, at: Point, keys: DragKeys, button: PointerButton) -> bool {
+    let Some((target, map)) = source_of(hands, keys) else {
         return false;
     };
     let local = local_point(hands.placed, at);
@@ -942,7 +946,7 @@ fn forward_release(hands: &mut Hands, at: Point, button: PointerButton) -> bool 
 }
 
 fn forward_scroll(hands: &mut Hands, at: Point, keys: DragKeys, x: i32, y: i32) {
-    let Some((target, map)) = source_of(hands) else {
+    let Some((target, map)) = source_of(hands, keys) else {
         return;
     };
     if is_for_source(hands, &map, at, keys) {
@@ -955,7 +959,7 @@ fn forward_scroll(hands: &mut Hands, at: Point, keys: DragKeys, x: i32, y: i32) 
 /// The pointer moved over an overlay with no button held: tells the source
 /// where it is, or that it is gone.
 fn forward_hover(hands: &mut Hands, at: Point, keys: DragKeys) {
-    let source = source_of(hands).filter(|(_, map)| is_for_source(hands, map, at, keys));
+    let source = source_of(hands, keys).filter(|(_, map)| is_for_source(hands, map, at, keys));
     let Some((target, map)) = source else {
         pointer_left(hands);
         return;

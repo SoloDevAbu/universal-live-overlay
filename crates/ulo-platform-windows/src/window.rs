@@ -19,20 +19,21 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_MENU, VK_SHIFT,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDNEXT, GWL_EXSTYLE,
-    GetClientRect, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_NO, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetClientRect, GetSystemMetrics, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetWindowRect, HTCLIENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_NO,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW, RegisterClassExW, SM_SWAPBUTTON, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_CAPTURECHANGED, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEFIRST,
+    WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -74,6 +75,22 @@ pub(crate) struct PointerEvent {
     /// Where the pointer was, in desktop pixels. Meaningless for
     /// [`PointerAction::Leave`] and [`PointerAction::CaptureLost`].
     pub(crate) at: Point,
+    /// The keys and buttons held at the time.
+    pub(crate) held: HeldKeys,
+}
+
+/// What was held when the pointer did something. The thread can be behind,
+/// and by the time it acts on the event all of it may be up again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HeldKeys {
+    /// The mouse message's own account, in `MK_` bits.
+    pub(crate) named: u16,
+    /// Alt, which mouse messages say nothing of. An interactive overlay then
+    /// answers the pointer like any other.
+    pub(crate) alt: bool,
+    /// The system itself says that the button of this press went down. It
+    /// does not for a message that a program posted.
+    pub(crate) by_hand: bool,
 }
 
 thread_local! {
@@ -89,14 +106,65 @@ pub(crate) fn take_pointer_events() -> Vec<PointerEvent> {
     POINTER_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
 }
 
-fn note_pointer(hwnd: HWND, action: PointerAction, at: Point) {
+/// Notes what a mouse message says, whose `wparam` is given.
+fn note_pointer(hwnd: HWND, action: PointerAction, at: Point, wparam: WPARAM) {
+    // The state as of the message, and the state now for an Alt that this
+    // thread has not heard of: the key goes to the application in front.
+    // SAFETY: the calls take any key code and have no other requirements.
+    let (then, now) = unsafe {
+        let alt = i32::from(VK_MENU.0);
+        (GetKeyState(alt) < 0, GetAsyncKeyState(alt) < 0)
+    };
+    let by_hand = match action {
+        // SAFETY: as above.
+        PointerAction::Down { button, .. } => unsafe { GetKeyState(key_of(button)) < 0 },
+        _ => false,
+    };
+    let held = HeldKeys {
+        named: wparam.0 as u16,
+        alt: then || now,
+        by_hand,
+    };
     POINTER_EVENTS.with(|events| {
         events.borrow_mut().push(PointerEvent {
             window: hwnd.0 as isize,
             action,
             at,
+            held,
         });
     });
+}
+
+/// The key code of a mouse button.
+fn key_of(button: PointerButton) -> i32 {
+    i32::from(match button {
+        PointerButton::Left => VK_LBUTTON.0,
+        PointerButton::Right => VK_RBUTTON.0,
+        PointerButton::Middle => VK_MBUTTON.0,
+    })
+}
+
+/// Whether a button that went down on one of this thread's windows came up
+/// where the thread does not hear of it: outside, before the window had
+/// captured the pointer. A release that is still in the queue is none.
+pub(crate) fn is_released_elsewhere(button: PointerButton) -> bool {
+    // SAFETY: plain calls that take any values.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    // The state right now is that of the physical buttons.
+    let physical = match button {
+        PointerButton::Left if swapped => PointerButton::Right,
+        PointerButton::Right if swapped => PointerButton::Left,
+        other => other,
+    };
+    // SAFETY: as above; `message` is valid for the call, which leaves the
+    // queue as it is.
+    unsafe {
+        if GetAsyncKeyState(key_of(physical)) < 0 {
+            return false;
+        }
+        let mut message = MSG::default();
+        !PeekMessageW(&mut message, None, WM_MOUSEFIRST, WM_MOUSELAST, PM_NOREMOVE).as_bool()
+    }
 }
 
 /// Keys that change what a drag does, as they are held right now.
@@ -116,14 +184,6 @@ pub(crate) fn drag_keys() -> DragKeys {
         no_snap: held(VK_MENU.0),
         flip_aspect_lock: held(VK_SHIFT.0),
     }
-}
-
-/// Whether Alt is down right now. An interactive overlay then answers the
-/// pointer like any other. The key goes to the application in front, so
-/// what this thread has seen of the keyboard says nothing.
-pub(crate) fn alt_held() -> bool {
-    // SAFETY: the call takes any key code and has no other requirements.
-    (unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) }) < 0
 }
 
 /// Shows the pointer over the picture of an interactive overlay: a hand, or
@@ -542,11 +602,16 @@ extern "system" fn window_proc(
                 button,
                 clicks: if double { 2 } else { 1 },
             };
-            note_pointer(hwnd, action, desktop_point(hwnd, lparam));
+            note_pointer(hwnd, action, desktop_point(hwnd, lparam), wparam);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            note_pointer(hwnd, PointerAction::Move, desktop_point(hwnd, lparam));
+            note_pointer(
+                hwnd,
+                PointerAction::Move,
+                desktop_point(hwnd, lparam),
+                wparam,
+            );
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
@@ -559,6 +624,7 @@ extern "system" fn window_proc(
                 hwnd,
                 PointerAction::Up { button },
                 desktop_point(hwnd, lparam),
+                wparam,
             );
             LRESULT(0)
         }
@@ -570,15 +636,15 @@ extern "system" fn window_proc(
                 PointerAction::Wheel { x: delta, y: 0 }
             };
             // These come with a place on the screen already.
-            note_pointer(hwnd, action, signed_halves(lparam));
+            note_pointer(hwnd, action, signed_halves(lparam), wparam);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            note_pointer(hwnd, PointerAction::Leave, nowhere);
+            note_pointer(hwnd, PointerAction::Leave, nowhere, WPARAM(0));
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            note_pointer(hwnd, PointerAction::CaptureLost, nowhere);
+            note_pointer(hwnd, PointerAction::CaptureLost, nowhere, WPARAM(0));
             LRESULT(0)
         }
         // A click never takes focus from the application the user works in.
