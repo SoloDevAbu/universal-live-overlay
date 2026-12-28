@@ -35,7 +35,7 @@ pub struct PluginUpdates<R: Runtime> {
     app: AppHandle<R>,
     found: Mutex<Option<Update>>,
     /// The package that belongs to `found`, checked to be genuine.
-    package: Mutex<Option<Vec<u8>>>,
+    package: Mutex<Option<Arc<Vec<u8>>>>,
     /// Closes the overlays just before the Windows installer ends the app.
     /// Only set while installing; the plugin wants its hook earlier.
     close: Arc<Mutex<Option<CloseApp>>>,
@@ -188,26 +188,22 @@ impl<R: Runtime> UpdateSource for PluginUpdates<R> {
                 .await
                 .map_err(|error| download_problem(&error))
         })?;
-        *lock(&self.package) = Some(package);
+        *lock(&self.package) = Some(Arc::new(package));
         Ok(())
     }
 
     fn install(&self, close: CloseApp) -> Result<(), UpdateProblem> {
-        let (Some(update), Some(package)) = (lock(&self.found).clone(), lock(&self.package).take())
+        // The package stays: after a failure the user can try again without
+        // another download.
+        let (Some(update), Some(package)) =
+            (lock(&self.found).clone(), lock(&self.package).clone())
         else {
             return Err(UpdateProblem::InstallFailed);
         };
         *lock(&self.close) = Some(close);
-        let result = update.install(&package);
+        let result = update.install(package.as_slice());
         *lock(&self.close) = None;
-        result.map_err(|error| {
-            let problem = install_problem(&error);
-            if problem == UpdateProblem::InstallFailed {
-                // The user can try again without another download.
-                *lock(&self.package) = Some(package);
-            }
-            problem
-        })
+        result.map_err(|error| install_problem(&error))
     }
 }
 
@@ -375,7 +371,10 @@ mod tests {
             .download(&CancelToken::default(), progress)
             .expect("download");
         assert_eq!(shown.load(Ordering::SeqCst), 100);
-        assert_eq!(lock(&source.package).as_deref(), Some(PACKAGE));
+        assert_eq!(
+            lock(&source.package).as_deref().map(Vec::as_slice),
+            Some(PACKAGE)
+        );
     }
 
     #[test]

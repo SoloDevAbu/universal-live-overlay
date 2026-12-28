@@ -2,6 +2,52 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 12: Hardening and audits (done)
+
+**Solved**
+- An overlay of a whole monitor now comes to rest on a still screen on every Windows, not only
+  from Windows 11 24H2 on. The note about it on the capture screen is gone.
+- The tests that failed now and then. A window that was just opened could be refused by Windows
+  for a moment: the capture asks again, which helps users too. One test looked at a picture
+  before the source had painted. Benchmarks that a stalled machine makes worse are repeated.
+- A saved layout that brings the app down at startup is left closed the next time, and the app
+  says so.
+- A panic in a released build ended the whole app, although the code was written to survive one.
+  It does now, and every command answers. The emergency shortcut and privacy mode reach every
+  overlay even when one window fails, and the user hears of one that could not be hidden.
+
+**Checked from now on in CI** (see [CI.md](CI.md))
+- Soak test on both systems: overlays opened, changed and closed at random, 24 at once.
+- Crash recovery: the app is killed with an overlay open, twice, and starts cleanly.
+- Budgets for the start, the interface and the installer.
+- Third-party notices are complete. They are bundled and shown from Settings.
+
+**Audits**
+- *Security.* The window's permissions went from Tauri's default set to five calls, the content
+  security policy forbids what the app does not use, and the window cannot leave the app's
+  pages. The rules are in [ARCHITECTURE.md](ARCHITECTURE.md#what-the-window-may-do). The code
+  that sends clicks to other programs, the input queue under a source that hangs, the license
+  check, the updater, the log and the files opened by the system were read: no finding.
+- *Dependencies.* No known vulnerability, every license within the policy.
+- *Performance.* All benchmarks are within the tolerance of the Phase 1 baseline.
+- *Architecture.* The layering holds: `ulo-core` names no system API, the platform crates know
+  nothing of Tauri, and frames never leave the overlay thread.
+
+**Accepted limits**
+- Windows keeps one small handle for every capture ever started. A session ends that; nothing
+  else can.
+- macOS: an overlay window that is destroyed leaves about one overlay-sized buffer behind. Eight
+  closed windows are kept for reuse, so this only concerns someone who opens and closes more
+  than eight at once again and again. Seen on hosted Macs; to be measured on a real one.
+- Comparing frames on older Windows was tested on a new Windows told not to say what changed.
+  A real Windows 10 machine should confirm it.
+
+**For Phase 13**
+- `node scripts/check-budgets.mjs installer <file>` checks the installer's size.
+- On real machines: the start time of the released app, an overlay of the whole monitor on
+  Windows 10 with the task manager open, and the soak test (`ulo-bench soak --seconds 1800`)
+  with a real graphics card, which also counts graphics memory.
+
 ## Phase 11: Onboarding, permissions, updates, accessibility, polish (done)
 
 - First start: an introduction with the privacy promise, the macOS permission, the emergency
@@ -397,7 +443,7 @@ emergency shortcut can always be changed. The one free overlay counts while hidd
   `DeviceLost`.
 - An overlay of a monitor would redraw a still screen for ever, because its own frames make
   the system report the monitor as changed. On Windows 11 24H2 and later the backend sees
-  that and stops; older Windows cannot tell, see below.
+  that and stops. Older Windows is solved in Phase 12.
 - Tests on the CI runner with real capture: sharing and release, an empty reused window, hidden
   and frozen overlays, the 15 FPS limit, a closed source, a refused source, simulated device
   loss (also with a frozen overlay), a monitor overlay on a still desktop, 40 create and close cycles without growth, and a separate screen capture that sees an

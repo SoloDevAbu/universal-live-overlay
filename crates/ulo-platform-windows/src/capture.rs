@@ -15,9 +15,11 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
 use windows::core::{IInspectable, Interface, factory, h};
 
 use crate::error::{Context, PlatformError, Result, classify};
@@ -140,17 +142,7 @@ impl WgcSession {
         if !is_capture_supported() {
             return Err(PlatformError::CaptureUnsupported);
         }
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .context("get capture interop")?;
-        // SAFETY: plain COM calls. An invalid handle makes them fail, which is
-        // reported as a lost source.
-        let item: GraphicsCaptureItem = unsafe {
-            match target {
-                CaptureTarget::Monitor(monitor) => interop.CreateForMonitor(monitor),
-                CaptureTarget::Window(window) => interop.CreateForWindow(window),
-            }
-        }
-        .map_err(|_| PlatformError::SourceLost)?;
+        let item = capture_item(target)?;
 
         let device = gpu.winrt_device()?;
         let pool_size = item.Size().context("read source size")?;
@@ -422,6 +414,48 @@ impl Drop for PoolGuard {
         if let Some(pool) = self.0.take() {
             let _ = pool.Close();
         }
+    }
+}
+
+/// How often a window that is there is offered to the capture service.
+const ITEM_ATTEMPTS: u32 = 4;
+
+/// The system's name for a source. A window the compositor has not shown yet
+/// is refused although it exists, for example right after an application
+/// opened it. It gets a few more frames to appear before it counts as
+/// refused.
+fn capture_item(target: CaptureTarget) -> Result<GraphicsCaptureItem> {
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .context("get capture interop")?;
+    let mut attempt = 1;
+    loop {
+        // SAFETY: plain COM calls. An invalid handle makes them fail, which
+        // is reported as a lost source.
+        let item = unsafe {
+            match target {
+                CaptureTarget::Monitor(monitor) => interop.CreateForMonitor(monitor),
+                CaptureTarget::Window(window) => interop.CreateForWindow(window),
+            }
+        };
+        let error = match item {
+            Ok(item) => return Ok(item),
+            Err(error) => error,
+        };
+        let may_appear = match target {
+            CaptureTarget::Monitor(_) => false,
+            // SAFETY: plain calls that take any handle value.
+            CaptureTarget::Window(window) => unsafe {
+                IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
+            },
+        };
+        if !may_appear || attempt == ITEM_ATTEMPTS {
+            tracing::debug!(%error, attempt, "the system refused a capture source");
+            return Err(PlatformError::SourceLost);
+        }
+        attempt += 1;
+        // SAFETY: no pointers are passed. Returns after the compositor's next
+        // frame, at once when it is not running.
+        let _ = unsafe { DwmFlush() };
     }
 }
 

@@ -373,7 +373,7 @@ float4 ps_dressed(VsOut i) : SV_Target {
 }
 ";
 
-fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+pub(crate) fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     let mut code = None;
     let mut errors = None;
     // SAFETY: the source slice outlives the call, the names are static
@@ -403,7 +403,7 @@ fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
     }
 }
 
-fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+pub(crate) fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     // SAFETY: the blob owns `GetBufferSize` bytes at `GetBufferPointer` for as
     // long as it lives, and the returned slice borrows the blob.
     unsafe {

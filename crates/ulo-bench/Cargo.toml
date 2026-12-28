@@ -9,16 +9,15 @@ publish.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+ulo-core.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ulo-core.workspace = true
 ulo-platform-macos.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-ulo-core.workspace = true
 ulo-platform-windows.workspace = true
 
 [lints]

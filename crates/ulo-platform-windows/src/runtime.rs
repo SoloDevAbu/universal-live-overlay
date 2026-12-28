@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 use ulo_core::controls::{self, ControlLayout, OverlayControl};
 use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
-    BackendCapabilities, BackendError, BackendEvent, CaptureTarget as SourceTarget, EventSink,
-    FramePacer, OverlayId, SensitiveText, SessionEndReason, SessionId, SessionKey, SessionTuning,
-    SourceInfo, SourceList, SurfacePool, SurfaceSpec,
+    BackendCapabilities, BackendError, BackendEvent, CaptureTarget as SourceTarget, EchoWatch,
+    EventSink, FramePacer, OverlayId, SensitiveText, SessionEndReason, SessionId, SessionKey,
+    SessionTuning, SourceInfo, SourceList, SurfacePool, SurfaceSpec,
 };
 use ulo_core::forward::{
     Forwarder, InputTarget, Interaction, PointerButton, SourceInput, SourceMap,
@@ -51,7 +51,9 @@ use windows::core::h;
 
 use crate::capture::{
     CaptureOptions, CaptureTarget, ChangedRegion, WgcSession, is_capture_supported,
+    reports_changed_regions,
 };
+use crate::compare::FrameComparer;
 use crate::diagnostics::{Image, read_texture};
 use crate::error::PlatformError;
 use crate::event::{WakeEvent, WakeTimer};
@@ -60,7 +62,7 @@ use crate::gpu::{AdapterKind, AdapterPreference, GpuDevice};
 use crate::input::{WindowInput, holds, keys_in, window_hit};
 use crate::overlay::pump_messages;
 use crate::sources;
-use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
+use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame, copy_frame_reusing};
 use crate::time::QpcTime;
 use crate::window::{
     HeldKeys, OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect,
@@ -205,6 +207,7 @@ pub(crate) fn spawn(
             use_physical_pixels_on_this_thread();
             match Runtime::new(events) {
                 Ok(runtime) => {
+                    let _ends_the_app = EndsAppOnPanic;
                     let _ = started.send(Ok(capabilities()));
                     runtime.run(&queue, &thread_wake);
                 }
@@ -217,6 +220,19 @@ pub(crate) fn spawn(
         Ok(Ok(capabilities)) => Ok((Link { jobs, wake }, thread, capabilities)),
         Ok(Err(message)) => Err(std::io::Error::other(message)),
         Err(_) => Err(std::io::Error::other("the overlay thread did not start")),
+    }
+}
+
+/// Ends the process when the overlay thread panics. Every overlay and
+/// capture is gone then and none can be made any more; the user can start an
+/// app that has ended again, but not see why one that runs shows nothing.
+struct EndsAppOnPanic;
+
+impl Drop for EndsAppOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
     }
 }
 
@@ -267,6 +283,9 @@ pub struct BackendStats {
     /// Frames of a monitor not handed on, because all that changed in them
     /// was an overlay showing its own last frame.
     pub frames_ignored: u64,
+    /// Those of them that were found by comparing pictures, because the
+    /// system did not say what had changed.
+    pub echoes_found: u64,
     /// The first changed part of the last frame of a monitor that was
     /// handed on, where the system reports it. For tests.
     pub last_monitor_change: Option<[i32; 4]>,
@@ -274,6 +293,8 @@ pub struct BackendStats {
     pub frames_presented: u64,
     /// How often the graphics device was rebuilt.
     pub device_losses: u64,
+    /// Memory of the graphics card in use, where the card reports it.
+    pub video_memory_bytes: Option<u64>,
     /// Whether a graphics device exists. It is created with the first
     /// overlay or capture, not at start-up.
     pub has_device: bool,
@@ -447,10 +468,20 @@ struct SessionState {
     origin: Option<(u64, (i32, i32))>,
     /// Until then every frame is handed on, see [`ACCEPT_ALL_FOR`].
     accept_all_until: Duration,
+    /// For a monitor whose frames do not say what changed in them.
+    echo: Option<EchoCheck>,
     /// The frames in the pool are from before the session was last without
     /// demand, and the source could not be asked for a current one yet.
     /// None of them is handed out; the loop keeps asking.
     stale: bool,
+}
+
+/// Finds the frames of a monitor that only an overlay's own present caused,
+/// by their pixels.
+#[derive(Debug, Default)]
+struct EchoCheck {
+    watch: EchoWatch,
+    copy: Option<Frame>,
 }
 
 /// Everything the overlay thread owns.
@@ -460,6 +491,11 @@ pub(crate) struct Runtime {
     surfaces: BTreeMap<u32, SurfaceState>,
     sessions: BTreeMap<SessionId, SessionState>,
     pool: SurfacePool<NativeSurface>,
+    /// Made with the first comparison, on the device in use.
+    comparer: Option<FrameComparer>,
+    /// Whether to go by what the system says has changed in a frame of a
+    /// monitor. Otherwise frames are compared.
+    trust_regions: bool,
     gpu: Option<GpuDevice>,
     events: EventSink,
     /// Gives input on interactive overlays to their sources.
@@ -505,6 +541,8 @@ impl Runtime {
             surfaces: BTreeMap::new(),
             sessions: BTreeMap::new(),
             pool: SurfacePool::default(),
+            comparer: None,
+            trust_regions: reports_changed_regions(),
             gpu: None,
             forwarder: Forwarder::new(events.clone(), || Box::new(WindowInput::new())),
             events,
@@ -705,7 +743,8 @@ impl Runtime {
             }
             // Nobody wants frames: they stay in the pool, which is full
             // after two, and from then on the system copies nothing.
-            let wanted = session.demand.is_some() || has_blank(&self.surfaces, id);
+            let blank = has_blank(&self.surfaces, id);
+            let wanted = session.demand.is_some() || blank;
             if !wanted || session.stale || !capture.take_arrived() {
                 continue;
             }
@@ -734,6 +773,7 @@ impl Runtime {
             // present again, and a still screen would be redrawn for ever.
             let changed = capture.take_changed();
             if let Some((_, origin)) = session.origin
+                && session.echo.is_none()
                 && now >= session.accept_all_until
                 && only_own_presents(
                     changed.as_deref(),
@@ -745,6 +785,28 @@ impl Runtime {
             {
                 self.stats.frames_ignored += 1;
                 continue;
+            }
+            // Where the system does not say what changed, the pixels do.
+            if let (Some(echo), Some(gpu)) = (session.echo.as_mut(), self.gpu.as_ref()) {
+                let accept = blank || now < session.accept_all_until;
+                match is_echo(echo, gpu, &mut self.comparer, &frame, accept, now) {
+                    Ok(true) => {
+                        self.stats.frames_ignored += 1;
+                        self.stats.echoes_found += 1;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(PlatformError::DeviceLost) => {
+                        self.device_lost();
+                        return;
+                    }
+                    Err(error) => {
+                        // Without the check the overlay draws more often
+                        // than it has to, and is right all the same.
+                        tracing::warn!(%error, "frames of a monitor cannot be compared");
+                        session.echo = None;
+                    }
+                }
             }
             if session.monitor {
                 self.stats.last_monitor_change =
@@ -1149,6 +1211,7 @@ impl Runtime {
                 renew_failing: false,
                 origin,
                 accept_all_until,
+                echo: (monitor && !self.trust_regions).then(EchoCheck::default),
                 stale: false,
             },
         );
@@ -1185,6 +1248,9 @@ impl Runtime {
         };
         if tuning.demand.is_some() {
             capture.set_min_update_interval(update_interval(tuning.demand));
+        } else if let Some(echo) = session.echo.as_mut() {
+            // Nobody looks: no need to hold a picture of the whole monitor.
+            *echo = EchoCheck::default();
         }
         if resumed {
             self.title_due = None;
@@ -1229,6 +1295,7 @@ impl Runtime {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
+        session.echo = None;
         if session.capture.take().is_some() && session.monitor {
             self.monitor_sessions = self.monitor_sessions.saturating_sub(1);
             if let Err(error) = self.apply_exclusion() {
@@ -2405,6 +2472,7 @@ impl Runtime {
         }
         let pooled = self.pool.drain().count();
         self.stats.surfaces_destroyed += pooled as u64;
+        self.comparer = None;
         // Everything made on the old device is gone before the device goes.
         self.gpu = None;
         self.stats.has_device = false;
@@ -2484,11 +2552,17 @@ impl Runtime {
 
     // ---- Diagnostics ----------------------------------------------------
 
+    /// See [`crate::WindowsBackend::ignore_changed_regions`].
+    pub(crate) fn ignore_changed_regions(&mut self) {
+        self.trust_regions = false;
+    }
+
     pub(crate) fn stats(&self) -> BackendStats {
         BackendStats {
             live_sessions: self.sessions.len(),
             live_surfaces: self.surfaces.len(),
             pooled_surfaces: self.pool.len(),
+            video_memory_bytes: self.gpu.as_ref().and_then(GpuDevice::video_memory_bytes),
             ..self.stats
         }
     }
@@ -2659,6 +2733,41 @@ fn only_own_presents(
         .filter_map(|state| place_on_monitor(state.placed, origin, size))
         .collect();
     changed.iter().all(|region| presenting.contains(region))
+}
+
+/// Whether `frame` shows exactly what the frame handed on before it showed.
+/// Keeps what the next question needs. With `accept` the frame is handed on
+/// whatever it shows.
+fn is_echo(
+    echo: &mut EchoCheck,
+    gpu: &GpuDevice,
+    comparer: &mut Option<FrameComparer>,
+    frame: &Frame,
+    accept: bool,
+    now: Duration,
+) -> crate::Result<bool> {
+    if accept {
+        echo.watch.forget_copy();
+        return Ok(false);
+    }
+    if echo.watch.compares()
+        && let Some(copy) = echo.copy.as_ref()
+    {
+        let comparer = match comparer {
+            Some(comparer) => comparer,
+            None => comparer.insert(FrameComparer::new(gpu)?),
+        };
+        if comparer.is_same(gpu, frame, copy)? {
+            echo.watch.same();
+            return Ok(true);
+        }
+        echo.watch.different(now);
+    }
+    if echo.watch.wants_copy(now) {
+        echo.copy = Some(copy_frame_reusing(gpu, frame, echo.copy.take())?);
+        echo.watch.copied();
+    }
+    Ok(false)
 }
 
 /// The part of `frame`, which is in desktop pixels, that lies on the monitor

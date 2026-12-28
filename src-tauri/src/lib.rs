@@ -73,6 +73,7 @@ pub fn run() {
         // Only used from Rust: its own commands are not granted to the
         // window (see `capabilities/default.json`).
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(stay_on_own_pages())
         .on_window_event(desktop::on_window_event);
     with_commands(builder)
         .setup(|app| {
@@ -91,6 +92,7 @@ pub fn run() {
                 license_verifier: licensing::verifier(),
                 updates: Arc::new(updater::PluginUpdates::new(handle.clone())),
                 first_update_check: updates::FIRST_CHECK_DELAY,
+                layout_settle_time: layouts::settle_time(),
                 opener: SystemOpener(Box::new(desktop::open_with_system)),
                 restarter: Restarter(Arc::new(move || desktop::restart(&handle_for_restart))),
             };
@@ -114,6 +116,32 @@ pub fn run() {
         .run(desktop::on_run_event);
 }
 
+/// Keeps the window on the app's own pages. Nothing in the interface links to
+/// anywhere else; a page from elsewhere would have no access to the app, but
+/// it could pass itself off as the app.
+fn stay_on_own_pages<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("own-pages")
+        .on_navigation(|webview, url| {
+            let dev_url = webview.config().build.dev_url.as_ref();
+            let own = is_own_page(url, dev_url.filter(|_| tauri::is_dev()));
+            if !own {
+                tracing::warn!("the window was kept from leaving the app");
+            }
+            own
+        })
+        .build()
+}
+
+fn is_own_page(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    let bundled = if cfg!(windows) {
+        ("http", "tauri.localhost")
+    } else {
+        ("tauri", "localhost")
+    };
+    (url.scheme(), url.host_str().unwrap_or_default()) == bundled
+        || dev_url.is_some_and(|dev_url| url.origin() == dev_url.origin())
+}
+
 /// The parts of the desktop the app needs besides capture. The app passes
 /// the real ones and tests pass stand-ins.
 struct Services {
@@ -124,6 +152,8 @@ struct Services {
     updates: Arc<dyn UpdateSource>,
     /// How long after the start the app first looks for updates by itself.
     first_update_check: Duration,
+    /// See [`layouts::settle_time`].
+    layout_settle_time: Duration,
     opener: SystemOpener,
     restarter: Restarter,
 }
@@ -180,6 +210,7 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
         license_verifier,
         updates: Arc::new(updates),
         first_update_check: Duration::ZERO,
+        layout_settle_time: Duration::ZERO,
         opener: SystemOpener(Box::new(move |what| opened.open(what))),
         restarter: Restarter(Arc::new(move || restarts.restart())),
     };
@@ -290,13 +321,14 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     // Switched on with a license that is gone since, it stays switched on and
     // does nothing.
     if settings.restore_last_layout && licensing.require(Feature::LayoutRestore).is_ok() {
-        layouts::restore_last_in_background(layouts.clone())?;
+        layouts::restore_last_in_background(layouts.clone(), services.layout_settle_time)?;
     }
 
     let storage_handle = app.handle().clone();
     let events_handle = app.handle().clone();
     let restarter = services.restarter.clone();
     let closing = host.clone();
+    let closing_layouts = layouts.clone();
     let hooks = UpdateHooks {
         storage: Box::new(move |work| work(&storage_handle.state::<AppState>().storage())),
         announce: Box::new(move |status| {
@@ -304,7 +336,13 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
                 tracing::warn!(%error, "could not announce the state of the updates");
             }
         }),
-        close: Arc::new(move || desktop::close_overlays(&closing)),
+        close: Arc::new(move || {
+            if desktop::close_overlays(&closing) {
+                closing_layouts.engine_answered();
+            }
+            // The installer ends the process without a word to the app.
+            closing_layouts.last_layout_is_fine();
+        }),
         restart: Box::new(move || (restarter.0)()),
     };
     // The app looks by itself only after the user has seen the switch for
@@ -387,14 +425,47 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::layout_details,
         commands::layout_item_remove,
         commands::layout_restore,
+        commands::layouts_left_closed,
         commands::onboarding_needed,
         commands::onboarding_finish,
         commands::permission_settings_open,
         commands::app_restart,
         commands::logs_open,
+        commands::licenses_open,
         commands::update_status,
         commands::update_check,
         commands::update_download,
         commands::update_install,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_stays_on_the_pages_of_the_app() {
+        let page = |url: &str| tauri::Url::parse(url).expect("url");
+        let bundled = if cfg!(windows) {
+            "http://tauri.localhost/index.html"
+        } else {
+            "tauri://localhost/index.html"
+        };
+        let dev_url = page("http://localhost:1420");
+        assert!(is_own_page(&page(bundled), None));
+        assert!(is_own_page(
+            &page("http://localhost:1420/#/x"),
+            Some(&dev_url)
+        ));
+        // In a released app the development server is a stranger.
+        for stranger in [
+            "http://localhost:1420/",
+            "https://example.com/",
+            "http://tauri.localhost.example.com/",
+            "file:///C:/index.html",
+            "data:text/html,x",
+        ] {
+            assert!(!is_own_page(&page(stranger), None), "{stranger}");
+        }
+    }
 }

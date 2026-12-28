@@ -7,19 +7,21 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ulo_core::engine::{
-    CaptureTarget as SourceTarget, CreateOverlay, Engine, EngineSettings, EventSink,
+    BackendEvent, CaptureTarget as SourceTarget, CreateOverlay, Engine, EngineSettings, EventSink,
 };
-use ulo_core::{Rect, RefreshRate};
+use ulo_core::{Rect, RefreshRate, Size};
 
 use ulo_bench::metrics::{
     CPU_PERCENT, DROPPED_PERCENT, FPS, FRAME_INTERVAL_P95_MS, GPU_MEMORY_MB, LATENCY_P50_MS,
     LATENCY_P95_MS, MEMORY_GROWTH_MB, MEMORY_MB,
 };
 use ulo_bench::report::{Report, ScenarioResult, SourceKind};
+use ulo_bench::soak::{self, Gauge, Held, Outcome, Plan, Stage};
 use ulo_bench::stats::{Samples, bytes_to_mb};
 use ulo_platform_windows::diagnostics::AnimatedWindow;
 use ulo_platform_windows::metrics::ProcessSnapshot;
@@ -115,40 +117,174 @@ fn synthetic(gpu: &GpuDevice) -> Result<ScenarioResult, String> {
     Ok(scenario)
 }
 
-/// Shows an ordinary 720p window whose content changes 60 times per second
-/// on a second thread, and runs `measure` with its handle. A capture only
-/// delivers frames when its source changes, so this is what gives a
-/// benchmark of real capture something to measure.
-fn with_animated_window<T>(measure: impl FnOnce(isize) -> Result<T, String>) -> Result<T, String> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (handle_sender, handle_receiver) = mpsc::channel::<Result<isize, String>>();
-    let thread_stop = Arc::clone(&stop);
-    let animator = std::thread::spawn(move || {
-        let run = || -> Result<(), PlatformError> {
-            let rect = WindowRect {
-                x: 0,
-                y: 0,
-                width: HD.width,
-                height: HD.height,
+/// An ordinary 720p window whose content changes 60 times per second, on a
+/// thread of its own. A capture only delivers frames when its source
+/// changes, so this is what gives a benchmark of real capture something to
+/// measure. Gone when dropped.
+struct AnimatedSource {
+    handle: isize,
+    stop: Arc<AtomicBool>,
+    animator: Option<JoinHandle<()>>,
+}
+
+impl AnimatedSource {
+    fn open() -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (handle_sender, handle_receiver) = mpsc::channel::<Result<isize, String>>();
+        let thread_stop = Arc::clone(&stop);
+        let animator = std::thread::spawn(move || {
+            let run = || -> Result<(), PlatformError> {
+                let rect = WindowRect {
+                    x: 0,
+                    y: 0,
+                    width: HD.width,
+                    height: HD.height,
+                };
+                let mut window = AnimatedWindow::show(rect)?;
+                let _ = handle_sender.send(Ok(window.raw_handle()));
+                window.animate_until(&thread_stop, TARGET_FPS)
             };
-            let mut window = AnimatedWindow::show(rect)?;
-            let _ = handle_sender.send(Ok(window.raw_handle()));
-            window.animate_until(&thread_stop, TARGET_FPS)
+            if let Err(error) = run() {
+                let _ = handle_sender.send(Err(error.to_string()));
+            }
+        });
+        let mut source = Self {
+            handle: 0,
+            stop,
+            animator: Some(animator),
         };
-        if let Err(error) = run() {
-            let _ = handle_sender.send(Err(error.to_string()));
+        source.handle = handle_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "the captured window did not appear".to_owned())
+            .and_then(|handle| handle)?;
+        Ok(source)
+    }
+}
+
+impl Drop for AnimatedSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(animator) = self.animator.take() {
+            let _ = animator.join();
         }
-    });
+    }
+}
 
-    let result = handle_receiver
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| "the captured window did not appear".to_owned())
-        .and_then(|handle| handle)
-        .and_then(measure);
+/// Runs `measure` with the handle of an [`AnimatedSource`].
+fn with_animated_window<T>(measure: impl FnOnce(isize) -> Result<T, String>) -> Result<T, String> {
+    let source = AnimatedSource::open()?;
+    measure(source.handle)
+}
 
-    stop.store(true, Ordering::Release);
-    let _ = animator.join();
-    result
+/// Two windows and the main monitor, on the real capture path.
+struct WindowsStage {
+    windows: Vec<AnimatedSource>,
+    events: Receiver<BackendEvent>,
+}
+
+pub fn soak(time: Duration) -> Result<Outcome, String> {
+    if !is_capture_supported() {
+        return Err("Windows Graphics Capture is not supported on this machine".to_owned());
+    }
+    let (sender, events) = mpsc::channel();
+    let backend = WindowsBackend::new(EventSink::new(move |event| {
+        let _ = sender.send(event);
+    }));
+    let mut engine = Engine::new(backend, EngineSettings::default());
+    let mut stage = WindowsStage {
+        windows: Vec::new(),
+        events,
+    };
+    soak::run(&mut stage, &mut engine, &Plan::lasting(time))
+}
+
+impl Stage for WindowsStage {
+    type Backend = WindowsBackend;
+
+    fn open_sources(
+        &mut self,
+        engine: &mut Engine<WindowsBackend>,
+    ) -> Result<Vec<(SourceTarget, Size)>, String> {
+        let mut sources = Vec::new();
+        for _ in 0..2 {
+            let window = AnimatedSource::open()?;
+            let target = SourceTarget::window(window.handle as usize as u64);
+            sources.push((target, Size::new(HD.width, HD.height)));
+            self.windows.push(window);
+        }
+        let listed = engine.list_sources().map_err(|error| error.to_string())?;
+        sources.extend(listed.monitors.iter().take(1).map(|monitor| {
+            let size = Size::new(monitor.bounds.width, monitor.bounds.height);
+            (SourceTarget::monitor(monitor.id), size)
+        }));
+        Ok(sources)
+    }
+
+    fn close_sources(&mut self) {
+        self.windows.clear();
+    }
+
+    // The backend has a thread of its own, so any thread may call it.
+    fn call<R: Send>(
+        &mut self,
+        engine: &mut Engine<WindowsBackend>,
+        work: impl FnOnce(&mut Engine<WindowsBackend>) -> R + Send,
+    ) -> Result<R, String> {
+        Ok(work(engine))
+    }
+
+    fn rest(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+
+    fn events(&mut self) -> Vec<BackendEvent> {
+        self.events.try_iter().collect()
+    }
+
+    fn drawn(&mut self, engine: &Engine<WindowsBackend>) -> usize {
+        engine
+            .overlays()
+            .iter()
+            .filter(|overlay| engine.backend().read_back(overlay.id).is_some())
+            .count()
+    }
+
+    fn held(&mut self, engine: &Engine<WindowsBackend>) -> Held {
+        let stats = engine.backend().stats();
+        Held {
+            sessions: stats.live_sessions,
+            surfaces: stats.live_surfaces,
+        }
+    }
+
+    fn gauges(&mut self, engine: &Engine<WindowsBackend>) -> Result<Vec<Gauge>, String> {
+        let process = snapshot()?;
+        let stats = engine.backend().stats();
+        // Windows keeps one connection to its capture service for every
+        // capture ever started (see `tests/cleanup.rs` of the platform crate).
+        let kept_by_windows = stats.sessions_started + stats.captures_restarted;
+        let handles = i64::from(process.handles) - kept_by_windows as i64;
+        let gauge = |name, value, may_grow| Gauge {
+            name,
+            value,
+            may_grow,
+        };
+        let mut gauges = vec![
+            gauge(
+                "private memory (MB)",
+                bytes_to_mb(process.private_bytes),
+                24.0,
+            ),
+            gauge("handles", handles as f64, 24.0),
+            gauge("window objects", f64::from(process.user_objects), 4.0),
+            gauge("GDI objects", f64::from(process.gdi_objects), 8.0),
+        ];
+        // Only with a real graphics card; the software renderer has none.
+        if let Some(bytes) = stats.video_memory_bytes {
+            gauges.push(gauge("graphics memory (MB)", bytes_to_mb(bytes), 24.0));
+        }
+        Ok(gauges)
+    }
 }
 
 /// A real capture: Windows Graphics Capture captures the animated window

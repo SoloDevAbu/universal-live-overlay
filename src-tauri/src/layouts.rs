@@ -3,7 +3,10 @@
 //! service, and the documents to the database. Which window belongs to a
 //! saved overlay is decided in `ulo_core::engine`, not here.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ulo_core::engine::OverlayId;
 use ulo_core::ipc::{CommandError, ErrorCode};
@@ -11,7 +14,7 @@ use ulo_core::layout::{
     LayoutDetails, LayoutInfo, LayoutItemInfo, LayoutRestoreResult, SavedOverlay,
 };
 use ulo_core::shortcuts::{Accelerator, ShortcutAction};
-use ulo_storage::{Layout, LayoutSummary, MAX_LAYOUT_NAME_CHARS, Storage, StorageError};
+use ulo_storage::{Fact, Layout, LayoutSummary, MAX_LAYOUT_NAME_CHARS, Storage, StorageError};
 
 use crate::overlays::OverlayService;
 use crate::shortcuts::{ShortcutService, WithStorage};
@@ -30,6 +33,12 @@ pub struct LayoutService {
     order: Mutex<()>,
     /// Held while a list is read and sent to the frontend.
     announcing: Mutex<()>,
+    /// [`Fact::OpeningLastLayout`] is set for this run.
+    opening_last: AtomicBool,
+    /// The capture engine got through that, or was closed in an orderly way.
+    engine_answered: AtomicBool,
+    /// The last layout was left closed at this start, and nobody was told.
+    left_closed: AtomicBool,
 }
 
 impl std::fmt::Debug for LayoutService {
@@ -108,6 +117,9 @@ impl LayoutService {
             notify,
             order: Mutex::new(()),
             announcing: Mutex::new(()),
+            opening_last: AtomicBool::new(false),
+            engine_answered: AtomicBool::new(false),
+            left_closed: AtomicBool::new(false),
         }
     }
 
@@ -223,7 +235,19 @@ impl LayoutService {
     /// Notes that a layout is the one in use. What it follows has happened,
     /// so a failure here must not be reported as a failure of that.
     fn note_used(&self, id: i64) {
-        if let Err(error) = self.stored(|storage| storage.layouts().mark_used(id)) {
+        let noted = self.stored(|storage| {
+            storage.layouts().mark_used(id)?;
+            // While a start is being watched, whatever is open by now is
+            // what the next start must not open if this one ends badly.
+            // Asked under the storage lock, which `forget_opening` needs.
+            if self.opening_last.load(Ordering::Acquire) {
+                storage
+                    .facts()
+                    .set(Fact::OpeningLastLayout, &id.to_string())?;
+            }
+            Ok(())
+        });
+        if let Err(error) = noted {
             tracing::warn!(code = ?error.code, "could not note that a layout was used");
         }
     }
@@ -319,6 +343,11 @@ impl LayoutService {
 
         // The overlays are open, whatever the database says now.
         self.note_used(id);
+        // An earlier try at the start went wrong; now a layout opens. While
+        // the start is still being watched, the note stays.
+        if !self.opening_last.load(Ordering::Acquire) {
+            self.forget_opening();
+        }
         if let Err(error) = self.announce_list() {
             tracing::warn!(code = ?error.code, "could not read the layouts after opening one");
         }
@@ -340,24 +369,113 @@ impl LayoutService {
             .map(|layout| self.restore(layout.id, true))
             .transpose()
     }
+
+    /// Notes that the last layout is about to be opened. `false` when the
+    /// app ended the last time while it did that: a layout that brings the
+    /// app or its graphics driver down must not do so at every start.
+    fn may_open_last(&self) -> bool {
+        let interrupted = self.stored(|storage| {
+            let last = storage.layouts().recent(1)?;
+            let last = last.first().map(|layout| layout.id.to_string());
+            let facts = storage.facts();
+            // Another layout may have been used since.
+            let interrupted = facts
+                .take(Fact::OpeningLastLayout)?
+                .is_some_and(|noted| Some(noted) == last);
+            if let Some(last) = last
+                && !interrupted
+            {
+                facts.set(Fact::OpeningLastLayout, &last)?;
+            }
+            Ok(interrupted)
+        });
+        let may = !interrupted.unwrap_or(false);
+        self.opening_last.store(may, Ordering::Release);
+        may
+    }
+
+    /// The engine is not stuck: it has opened the last layout, or it has
+    /// closed every overlay because the app is about to end.
+    pub fn engine_answered(&self) {
+        self.engine_answered.store(true, Ordering::Release);
+    }
+
+    /// The app is still well some time after it opened the last layout, or
+    /// it ends the way it should. Does nothing while the engine is still
+    /// busy opening it: an app that hangs there also ends in an orderly way
+    /// when the user signs out.
+    pub fn last_layout_is_fine(&self) {
+        if self.engine_answered.load(Ordering::Acquire)
+            && self.opening_last.swap(false, Ordering::AcqRel)
+        {
+            self.forget_opening();
+        }
+    }
+
+    fn forget_opening(&self) {
+        if let Err(error) = self.stored(|storage| storage.facts().take(Fact::OpeningLastLayout)) {
+            tracing::warn!(code = ?error.code, "could not note that the last layout is fine");
+        }
+    }
+
+    /// Whether the last layout was left closed at this start. Says so once.
+    pub fn take_left_closed(&self) -> bool {
+        self.left_closed.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// How long the app has to run with the last layout open before the layout
+/// counts as harmless. A debug build takes another number of seconds from
+/// its environment, for the end-to-end test.
+pub fn settle_time() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("ULO_LAYOUT_SETTLE_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+    {
+        return Duration::from_secs(seconds);
+    }
+    Duration::from_secs(10)
 }
 
 /// Opens the last layout once the app runs, on a thread of its own: the
 /// engine may need the main thread, which is still busy starting the app.
-pub fn restore_last_in_background(layouts: Arc<LayoutService>) -> std::io::Result<()> {
+/// Not after a start that ended while it did that.
+pub fn restore_last_in_background(
+    layouts: Arc<LayoutService>,
+    settle_time: Duration,
+) -> std::io::Result<()> {
+    if !layouts.may_open_last() {
+        tracing::warn!("the app ended while it opened the last layout; it stays closed this time");
+        layouts.left_closed.store(true, Ordering::Release);
+        return Ok(());
+    }
     std::thread::Builder::new()
         .name("ulo-restore-layout".into())
-        .spawn(move || match layouts.restore_last() {
-            Ok(None) => {}
-            Ok(Some(result)) => tracing::info!(
-                connected = result.connected,
-                waiting = result.waiting,
-                failed = result.failed,
-                "opened the last layout"
-            ),
-            Err(error) => {
-                tracing::warn!(code = ?error.code, "could not open the last layout");
+        .spawn(move || {
+            let opened = catch_unwind(AssertUnwindSafe(|| layouts.restore_last()));
+            let Ok(opened) = opened else {
+                tracing::error!("opening the last layout failed unexpectedly");
+                // The note stays, however the app ends: the next start leaves
+                // the layout closed and says so.
+                layouts.opening_last.store(false, Ordering::Release);
+                return;
+            };
+            match opened {
+                Ok(None) => {}
+                Ok(Some(result)) => tracing::info!(
+                    connected = result.connected,
+                    waiting = result.waiting,
+                    failed = result.failed,
+                    "opened the last layout"
+                ),
+                Err(error) => {
+                    tracing::warn!(code = ?error.code, "could not open the last layout");
+                }
             }
+            layouts.engine_answered();
+            std::thread::sleep(settle_time);
+            layouts.last_layout_is_fine();
         })
         .map(|_| ())
 }

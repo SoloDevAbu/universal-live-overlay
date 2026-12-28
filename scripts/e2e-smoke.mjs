@@ -2,9 +2,13 @@
 //
 // It starts the app's debug build, drives its window through the WebDriver
 // protocol and walks the main flow against the real capture engine, with the
-// app cut off from the network: the introduction, unlock Pro with a license key, list the sources, preview a monitor, create an overlay,
-// freeze it, remove it, and check that a setting survives a reload. Screenshots of each stage are
-// written to the output folder.
+// app cut off from the network and under the content security policy of the
+// released app: the introduction, unlock Pro with a license key, list the
+// sources, preview a monitor, create an overlay, freeze it, remove it, and
+// check that a setting survives a reload. Then the app is killed with an
+// overlay open and has to come back as if nothing had happened, within the
+// time budgets.json gives a start. Screenshots of each stage are written to
+// the output folder.
 //
 // How the pieces fit:
 //   - A debug build loads its frontend from http://localhost:1420. This script
@@ -39,6 +43,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import process from "node:process";
+import { budgets } from "./check-budgets.mjs";
 import { issueLicenseKey, publicKeyText } from "./license-keys.mjs";
 
 const FRONTEND_PORT = 1420;
@@ -66,10 +71,10 @@ function throwawayUpdateKey() {
 // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS variable is not applied on top of
 // them, so the port has to be compiled into the test build. The release
 // build never has it.
+const config = JSON.parse(
+  readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+);
 if (process.argv[2] === "--tauri-config") {
-  const config = JSON.parse(
-    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
-  );
   const [main, ...others] = config.app.windows;
   const args =
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection " +
@@ -137,6 +142,8 @@ function serveFrontend() {
     response.writeHead(200, {
       "content-type": CONTENT_TYPES[extname(file)] ?? "application/octet-stream",
       "cache-control": "no-store",
+      // A released app sends this itself; a debug build leaves it to its server.
+      "content-security-policy": config.app.security.csp,
     });
     createReadStream(file).pipe(response);
   });
@@ -552,6 +559,7 @@ async function run() {
   const before = await checked();
   await click(startup);
   await waitFor("the switch to change", async () => (await checked()) !== before);
+  await nothingWasBlocked();
   await inSession("POST", "/refresh", {});
   await find(heading("Settings"));
   await waitFor("the saved value after a reload", async () => (await checked()) !== before);
@@ -568,6 +576,99 @@ async function run() {
   await click(`${updates}${button("Check now")}`);
   await find(`${updates}//*[@role='alert'][contains(., 'could not be reached')]`);
   await windowShot("5-settings");
+  await nothingWasBlocked();
+
+  log("the licenses open in the system's text viewer");
+  await click(button("Show licenses"));
+  const viewer = "$_.CommandLine -like '*THIRD_PARTY_NOTICES*' -and $_.ProcessId -ne $PID";
+  const viewers = () =>
+    powershell(
+      `Get-CimInstance Win32_Process | Where-Object { ${viewer} } | ForEach-Object { $_.ProcessId }`,
+    );
+  await waitFor("the text viewer", viewers);
+  desktopShot("5-licenses-desktop");
+  powershell(`Stop-Process -Force -Id ${viewers().split(/\s+/).join(",")} -ErrorAction Ignore`);
+}
+
+/** The interface needs nothing that its content security policy refuses. */
+async function nothingWasBlocked() {
+  const blocked = await script(`
+    const reports = [];
+    const observer = new ReportingObserver((found) => reports.push(...found), {
+      types: ["csp-violation"],
+      buffered: true,
+    });
+    observer.observe();
+    reports.push(...observer.takeRecords());
+    observer.disconnect();
+    return reports.map(({ body }) => body.effectiveDirective + " " + body.blockedURL);
+  `);
+  if (blocked.length > 0) {
+    throw new Error(`The content security policy blocked: ${blocked.join(", ")}`);
+  }
+}
+
+/** The app's processes that run now, its webview's included. */
+function appProcesses() {
+  const list = powershell(
+    "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'universal-live-overlay.exe' -or " +
+      `($_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like '*${config.identifier}*') } | ` +
+      "ForEach-Object { $_.Name }",
+  );
+  return list.split(/\s+/).filter(Boolean);
+}
+
+/** Ends the app the hard way, as the task manager or a crash does. */
+async function kill(app) {
+  app.kill("SIGKILL");
+  await inSession("DELETE", "").catch(() => {});
+  session = "";
+  await waitFor("every process of the app to be gone", () => appProcesses().length === 0);
+}
+
+/** `restart` starts the app again and returns once its window can be driven. */
+async function crashAndComeBack(app, restart) {
+  const tab = "//*[@role='tablist']//button[@role='tab']";
+  const live = `${tab}[.//*[${text("Live")}]]`;
+
+  log("an overlay is open and saved in a layout that is to open with the app");
+  await click(navLink("New capture"));
+  await click(`//*[@role='radiogroup' and @aria-label='What to capture']//*[${text("Monitor")}]`);
+  await click("(//*[@role='radiogroup'][not(@aria-label)]//button[@role='radio'])[1]");
+  await click(button("Create overlay"));
+  await find(live);
+  await click(navLink("Saved layouts"));
+  await click(button("Save current layout"));
+  await type("//*[@role='dialog']//input", "Crash layout");
+  await click(`//*[@role='dialog']${button("Save")}`);
+  await find(`//ul[@aria-label='Saved layouts']/li//*[${text("Crash layout")}]`);
+  await click(navLink("Settings"));
+  const startup =
+    "//button[@role='switch'][@aria-labelledby=//*[normalize-space()='Restore the last layout']/@id]";
+  await click(startup);
+  await find(`${startup.slice(0, -1)} and @aria-checked='true']`);
+
+  log("the app is killed and starts again: layout and overlay are back");
+  await kill(app);
+  desktopShot("6-killed-desktop");
+  const started = Date.now();
+  app = await restart();
+  await find(heading("Home"));
+  const seconds = (Date.now() - started) / 1000;
+  log(`the start took ${seconds.toFixed(1)} s, of ${budgets.startSeconds} s at most`);
+  if (seconds > budgets.startSeconds) throw new Error("The start of the app took too long.");
+  await click(navLink("Overlays"));
+  await find(live);
+
+  log("killed while it opens the layout, the app leaves it closed the next time and says so");
+  await kill(app);
+  app = await restart();
+  await find("//*[starts-with(normalize-space(), 'Your last layout was left closed')]");
+  await windowShot("7-left-closed");
+  await click(navLink("Overlays"));
+  await find(`//*[${text("No overlays yet")}]`);
+  await click("//a[starts-with(normalize-space(), 'License')]");
+  await find("//main//header//p[starts-with(normalize-space(), 'You have Pro')]");
 }
 
 /** Starts the app with its webview open to the driver and waits until the webview is there. */
@@ -578,6 +679,8 @@ async function startApp() {
       ...process.env,
       RUST_BACKTRACE: "1",
       ULO_LICENSE_PUBLIC_KEY: publicKeyText(seller.publicKey),
+      // Long enough for a slow machine to be killed in time.
+      ULO_LAYOUT_SETTLE_SECONDS: "300",
     },
   });
   let ended = "";
@@ -606,6 +709,20 @@ async function startApp() {
   throw new Error(`The app ${ended || "did not open its webview within a minute"}.`);
 }
 
+/** Lets the driver attach to the webview of the running app. */
+async function connect() {
+  const created = await call("POST", "/session", {
+    capabilities: {
+      alwaysMatch: {
+        browserName: "webview2",
+        "ms:edgeOptions": { debuggerAddress: `127.0.0.1:${DEBUG_PORT}` },
+      },
+    },
+  });
+  session = created.sessionId;
+  await inSession("POST", "/timeouts", { script: 10_000, pageLoad: 30_000, implicit: 0 });
+}
+
 async function main() {
   if (process.platform !== "win32") {
     throw new Error("This test drives WebView2 and only runs on Windows.");
@@ -614,23 +731,19 @@ async function main() {
   const server = await serveFrontend();
   let driver;
   let app;
+  const start = async () => {
+    app = await startApp();
+    await connect();
+    return app;
+  };
   let failed = false;
   let reconnect;
   try {
     driver = await startDriver();
     reconnect = cutOffNetwork();
-    app = await startApp();
-    const created = await call("POST", "/session", {
-      capabilities: {
-        alwaysMatch: {
-          browserName: "webview2",
-          "ms:edgeOptions": { debuggerAddress: `127.0.0.1:${DEBUG_PORT}` },
-        },
-      },
-    });
-    session = created.sessionId;
-    await inSession("POST", "/timeouts", { script: 10_000, pageLoad: 30_000, implicit: 0 });
+    await start();
     await run();
+    await crashAndComeBack(app, start);
     log("passed");
   } catch (error) {
     failed = true;

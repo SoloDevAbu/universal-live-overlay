@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { setPrivacyMode } from "@/ipc/commands";
 import { makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 
 async function open(options: Parameters<typeof mockBackend>[0] = {}) {
@@ -128,7 +129,20 @@ describe("Privacy mode", () => {
     await waitFor(() => expect(mode).toBeEnabled());
     backend.failNext("privacy_mode_set", { code: "internal", message: "No." });
     await user.click(mode);
-    expect(await screen.findByText("Privacy mode could not be changed")).toBeInTheDocument();
-    expect(mode).not.toBeChecked();
+    expect(await screen.findByText("Privacy mode did not work as it should")).toBeInTheDocument();
+    await waitFor(() => expect(mode).not.toBeChecked());
+  });
+
+  it("stays on when it is on but an overlay could not be hidden", async () => {
+    const { user, backend } = await open();
+    const mode = screen.getByRole("switch", { name: "Privacy mode" });
+    await waitFor(() => expect(mode).toBeEnabled());
+    await setPrivacyMode(true);
+    const asked = backend.callsOf("privacy_mode_get").length;
+    backend.failNext("privacy_mode_set", { code: "internal", message: "Still on the screen." });
+    await user.click(mode);
+    expect(await screen.findByText("Still on the screen.")).toBeInTheDocument();
+    await waitFor(() => expect(backend.callsOf("privacy_mode_get")).toHaveLength(asked + 1));
+    await waitFor(() => expect(mode).toBeChecked());
   });
 });

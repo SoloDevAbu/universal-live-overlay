@@ -1133,7 +1133,6 @@ impl CaptureSession for MacSession {
             return Ok(());
         }
         let rate_changed = tuning.demand != self.tuning.demand;
-        self.tuning = *tuning;
         // A real stream is asked to change and does so on its own time.
         self.hub.tune(*tuning);
         if rate_changed
@@ -1142,6 +1141,8 @@ impl CaptureSession for MacSession {
         {
             feed.restart(&self.hub)?;
         }
+        // Only now: what failed half way is done again when asked again.
+        self.tuning = *tuning;
         Ok(())
     }
 

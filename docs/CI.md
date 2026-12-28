@@ -61,6 +61,34 @@ Hosted runners are shared virtual machines without a real GPU, so tolerances are
 check catches a cost that doubles, not one that grows by a few percent. To refresh a baseline,
 copy the report from the step's log (see `crates/ulo-bench/baselines/README.md`).
 
+A hosted machine stalls now and then, which looks like a regression. So when something is worse
+than the baseline, the benchmarks run again in a new process, up to three times in all. What is
+worse every time is a regression and fails the step; the tolerances are the same as before.
+
+## Soak test
+
+`ulo-bench soak` runs after the benchmarks, from the same program. It opens 24 overlays at once
+and waits until each has drawn. Then it opens, changes and closes overlays at random, up to 16 at
+a time (8 on macOS), in rounds of a few seconds. After each round everything is closed, and the
+backend must hold no capture and no overlay window. What the process holds at that point (memory,
+handles, window and drawing objects) is compared between the first and the last third of the run.
+The choices come from a fixed number, so a failure repeats.
+
+On pull requests it runs for 40 seconds, enough for a leak of one thing per overlay to show. For
+a long run, start the CI workflow by hand on a branch with `soak-seconds`, for example 1800. Do
+that before a release and after changes to capture sessions, overlay windows or pools.
+
+## Budgets
+
+`budgets.json` holds what the app may cost the user. Raise a number only on purpose, with the
+reason in the pull request.
+
+| Budget | Checked by | Now |
+|---|---|---|
+| `interfaceKB`: the built interface, uncompressed | Frontend job | 602 KB |
+| `installerMB`: what the user downloads | `node scripts/check-budgets.mjs installer <file>` | 3.7 MB on Windows |
+| `startSeconds`: from the start of the program to a usable Home screen, debug build on a hosted machine | End-to-end test | see its log |
+
 ## End-to-end test
 
 `scripts/e2e-smoke.mjs` starts the real app on the Windows runner and walks the main flow
@@ -69,7 +97,9 @@ step through the introduction, unlock Pro with a license key made for the run
 (the debug build reads the public half from `ULO_LICENSE_PUBLIC_KEY`), list the sources,
 preview a monitor, create an overlay, freeze and hide it, save it in a layout, remove it and
 restore the layout, check that a setting survives a reload, and that the update check says it cannot reach its
-server. It runs as steps of
+server. Then it kills the app with an overlay open and checks that all its processes are gone,
+that the next start is within budget and brings the saved layout back, and that a kill while the
+layout is being opened leaves it closed the time after. It runs as steps of
 the Windows desktop leg, so the app is not compiled a second time, and costs about a minute.
 
 - The script speaks the WebDriver protocol to Microsoft Edge WebDriver directly. On Windows
@@ -80,7 +110,7 @@ the Windows desktop leg, so the app is not compiled a second time, and costs abo
   The script starts the app and the driver attaches to that port. The driver has to match the WebView2 runtime; the script uses the
   runner's own when it does and downloads the matching one otherwise.
 - The debug build loads its interface from `localhost:1420`, where the script serves the
-  production bundle, built into `e2e-dist` so that `dist` (and with it the Rust build) is untouched.
+  production bundle with the content security policy of the released app, built into `e2e-dist` so that `dist` (and with it the Rust build) is untouched.
 - The firewall rules cover the app and its webview, are made only when `CI` is set, and are
   removed at the end. The test build has an update server under `.invalid` and a throwaway
   update key, because a build without them offers no updates.

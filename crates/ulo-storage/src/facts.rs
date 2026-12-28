@@ -17,6 +17,10 @@ pub enum Fact {
     UpdatingFrom,
     /// The user asked the app to start itself anew.
     RestartAsked,
+    /// The app is opening the last layout by itself, or did so a moment ago:
+    /// the layout's id.
+    /// Still there at the next start, it says that the app did not survive.
+    OpeningLastLayout,
 }
 
 impl Fact {
@@ -27,6 +31,7 @@ impl Fact {
             Self::UpdatesCheckedAt => "updatesCheckedAt",
             Self::UpdatingFrom => "updatingFrom",
             Self::RestartAsked => "restartAsked",
+            Self::OpeningLastLayout => "openingLastLayout",
         }
     }
 }

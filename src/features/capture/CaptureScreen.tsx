@@ -140,7 +140,6 @@ export function CaptureScreen() {
   const overlayCount = useOverlayList().length;
 
   const unsupported = appInfo.status === "ready" && !appInfo.info.captureSupported;
-  const platform = appInfo.status === "ready" ? appInfo.info.platform : undefined;
 
   // No event says when a window opens or closes, so the list is read each time the screen opens.
   useEffect(() => {
@@ -304,13 +303,6 @@ export function CaptureScreen() {
               onSelect={setSelectedId}
               onRefresh={() => void refreshSources()}
             />
-            {kind !== "window" && platform === "windows" ? (
-              <p className="mt-3 text-muted text-xs">
-                On Windows 10, and on Windows 11 before version 24H2, an overlay of a monitor keeps
-                redrawing even when the screen is still, so it uses more power than an overlay of a
-                window.
-              </p>
-            ) : null}
           </div>
           <div>
             <h2 className="mb-2.5 font-semibold text-sm">Preview</h2>

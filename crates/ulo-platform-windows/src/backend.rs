@@ -136,6 +136,14 @@ impl WindowsBackend {
             .unwrap_or_default()
     }
 
+    /// From the next capture on, behaves like on a Windows that does not say
+    /// what changed in a frame (before Windows 11 24H2), for tests.
+    pub fn ignore_changed_regions(&self) {
+        if let Ok(link) = self.link() {
+            let _ = link.call(|runtime| runtime.ignore_changed_regions());
+        }
+    }
+
     /// Behaves as if the graphics device had just been lost, for tests: the
     /// device and every swap chain are replaced and every session ends with
     /// [`SessionEndReason::DeviceLost`].

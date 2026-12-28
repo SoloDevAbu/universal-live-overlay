@@ -12,6 +12,7 @@ pub mod baseline;
 pub mod metrics;
 pub mod process;
 pub mod report;
+pub mod soak;
 pub mod stats;
 
 pub use baseline::{Finding, Outcome, compare};
