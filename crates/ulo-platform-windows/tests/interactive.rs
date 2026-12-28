@@ -758,6 +758,25 @@ fn only_an_interactive_overlay_passes_input_on() {
     send(&rig, id, WM_LBUTTONUP, (1, MIDDLE.1), 0);
     helper.gets_nothing(&mut rig);
 
+    // An overlay that is put elsewhere during a press ends it: the pointer
+    // is over another part of the source now.
+    send(&rig, id, WM_LBUTTONDOWN, MIDDLE, 1);
+    assert_eq!(helper.next_deed(&mut rig).message, WM_LBUTTONDOWN);
+    let place = Rect::new(FRAME.x + 40, FRAME.y + 30, FRAME.width, FRAME.height);
+    rig.update(
+        id,
+        OverlayPatch {
+            frame: Some(place),
+            ..Default::default()
+        },
+    );
+    let up = helper.next_deed(&mut rig);
+    assert_eq!(up.message, WM_LBUTTONUP);
+    let (x, y) = (CONTROL.width as i32 / 2, CONTROL.height as i32 / 2);
+    assert!(near(up, x, y), "where it was pressed: {up:?}");
+    send(&rig, id, WM_LBUTTONUP, MIDDLE, 0);
+    helper.gets_nothing(&mut rig);
+
     // Closing the overlay releases what is held.
     send(&rig, id, WM_LBUTTONDOWN, MIDDLE, 1);
     assert_eq!(helper.next_deed(&mut rig).message, WM_LBUTTONDOWN);

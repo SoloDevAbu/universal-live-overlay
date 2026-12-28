@@ -967,7 +967,6 @@ impl CaptureBackend for MacBackend {
             .map_err(backend_error)?;
 
             lock(&self.stats).insert(key, (overlay, panel.outlet.stats().clone()));
-            let view = Arc::new(Mutex::new(view_of(&spec, placement.scale_percent)));
             {
                 let mut windows = lock(&self.windows);
                 windows.retain(|_, window| window.panel.strong_count() > 0);
