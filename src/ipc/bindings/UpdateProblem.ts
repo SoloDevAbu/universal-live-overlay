@@ -3,4 +3,4 @@
 /**
  * Why the last step did not work.
  */
-export type UpdateProblem = "offline" | "badAnswer" | "notGenuine" | "installFailed";
+export type UpdateProblem = "offline" | "badAnswer" | "notGenuine" | "installFailed" | "appDisplaced";

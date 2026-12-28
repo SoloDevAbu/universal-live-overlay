@@ -42,6 +42,10 @@ pub enum UpdateProblem {
     NotGenuine,
     /// The new version could not be put in place of this one.
     InstallFailed,
+    /// That, and this version could not be put back either (macOS). It runs
+    /// on until it is quit; a copy of it lies beside its place or in the
+    /// user's home folder, with "(previous version)" in its name.
+    AppDisplaced,
 }
 
 /// A version newer than the one that runs.

@@ -62,6 +62,13 @@ fn is_configured(updater: Option<&serde_json::Value>) -> bool {
     })
 }
 
+fn install_problem(error: &Error) -> UpdateProblem {
+    match error {
+        Error::PreviousAppNotRestored(_) => UpdateProblem::AppDisplaced,
+        _ => UpdateProblem::InstallFailed,
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -193,10 +200,13 @@ impl<R: Runtime> UpdateSource for PluginUpdates<R> {
         *lock(&self.close) = Some(close);
         let result = update.install(&package);
         *lock(&self.close) = None;
-        result.map_err(|_| {
-            // The user can try again without another download.
-            *lock(&self.package) = Some(package);
-            UpdateProblem::InstallFailed
+        result.map_err(|error| {
+            let problem = install_problem(&error);
+            if problem == UpdateProblem::InstallFailed {
+                // The user can try again without another download.
+                *lock(&self.package) = Some(package);
+            }
+            problem
         })
     }
 }
@@ -366,6 +376,18 @@ mod tests {
             .expect("download");
         assert_eq!(shown.load(Ordering::SeqCst), 100);
         assert_eq!(lock(&source.package).as_deref(), Some(PACKAGE));
+    }
+
+    #[test]
+    fn an_app_that_was_not_put_back_is_a_problem_of_its_own() {
+        assert_eq!(
+            install_problem(&Error::PreviousAppNotRestored("/somewhere".into())),
+            UpdateProblem::AppDisplaced
+        );
+        assert_eq!(
+            install_problem(&Error::BinaryNotFoundInArchive),
+            UpdateProblem::InstallFailed
+        );
     }
 
     #[test]

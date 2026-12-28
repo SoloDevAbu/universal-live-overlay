@@ -537,6 +537,11 @@ impl UpdateService {
                 self.change(|state| {
                     state.status.problem = Some(problem);
                     state.status.stage = UpdateStage::Ready;
+                    if problem == UpdateProblem::AppDisplaced {
+                        // There is nothing left that could be replaced.
+                        state.status.stage = UpdateStage::Idle;
+                        state.status.update = None;
+                    }
                 });
             }
         }
@@ -1080,6 +1085,20 @@ mod tests {
         // Once.
         let later = Rig::on(rig.source.clone(), rig.storage.clone(), true, false);
         assert!(!later.service.follows_an_update());
+    }
+
+    #[test]
+    fn an_app_that_lost_its_place_is_not_offered_the_installation_again() {
+        let rig = Rig::new(FakeUpdates::default());
+        rig.to_ready();
+        rig.source
+            .answer_install(false, Err(UpdateProblem::AppDisplaced));
+        rig.service.install().expect("install");
+        rig.wait_for(UpdateStage::Installing);
+        let status = rig.wait_for(UpdateStage::Idle);
+        assert_eq!(status.problem, Some(UpdateProblem::AppDisplaced));
+        assert_eq!(status.update, None);
+        assert_eq!(rig.restarted.load(Ordering::SeqCst), 0);
     }
 
     #[test]

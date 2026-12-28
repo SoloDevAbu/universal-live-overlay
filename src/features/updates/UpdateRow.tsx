@@ -22,7 +22,8 @@ function stateText(status: UpdateStatus, allowed: boolean): string {
       return "Installing the update…";
     case "idle":
       if (!allowed) return "The app does not look for updates";
-      if (status.problem === "installFailed") return "The last update did not work";
+      if (status.problem === "installFailed" || status.problem === "appDisplaced")
+        return "The last update did not work";
       if (status.problem) return "The app could not look for updates";
       return status.checkedAt === null ? "Not checked yet" : "You have the newest version";
   }

@@ -139,6 +139,16 @@ describe("Update banner", () => {
     expect(screen.queryByRole("region", { name: "App update" })).toBeNull();
   });
 
+  it("says when the app lost its place on the disk, though nothing is on offer", async () => {
+    const backend = mockBackend({ updates: { stage: "ready", update: UPDATE } });
+    renderApp("/");
+    await screen.findByRole("button", { name: "Restart and install" });
+    await act(() => backend.setUpdates({ stage: "idle", update: null, problem: "appDisplaced" }));
+    const banner = await screen.findByRole("region", { name: "App update" });
+    expect(banner).toHaveTextContent(/previous version.*move it to Applications/);
+    expect(within(banner).queryByRole("button", { name: "Restart and install" })).toBeNull();
+  });
+
   it("stays away from the live preview of the capture screen", async () => {
     mockBackend({ updates: { stage: "ready", update: UPDATE } });
     const { user } = renderApp("/capture");

@@ -829,7 +829,7 @@ impl Runtime {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
                     session.renew_failing = false;
                     session.stale = false;
-                    session.fresh_due = Some(now + FRESH_FRAME_ANSWER);
+                    session.fresh_due = Some(now + fresh_frame_answer(session.demand));
                     session.fresh_asked = true;
                     forget_textures(surfaces, *id);
                 }
@@ -879,6 +879,9 @@ impl Runtime {
             Err(PlatformError::DeviceLost) => return false,
             Err(error) => {
                 tracing::debug!(%error, "a capture could not be started anew");
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.fresh_due = Some(now + FRESH_FRAME_RETRY);
+                }
                 return true;
             }
         };
@@ -1174,7 +1177,7 @@ impl Runtime {
             match capture.request_fresh_frame() {
                 Ok(()) => {
                     session.accept_all_until = now + ACCEPT_ALL_FOR;
-                    session.fresh_due = Some(now + FRESH_FRAME_ANSWER);
+                    session.fresh_due = Some(now + fresh_frame_answer(session.demand));
                     session.fresh_asked = true;
                     session.renew_failing = false;
                     session.stale = false;
@@ -1237,13 +1240,20 @@ impl Runtime {
         });
     }
 
-    fn want_fresh_frame(&mut self, session: Option<SessionId>) {
-        let now = self.now();
+    /// Sees to it that the source sends its present picture soon, unless a
+    /// frame comes by itself. `empty`: an overlay has nothing to show yet.
+    fn want_fresh_frame(&mut self, session: Option<SessionId>, empty: bool) {
+        let due = self.now() + FRESH_FRAME_WAIT;
         if let Some(session) = session.and_then(|id| self.sessions.get_mut(&id))
             && session.capture.is_some()
-            && session.fresh_due.is_none()
         {
-            session.fresh_due = Some(now + FRESH_FRAME_WAIT);
+            if empty {
+                // Not held up by a pause that is meant for overlays which
+                // have a picture, only not the newest.
+                session.restarted_at = None;
+                session.fresh_due = session.fresh_due.map(|earlier| earlier.min(due));
+            }
+            session.fresh_due.get_or_insert(due);
         }
     }
 
@@ -1608,8 +1618,8 @@ impl Runtime {
             // than the freeze.
             return;
         }
-        let session = state.session;
-        self.want_fresh_frame(session);
+        let (session, empty) = (state.session, state.blank);
+        self.want_fresh_frame(session, empty);
     }
 
     /// Puts the windows back where they belong some time after the monitors
@@ -1905,7 +1915,7 @@ impl Runtime {
         state.pacer.reset();
         let wants_frame = state.spec.visible && (!state.spec.frozen || state.blank);
         if wants_frame {
-            self.want_fresh_frame(Some(session));
+            self.want_fresh_frame(Some(session), true);
         }
         Ok(())
     }
@@ -2170,6 +2180,12 @@ fn forget_textures(surfaces: &mut BTreeMap<u32, SurfaceState>, session: SessionI
             swap.forget_source_textures();
         }
     }
+}
+
+/// How long to wait for the frame a source was asked for. Where the system
+/// limits the rate of a capture, it holds this frame back like any other.
+fn fresh_frame_answer(demand: Option<RefreshRate>) -> Duration {
+    FRESH_FRAME_ANSWER + update_interval(demand).unwrap_or_default()
 }
 
 /// What the system is asked to capture for a source.

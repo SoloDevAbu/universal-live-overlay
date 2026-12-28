@@ -1348,6 +1348,22 @@ fn switched_off_in_the_introduction_the_app_never_looks_for_updates() {
 }
 
 #[test]
+fn the_introduction_goes_by_the_switch_that_is_stored() {
+    let app = TestApp::start("updates-stored");
+    // The app started on a stand-in that says "on"; the user has it off.
+    let patch = ulo_core::SettingsPatch {
+        check_for_updates: Some(false),
+        ..Default::default()
+    };
+    let state = app.webview.state::<crate::state::AppState>();
+    state.storage().settings().update(&patch).expect("update");
+
+    app.ok("onboarding_finish", json!({}));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(app.updates().went_online().is_empty());
+}
+
+#[test]
 fn a_database_that_was_damaged_does_not_bring_the_introduction_back() {
     // A folder of its own: Windows does not let anyone write over the
     // database of an app that ran in this process.
