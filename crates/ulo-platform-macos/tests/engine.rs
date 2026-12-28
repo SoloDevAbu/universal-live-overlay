@@ -1841,7 +1841,24 @@ mod macos {
             return Err("the permission to send input is not granted".to_owned());
         }
         let got = helper.got(mtm, 2, Duration::from_secs(5));
-        helper::probe(mtm, &helper);
+        helper::probe::helper(mtm, &helper);
+        for app in ["Google Chrome", "Safari"] {
+            helper::probe::browser(mtm, app, |app| {
+                let list = rig.call(|engine| engine.list_sources()).ok()?;
+                let found = list
+                    .windows
+                    .iter()
+                    .find(|w| w.app_name.reveal() == app && w.bounds.height > 300)?;
+                let b = found.bounds;
+                Some((
+                    found.id as isize,
+                    objc2_core_foundation::CGRect::new(
+                        objc2_core_foundation::CGPoint::new(f64::from(b.x), f64::from(b.y)),
+                        objc2_core_foundation::CGSize::new(f64::from(b.width), f64::from(b.height)),
+                    ),
+                ))
+            });
+        }
         println!("    {got:?}");
         rig.click(id, at(350.0, 200.0));
         println!("    {:?}", helper.got(mtm, 2, Duration::from_secs(2)));
