@@ -235,10 +235,14 @@ fn capture_status_has_the_shape_the_frontend_expects() {
                 "canHideCursor": true,
                 "canExcludeFromCapture": true,
                 "needsPermission": false,
+                "canForwardInput": true,
+                "inputNeedsPermission": false,
             },
             "permission": "granted",
+            "inputPermission": "granted",
         })
     );
+    assert_eq!(app.ok("input_request_permission", json!({})), "granted");
     assert_eq!(app.ok("capture_request_permission", json!({})), "granted");
     assert_eq!(app.ok("overlay_list", json!({})), json!([]));
 }
@@ -325,6 +329,34 @@ fn privacy_mode_hides_sensitive_overlays_and_says_so() {
         )
         .expect_err("zoom out of range");
     assert_eq!(error["code"], "invalidInput");
+}
+
+/// Interactive mode over the wire: off for a new overlay, on when asked, and
+/// taken back by emergency recovery.
+#[test]
+fn interactive_mode_is_switched_through_ipc() {
+    let app = TestApp::start("interactive");
+    let request = json!({ "request": { "target": { "kind": "window", "id": 101 } } });
+    let created = app.ok("overlay_create", request);
+    let id = created["id"].clone();
+    assert_eq!(created["interactive"], false);
+    assert_eq!(created["inputRefused"], json!(null));
+    app.next_announcement();
+
+    let on = json!({ "id": id, "patch": { "interactive": true } });
+    assert_eq!(app.ok("overlay_update", on)["interactive"], true);
+    assert_eq!(app.next_announcement()[0]["interactive"], true);
+    app.ok("overlays_emergency_recover", json!({}));
+    let safe = app.next_announcement();
+    assert_eq!(safe[0]["interactive"], false);
+    assert_eq!(safe[0]["config"]["visible"], false);
+
+    // It is not something a new overlay can be asked to start with.
+    let request = json!({ "request": {
+        "target": { "kind": "window", "id": 101 },
+        "interactive": true,
+    } });
+    assert!(app.invoke("overlay_create", request).is_err());
 }
 
 /// A system without capture, which until Phases 4W and 4M is also what
@@ -1478,17 +1510,22 @@ fn the_log_folder_and_the_permission_page_are_opened_by_the_system() {
     let folder = outside.calls().opened.pop().expect("opened");
     assert!(std::path::Path::new(&folder).is_dir());
 
-    let permission = json!({ "permission": "screenRecording" });
-    if cfg!(target_os = "macos") {
-        app.ok("permission_settings_open", permission);
-        let page = outside.calls().opened.pop().expect("opened");
-        assert!(page.to_string_lossy().ends_with("Privacy_ScreenCapture"));
-    } else {
-        let error = app
-            .invoke("permission_settings_open", permission)
-            .expect_err("only macOS has it");
-        assert_eq!(error["code"], "unsupported");
-        assert!(outside.calls().opened.is_empty());
+    for (permission, page) in [
+        ("screenRecording", "Privacy_ScreenCapture"),
+        ("accessibility", "Privacy_Accessibility"),
+    ] {
+        let arguments = json!({ "permission": permission });
+        if cfg!(target_os = "macos") {
+            app.ok("permission_settings_open", arguments);
+            let opened = outside.calls().opened.pop().expect("opened");
+            assert!(opened.to_string_lossy().ends_with(page));
+        } else {
+            let error = app
+                .invoke("permission_settings_open", arguments)
+                .expect_err("only macOS has it");
+            assert_eq!(error["code"], "unsupported");
+            assert!(outside.calls().opened.is_empty());
+        }
     }
 
     outside.calls().refuse_to_open = true;
@@ -1641,6 +1678,11 @@ fn nothing_personal_reaches_the_log() {
         "Zebrafish salary letter"
     );
     let id = created["id"].clone();
+    app.ok("input_request_permission", json!({}));
+    app.ok(
+        "overlay_update",
+        json!({ "id": id, "patch": { "interactive": true } }),
+    );
     let layout = app.ok(
         "layout_save",
         json!({ "name": "Zebrafish layout", "overlays": [id] }),

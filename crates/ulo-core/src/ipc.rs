@@ -78,6 +78,9 @@ pub enum ErrorCode {
     LayoutNameTaken,
     /// The user has not allowed the app to capture the screen.
     PermissionDenied,
+    /// The user has not allowed the app to send input to other
+    /// applications, which interactive mode needs.
+    InputPermissionDenied,
     /// The window or monitor to capture is gone.
     SourceUnavailable,
     /// The system does not allow this window or monitor to be captured.
@@ -104,6 +107,8 @@ pub enum ErrorCode {
 #[serde(rename_all = "camelCase")]
 pub enum SystemPermission {
     ScreenRecording,
+    /// To send clicks to other applications, for interactive mode.
+    Accessibility,
 }
 
 /// Result of the `capture_status` command: what the system can do and
@@ -114,6 +119,9 @@ pub enum SystemPermission {
 pub struct CaptureStatus {
     pub capabilities: BackendCapabilities,
     pub permission: PermissionState,
+    /// Whether the app may send input to other applications, for
+    /// interactive mode. Always granted where the system asks for nothing.
+    pub input_permission: PermissionState,
 }
 
 /// Name of the event that carries every overlay (`OverlayInfo[]`) to the

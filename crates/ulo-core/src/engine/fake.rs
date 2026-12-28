@@ -109,6 +109,7 @@ struct State {
     captured_sizes: BTreeMap<CaptureTarget, Size>,
     new_sessions_end: Option<SessionEndReason>,
     permission: PermissionState,
+    input_permission: PermissionState,
     capabilities: BackendCapabilities,
     failures: BTreeMap<FakeCall, VecDeque<BackendError>>,
     sessions: BTreeMap<SessionId, SessionState>,
@@ -185,11 +186,14 @@ impl FakeBackend {
                 captured_sizes: BTreeMap::new(),
                 new_sessions_end: None,
                 permission: PermissionState::Granted,
+                input_permission: PermissionState::Granted,
                 capabilities: BackendCapabilities {
                     capture_supported: true,
                     can_hide_cursor: true,
                     can_exclude_from_capture: true,
                     needs_permission: false,
+                    can_forward_input: true,
+                    input_needs_permission: false,
                 },
                 failures: BTreeMap::new(),
                 sessions: BTreeMap::new(),
@@ -306,6 +310,11 @@ impl FakeHandle {
 
     pub fn set_permission(&self, permission: PermissionState) {
         lock(&self.shared).permission = permission;
+    }
+
+    /// Whether the user has allowed input to other applications.
+    pub fn set_input_permission(&self, permission: PermissionState) {
+        lock(&self.shared).input_permission = permission;
     }
 
     pub fn set_capabilities(&self, capabilities: BackendCapabilities) {
@@ -470,6 +479,10 @@ impl CaptureBackend for FakeBackend {
 
     fn request_permission(&mut self) -> PermissionState {
         lock(&self.shared).permission
+    }
+
+    fn input_permission(&self) -> PermissionState {
+        lock(&self.shared).input_permission
     }
 
     fn desktop_layout(&mut self) -> Option<DesktopLayout> {

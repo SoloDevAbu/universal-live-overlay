@@ -21,6 +21,7 @@ import { useCaptureStore } from "@/stores/capture";
 import { OVERLAY_NAME_MAX_LENGTH, useOverlayList, useOverlaysStore } from "@/stores/overlays";
 import { showToast } from "@/stores/toasts";
 import { DetailRows } from "./DetailRows";
+import { InteractiveSetting } from "./InteractiveSetting";
 import { LiveSlider } from "./LiveSlider";
 import { LookSettings } from "./LookSettings";
 import { PrivacyMode } from "./PrivacyMode";
@@ -314,6 +315,7 @@ function OverlayDetails({ overlay, onSelect }: OverlayDetailsProps) {
             />
           )}
         </SettingRow>
+        <InteractiveSetting overlay={overlay} change={change} />
         <SettingRow label="Refresh rate" description="Lower rates use less power.">
           {({ labelId }) => (
             <Select

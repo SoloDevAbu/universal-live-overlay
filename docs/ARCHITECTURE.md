@@ -42,14 +42,14 @@ costs one swap chain rather than a browser process.
   frontend to match on. `message` is for people and never contains window titles or screen content.
 - Commands: `app_info`; `storage_status`, `storage_acknowledge_recovery`; `settings_get`,
   `settings_update`, `settings_reset`; `capture_status`, `capture_request_permission`,
-  `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`;
+  `input_request_permission`, `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`;
   `license_status`, `license_activate`, `license_remove`; `overlay_recovery_candidates`,
   `overlay_reconnect`; `layouts_list`, `layout_save`, `layout_update`, `layout_rename`,
   `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`;
   `onboarding_needed`, `onboarding_finish`, `permission_settings_open`, `app_restart`,
   `logs_open`; `update_status`, `update_check`, `update_download`, `update_install`.
   The shortcut and privacy commands are in their phases' sections.
-- Events: `overlays:changed` carries every overlay after any of them changed, 
+- Events: `overlays:changed` carries every overlay after any of them changed,
   `layouts:changed` every layout, and `updates:changed` how far an update is.
 
 ## Frontend
@@ -437,6 +437,74 @@ and carried out by each backend.
   without the capture permission. `Engine::bring_on_screen` moves an overlay of which less
   than 48 pixels lie in a free area into the free area of the nearest monitor.
 
+## Interactive mode (Phase 10)
+
+Off until the user turns it on for one overlay. From then on what the pointer does on the picture
+is done to the source: clicks of three buttons, double clicks, drags, scrolling and hovering.
+The keyboard is not forwarded, no window is brought to the front, and the user's own pointer
+stays where it is.
+
+```text
+ overlay window ─► Interaction + SourceMap ─► Forwarder ─► "ulo-input" thread ─► InputInjector
+ (pointer event)   (whose is it, which pixel)  (queue)                            WindowInput (Windows)
+                                                                                 EventInput (macOS)
+ engine ◄─ BackendEvent::InputOutcome { refused } ◄──────────┘
+```
+
+- **Pro.** `Engine::update_overlay` asks the plan for `Feature::InteractiveMode` when the mode is
+  turned on, before it looks at the permission. Turning it off is never refused, and an overlay
+  that is interactive when a license is removed stays so until then. The capture preview is never
+  interactive.
+- **State, not configuration.** `interactive` is in `OverlayInfo` and `OverlayPatch`, not in
+  `OverlayConfig`, so no layout can bring it back: the user has to say it again. It ends with
+  another source, a lost source, click-through and emergency recovery. It is held back while the
+  overlay is frozen or hidden, because the user cannot see what a click would hit.
+- **Which pixel.** `ulo_core::forward::SourceMap` turns an overlay pixel into a source pixel
+  with the same `view::layout` the picture is drawn with, through crop, fit, zoom and pan.
+  Border, bars and round corners hit nothing. Property tests hold this against the drawing.
+- **Whose press.** The resize band, the floating controls and everything while Alt (Option) is
+  held stay with the overlay; the gaps between the controls move it. `Interaction` sees to it
+  that every press a source is told of gets exactly one release, whatever happens to the overlay
+  in between, and that a drag goes on beside the overlay.
+- **Never in the way.** Injection runs on a thread of its own, which starts with the first input.
+  Moves are at most one in 8 ms and replace each other in the queue; an app that hangs delays
+  no overlay. When an overlay stops forwarding, what a slow source has not been given yet is
+  taken back, except the releases of presses it did get. Presses only count as a double click
+  when one window got both. Quitting waits up to two seconds for the releases. Nothing runs
+  while no overlay is interactive.
+- **Late input.** Whoever acts on an input can be behind, so what belongs to it is noted when it
+  happens: the keys held with it and, on an overlay of a monitor, the window under it. If that
+  window is gone by then, the click goes nowhere. A drag keeps the place and size of the source
+  it began with, in `Interaction` and in the injector, so an app that moves or resizes its
+  window along cannot run away from the pointer.
+- **Moved overlays.** When something other than the user's hand moves an overlay, a press that
+  goes through it ends: the button comes up where the source last saw the pointer. While the
+  monitors change nothing is passed on, because the window can be anywhere.
+- **Refusals.** An injector says why an input was not taken (`InputRefusal`). The engine keeps it
+  with the overlay, the pointer turns into a "no" sign and the settings say what to do. A refusal
+  names no window.
+- **Windows** posts window messages to the deepest child window at the point, found the way the
+  system finds it. `SendInput` is not used: it moves the user's own pointer. Refused:
+  windows of elevated programs (the system blocks them), windows protected from capture,
+  disabled and hung windows, minimized ones, title bars and frames, this app's own windows, and
+  store apps, which ignore posted messages, and the system's programs that ask for passwords and
+  permissions. A password dialog that an app opens in its own process cannot be told from its
+  other windows.
+- **macOS** posts events to the process that owns the window (`CGEventPostToPid`). They are made
+  as `NSEvent`s: such an event names its window and the place in it, and AppKit drops a mouse
+  event without a window, which is what `CGEventCreateMouseEvent` gives. A scroll event for a
+  window can only be had by turning a mouse event into one. Tried on the CI Mac with a window of
+  our own, Chrome and Safari. Posting needs the Accessibility permission, which the app asks for
+  only after the user turned the mode on and read why. Refused: windows that hide their content
+  from other apps, password and permission prompts, windows that are not on the screen, the menu
+  bar and the Dock.
+- **macOS, apps that are not in front.** Every view decides whether it takes a left click while
+  its app is behind another (`acceptsFirstMouse`). Chrome does, Safari's pages do not; right
+  clicks and scrolling always arrive. There is no public way to learn that a click was dropped,
+  so the setting says it beforehand. Bringing the app to the front would cover the user's work.
+- **Only public interfaces.** An app that takes input only from the real mouse, or only while it
+  is in front, is told apart where that is possible and otherwise simply does not react.
+
 ## Windows decisions (Phase 1W)
 
 - **Overlay window.** A borderless `WS_POPUP` window with `WS_EX_NOREDIRECTIONBITMAP`,
@@ -506,8 +574,8 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   without restarting the capture session, which would cost a system handle each time. A
   source that stands still does not always answer that when the pool was already empty (seen
   on CI). If nothing came after 60 ms, the capture alone is started anew, because a new one
-  always begins with a frame; the engine's session stays the same. That happens at most once
-  a second for one source, unless an overlay has nothing to show without it, and not for a
+  always begins with a frame; the engine's session stays the same. That happens at most every
+  300 ms for one source, unless an overlay has nothing to show without it, and not for a
   minimized window. `BackendStats::captures_restarted` counts it.
 - **Pacing keeps the last frame.** A frame that arrives before an overlay's next frame is due
   is held and drawn when it is due, unless a newer one replaces it. Dropping it would leave
@@ -693,7 +761,8 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   `ScreenRecordingGuide` is the one place that explains the macOS permission, with the request,
   the way through System Settings, the restart and a new look whenever the window gets the focus
   back. The capture screen, the settings, the home screen and the introduction use or link to it.
-  The introduction asks only for what every overlay needs.
+  The introduction asks only for what every overlay needs; the Accessibility permission is
+  explained and asked for when interactive mode is turned on for the first time.
 - **`permission_settings_open`** takes a permission, not an address, so the webview cannot make
   the app open anything else.
 - **Updates** are the only thing that goes online (`updates.rs`, `updater.rs`).

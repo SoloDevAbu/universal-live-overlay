@@ -7,6 +7,7 @@
 pub mod controls;
 pub mod desktop;
 pub mod engine;
+pub mod forward;
 pub mod geometry;
 pub mod interact;
 pub mod ipc;

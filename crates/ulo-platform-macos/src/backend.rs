@@ -29,6 +29,7 @@ use ulo_core::engine::{
     SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo, SourceList, SurfacePool,
     SurfaceSpec, WindowInfo,
 };
+use ulo_core::forward::{Forwarder, SourceInput};
 use ulo_core::{Point, Rect, Size};
 
 use crate::activity::ActivityGauge;
@@ -36,6 +37,7 @@ use crate::capture::{self, OwnWindows, ShareableContent, StreamEvents, WindowDet
 use crate::desktop::{self, Desktop, Display, PointRect};
 use crate::gpu::GpuContext;
 use crate::hub::{Hub, Outlet, SharedView, SourceRef, SourceSpec, View, lock};
+use crate::input::{self, EventInput, InputRecord, Recorder};
 use crate::main_thread::{MainBound, on_main};
 use crate::overlay::{OverlayOptions, OverlayPanel};
 use crate::pointer::{Binding, DragKeys, Manner, Places, PointerAction};
@@ -118,7 +120,7 @@ type StatsRegistry = Arc<Mutex<HashMap<u64, (OverlayId, Arc<PresenterStats>)>>>;
 
 /// The session a surface shows, if any. Shared with the surface's window,
 /// which asks for a new picture while the user resizes it.
-type HubLink = Arc<Mutex<Weak<Hub>>>;
+pub(crate) type HubLink = Arc<Mutex<Weak<Hub>>>;
 
 /// An overlay's window as the system has it, read back from the window
 /// itself. For tests and diagnostics.
@@ -395,6 +397,11 @@ pub struct MacBackend {
     stats: StatsRegistry,
     /// Where the visible overlays are, for snapping one to another.
     places: Arc<Places>,
+    /// Gives the input of interactive overlays to their sources. Shared
+    /// with the overlays' windows, which are where it comes in.
+    forwarder: Arc<Mutex<Forwarder>>,
+    /// What went to sources of generated frames, which take no input.
+    recorded: InputRecord,
     /// The windows of the overlays that exist, for [`MacBackend::probe`]
     /// and [`MacBackend::pointer`].
     windows: OpenWindows,
@@ -421,9 +428,17 @@ impl MacBackend {
     }
 
     pub fn with_options(events: EventSink, options: MacBackendOptions) -> Self {
+        let recorded = InputRecord::default();
+        let record = options.synthetic_frames.map(|_| recorded.clone());
+        let forwarder = Forwarder::new(events.clone(), move || match record {
+            Some(record) => Box::new(Recorder(record)),
+            None => Box::new(EventInput::new()),
+        });
         Self {
             events,
             options,
+            forwarder: Arc::new(Mutex::new(forwarder)),
+            recorded,
             gpu: None,
             pool: SurfacePool::new(options.pool_capacity),
             gauge: Arc::new(ActivityGauge::default()),
@@ -511,6 +526,12 @@ impl MacBackend {
             return false;
         };
         on_main(move |mtm| window.get(mtm).view().act(action, at, keys)).is_ok()
+    }
+
+    /// What interactive overlays gave to their sources since the last call,
+    /// on a backend with generated frames. Any other gives it to the system.
+    pub fn take_forwarded_input(&self) -> Vec<SourceInput> {
+        std::mem::take(&mut lock(&self.recorded))
     }
 
     /// Bytes of GPU memory the process holds, once an overlay has existed.
@@ -678,6 +699,8 @@ impl CaptureBackend for MacBackend {
             // anyway. Promising it there would be a lie.
             can_exclude_from_capture: !os_at_least(SHARING_TYPE_IGNORED_FROM),
             needs_permission: !self.is_synthetic(),
+            can_forward_input: true,
+            input_needs_permission: !self.is_synthetic(),
         }
     }
 
@@ -694,6 +717,25 @@ impl CaptureBackend for MacBackend {
             capture::request_permission();
         }
         self.permission()
+    }
+
+    fn input_permission(&self) -> PermissionState {
+        if self.is_synthetic() || input::has_permission() {
+            PermissionState::Granted
+        } else {
+            PermissionState::Denied
+        }
+    }
+
+    fn finish_input(&mut self, timeout: Duration) {
+        lock(&self.forwarder).finish(timeout);
+    }
+
+    fn request_input_permission(&mut self) -> PermissionState {
+        if self.input_permission() == PermissionState::Denied {
+            input::request_permission();
+        }
+        self.input_permission()
     }
 
     fn desktop_layout(&mut self) -> Option<DesktopLayout> {
@@ -819,6 +861,7 @@ impl CaptureBackend for MacBackend {
                 id,
                 SourceSpec {
                     source,
+                    target: key.target,
                     size: source_size,
                     window_scale,
                     show_cursor: key.show_cursor,
@@ -864,11 +907,15 @@ impl CaptureBackend for MacBackend {
             self.next_surface_key += 1;
             let key = self.next_surface_key;
             let link = HubLink::default();
+            let view = Arc::new(Mutex::new(view_of(&spec, placement.scale_percent)));
             let binding = Binding {
                 overlay,
                 key,
                 events: self.events.clone(),
                 places: self.places.clone(),
+                view: view.clone(),
+                hub: link.clone(),
+                forwarder: self.forwarder.clone(),
                 redraw: {
                     let link = link.clone();
                     Arc::new(move || {
@@ -920,7 +967,6 @@ impl CaptureBackend for MacBackend {
             .map_err(backend_error)?;
 
             lock(&self.stats).insert(key, (overlay, panel.outlet.stats().clone()));
-            let view = Arc::new(Mutex::new(view_of(&spec, placement.scale_percent)));
             {
                 let mut windows = lock(&self.windows);
                 windows.retain(|_, window| window.panel.strong_count() > 0);
