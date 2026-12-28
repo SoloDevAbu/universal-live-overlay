@@ -19,8 +19,8 @@ use dispatch2::{
     DispatchRetained, DispatchSource, DispatchTime, GlobalQueueIdentifier,
 };
 use ulo_core::engine::{
-    AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, OverlayStyle, SessionEndReason,
-    SessionId, SessionTuning,
+    AdaptiveRate, BackendEvent, EventSink, FramePacer, IDLE_STEPS, OverlayStyle, SensitiveText,
+    SessionEndReason, SessionId, SessionTuning,
 };
 use ulo_core::view::ViewSpec;
 use ulo_core::{Rect, RefreshRate, Size};
@@ -386,6 +386,8 @@ struct State {
     /// one that was just shown or resized, has a picture at once.
     last_frame: Option<Frame>,
     source_size: Size,
+    /// What a captured window was called when it was last looked at.
+    title: Option<SensitiveText>,
     /// See [`SourceSpec::window_scale`].
     window_scale: f64,
     show_cursor: bool,
@@ -491,6 +493,7 @@ impl Hub {
             connections: Vec::new(),
             last_frame: None,
             source_size,
+            title: None,
             window_scale,
             show_cursor,
             tuning,
@@ -550,6 +553,11 @@ impl Hub {
             3 => Some(SessionEndReason::DeviceLost),
             _ => Some(SessionEndReason::Failed),
         }
+    }
+
+    /// What the captured window was called when it was last looked at.
+    pub(crate) fn source_title(&self) -> Option<SensitiveText> {
+        lock(&self.state).title.clone()
     }
 
     fn set_active(&self, state: &mut State, active: bool) {
@@ -708,9 +716,12 @@ impl Hub {
                 Desktop::current().display(id).map(|d| d.pixel_size())
             }
             SourceRef::Window(id) => {
-                let Some(bounds) = desktop::window_bounds(id) else {
+                let Some((bounds, title)) = desktop::window_now(id) else {
                     return self.end(state, SessionEndReason::SourceClosed);
                 };
+                if title.is_some() {
+                    state.title = title;
+                }
                 let scale = state.window_scale;
                 Some(Size::new(
                     (bounds.width * scale).round().max(0.0) as u32,

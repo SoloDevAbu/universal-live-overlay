@@ -239,7 +239,8 @@ fn is_invisible(c: char) -> bool {
 fn without_count(title: &str) -> Option<&str> {
     let (count, rest) = title.strip_prefix('(')?.split_once(')')?;
     let count = count.strip_suffix('+').unwrap_or(count);
-    let is_count = !count.is_empty() && count.chars().all(|c| c.is_ascii_digit());
+    // A longer number, such as a year, is part of the name.
+    let is_count = (1..=3).contains(&count.len()) && count.chars().all(|c| c.is_ascii_digit());
     // Something like "(1)notes" is a name, not a count before a name.
     let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
     (is_count && !rest.is_empty()).then_some(rest)
@@ -355,6 +356,8 @@ mod tests {
             ("Report.pdf", "Report.pdf (2)"),
             ("", ""),
             ("(3)", "(4)"),
+            ("(2023) Annual report", "(2024) Annual report"),
+            ("(2024) Annual report", "Annual report"),
             ("*", "*"),
         ] {
             assert_eq!(

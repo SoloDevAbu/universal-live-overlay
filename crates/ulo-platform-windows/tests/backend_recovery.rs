@@ -15,8 +15,10 @@ use ulo_core::engine::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_DISPLAYCHANGE,
+    PostMessageW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SetWindowTextW,
+    WM_DISPLAYCHANGE,
 };
+use windows::core::w;
 
 const FRAME: Rect = Rect::new(620, 80, 240, 180);
 
@@ -62,11 +64,23 @@ fn an_overlay_gets_its_window_back_when_that_is_opened_again() {
     }
     const TITLE: &str = "ULO recovery source";
     let mut rig = Rig::new();
-    let app = OtherApp::open(TITLE);
-    let mut request = CreateOverlay::of(listed(&mut rig, TITLE));
+    let app = OtherApp::open("ULO start page");
+    let mut request = CreateOverlay::of(listed(&mut rig, "ULO start page"));
     request.frame = Some(FRAME);
     let id = rig.engine.create_overlay(&request).expect("create").id;
     assert!(shows_its_source(&mut rig, id));
+
+    // The user opens a document in it. That is the window to find later.
+    let CaptureTarget::Window { id: window } = request.target else {
+        unreachable!("a window was listed");
+    };
+    // SAFETY: the handle is that of the other application's open window, and
+    // the string literal is static.
+    unsafe { SetWindowTextW(HWND(window as usize as *mut _), w!("ULO recovery source")) }
+        .expect("rename the window");
+    listed(&mut rig, TITLE);
+    // The backend looks at the title once a second.
+    rig.run_for(Duration::from_millis(1500), || {});
 
     app.close();
     let lost = rig.wait_until(
@@ -79,6 +93,8 @@ fn an_overlay_gets_its_window_back_when_that_is_opened_again() {
         overlay(&rig, id).lost_reason,
         Some(SessionEndReason::SourceClosed)
     );
+    let label = overlay(&rig, id).config.source.label;
+    assert_eq!(label.reveal(), TITLE);
 
     // The same application with another document is not the same window.
     let other = OtherApp::open("ULO recovery source 2");

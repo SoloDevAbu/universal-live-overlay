@@ -10,20 +10,22 @@
 //!
 //! - the job event: the engine asked for something;
 //! - the frame event, shared by all capture sessions: a source changed;
-//! - one timer: an overlay's next frame is due by its refresh rate, or a
-//!   source owes a current frame;
+//! - one timer: an overlay's next frame is due by its refresh rate, a
+//!   source owes a current frame, or it is time to look at the titles of the
+//!   captured windows;
 //! - the swap chains that are holding a frame back because the compositor
 //!   has not taken their previous one yet;
 //! - the message queue of the overlay windows.
 //!
-//! Nothing polls. With no overlay showing a changing source, none of these
-//! is ever signalled and the thread costs nothing.
+//! Nothing polls for frames. With no overlay showing a changing source none
+//! of these is signalled, except for one look at the title of each captured
+//! window every [`TITLE_INTERVAL`].
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,8 +33,8 @@ use ulo_core::controls::{self, ControlLayout, OverlayControl};
 use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, BackendEvent, CaptureTarget as SourceTarget, EventSink,
-    FramePacer, OverlayId, SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo,
-    SourceList, SurfacePool, SurfaceSpec,
+    FramePacer, OverlayId, SensitiveText, SessionEndReason, SessionId, SessionKey, SessionTuning,
+    SourceInfo, SourceList, SurfacePool, SurfaceSpec,
 };
 use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, ReportedFrames, grip_at, scaled};
 use ulo_core::shadow::ShadowLayout;
@@ -61,6 +63,24 @@ use crate::window::{
     drag_keys, show_cursor_for, take_desktop_change, take_pointer_events,
     use_physical_pixels_on_this_thread,
 };
+
+/// The title a captured window had when it was last looked at.
+pub(crate) type SharedTitle = Arc<Mutex<Option<SensitiveText>>>;
+
+/// What the engine's handle of a session needs to know about it.
+#[derive(Debug)]
+pub(crate) struct StartedSession {
+    pub source_size: Size,
+    /// Tells that the capture has ended, see [`decode`].
+    pub ended: Arc<AtomicU8>,
+    pub title: SharedTitle,
+}
+
+/// How often the titles of captured windows are read. After a window was
+/// closed the engine looks for one with the title it had last.
+const TITLE_INTERVAL: Duration = Duration::from_secs(1);
+/// The same while no overlay shows any of them.
+const TITLE_INTERVAL_UNSEEN: Duration = Duration::from_secs(5);
 
 /// Work for the overlay thread.
 pub(crate) type Job = Box<dyn FnOnce(&mut Runtime) + Send>;
@@ -385,6 +405,8 @@ struct SessionState {
     demand: Option<RefreshRate>,
     source_size: Size,
     ended: Arc<AtomicU8>,
+    /// For a window: its id and what it is called.
+    window: Option<(u64, SharedTitle)>,
     /// When to make the source deliver a current frame, unless one arrived.
     fresh_due: Option<Duration>,
     /// Renewing the frame pool failed and the failure has been logged.
@@ -430,6 +452,8 @@ pub(crate) struct Runtime {
     hardware_probe_wait: Duration,
     /// When to act on a change of the monitors, see [`DESKTOP_SETTLE`].
     desktop_due: Option<Duration>,
+    /// When to read the titles of the captured windows next. `None` is now.
+    title_due: Option<Duration>,
     quit: bool,
 }
 
@@ -462,6 +486,7 @@ impl Runtime {
             hardware_probe_due: None,
             hardware_probe_wait: HARDWARE_PROBE_FIRST,
             desktop_due: None,
+            title_due: None,
             quit: false,
         })
     }
@@ -492,6 +517,7 @@ impl Runtime {
             self.return_to_hardware(now);
             self.renew_stale_sources(now);
             self.follow_desktop(now);
+            let title_due = self.follow_titles(now);
             waiting.clear();
             let next_due = self.draw_due(now, &mut waiting);
             let stop_due = self.give_up_freeze_frames(now);
@@ -501,6 +527,7 @@ impl Runtime {
                 self.next_fresh_due(),
                 self.hardware_probe_due,
                 self.desktop_due,
+                title_due,
             ]
             .into_iter()
             .flatten()
@@ -581,6 +608,37 @@ impl Runtime {
         if self.timer.arm(delay).is_ok() {
             self.armed_for = Some(due);
         }
+    }
+
+    /// Notes what the captured windows are called now, and returns when to
+    /// do so again.
+    fn follow_titles(&mut self, now: Duration) -> Option<Duration> {
+        let mut windows = self
+            .sessions
+            .values()
+            .filter(|session| session.capture.is_some())
+            .filter_map(|session| Some((session.window.as_ref()?, session.demand.is_some())))
+            .peekable();
+        windows.peek()?;
+        if let Some(due) = self.title_due.filter(|due| now < *due) {
+            return Some(due);
+        }
+        let mut seen = false;
+        for ((id, shared), shown) in windows {
+            seen |= shown;
+            let title = sources::window_title(sources::window_handle(*id));
+            // A window that is just closing has none any more.
+            if !title.is_empty() {
+                *shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(title.into());
+            }
+        }
+        let wait = if seen {
+            TITLE_INTERVAL
+        } else {
+            TITLE_INTERVAL_UNSEEN
+        };
+        self.title_due = Some(now + wait);
+        self.title_due
     }
 
     fn next_fresh_due(&self) -> Option<Duration> {
@@ -903,14 +961,13 @@ impl Runtime {
         .ok_or(BackendError::SourceNotFound)
     }
 
-    /// Starts a capture. Returns the size of the source and the flag the
-    /// session's handle reads to learn that the capture has ended.
+    /// Starts a capture.
     pub(crate) fn start_session(
         &mut self,
         id: SessionId,
         key: &SessionKey,
         tuning: &SessionTuning,
-    ) -> Result<(Size, Arc<AtomicU8>), BackendError> {
+    ) -> Result<StartedSession, BackendError> {
         if !is_capture_supported() {
             return Err(BackendError::Unsupported);
         }
@@ -972,6 +1029,12 @@ impl Runtime {
         let size = capture.source_size();
         let size = Size::new(size.width, size.height);
         let ended = Arc::new(AtomicU8::new(RUNNING));
+        let title = SharedTitle::default();
+        let window = match key.target {
+            SourceTarget::Window { id } => Some((id, Arc::clone(&title))),
+            SourceTarget::Monitor { .. } => None,
+        };
+        self.title_due = None;
         self.sessions.insert(
             id,
             SessionState {
@@ -980,6 +1043,7 @@ impl Runtime {
                 demand: tuning.demand,
                 source_size: size,
                 ended: Arc::clone(&ended),
+                window,
                 fresh_due: None,
                 renew_failing: false,
                 origin,
@@ -987,7 +1051,11 @@ impl Runtime {
                 stale: false,
             },
         );
-        Ok((size, ended))
+        Ok(StartedSession {
+            source_size: size,
+            ended,
+            title,
+        })
     }
 
     pub(crate) fn stop_session(&mut self, id: SessionId) {
@@ -1018,6 +1086,7 @@ impl Runtime {
             capture.set_min_update_interval(update_interval(tuning.demand));
         }
         if resumed {
+            self.title_due = None;
             // What waited in the pool is as old as the moment the last
             // overlay stopped looking. The source must send what it shows now.
             match capture.request_fresh_frame() {

@@ -24,7 +24,10 @@ One short entry per phase, newest first. Details are in the pull requests.
 - A source without an identity is never matched by itself: on macOS a program without a bundle
   identifier or a display without hardware numbers, on Windows a monitor without a device path.
 - An application that changes its title all the time (a browser with other tabs) is matched
-  only while the title is the saved one. The user picks the window otherwise.
+  only while the title is the saved one. The user picks the window otherwise. A title that
+  changed in the last second before the window closed is not noticed.
+- macOS: that two displays are equal and have no serial numbers shows only once both have been
+  connected at the same time since the app started. Before that, one can pass for the other.
 - A window reopened with exactly the title of the closed one counts as the same window, though
   its content can differ. That is the match the plan asks for; a user who does not want it
   removes the overlay or freezes it.

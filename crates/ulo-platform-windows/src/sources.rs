@@ -291,7 +291,8 @@ fn window_bounds(hwnd: HWND, minimized: bool) -> Rect {
     rect_of(rect)
 }
 
-fn window_title(hwnd: HWND) -> String {
+/// The title of a window. Empty when it has none or no longer exists.
+pub(crate) fn window_title(hwnd: HWND) -> String {
     let mut buffer = [0u16; 512];
     // Read from the window manager's own record. `GetWindowTextW` would ask
     // a window of this process by sending it a message, and wait for a
@@ -308,8 +309,6 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
 }
 
-/// Full path of the executable that owns the window. `None` when the
-/// process cannot be asked, such as one that runs elevated.
 /// The window that belongs to the application itself. The frame of a store
 /// app is a window of the system's `ApplicationFrameHost`, the same for all
 /// of them; the app is the core window inside it.
@@ -324,6 +323,8 @@ fn app_window(hwnd: HWND) -> HWND {
         .unwrap_or(hwnd)
 }
 
+/// Full path of the executable that owns the window. `None` when the
+/// process cannot be asked, such as one that runs elevated.
 fn process_path(hwnd: HWND) -> Option<String> {
     let mut process_id = 0u32;
     // SAFETY: the out pointer refers to a local.

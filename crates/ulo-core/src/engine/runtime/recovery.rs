@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use crate::desktop::DesktopLayout;
 use crate::engine::backend::{BackendError, CaptureBackend, SessionEndReason};
 use crate::engine::lifecycle::Lifecycle;
 use crate::engine::matching::{Search, SourceCandidate, holds};
@@ -45,7 +46,29 @@ pub(super) struct Recovery {
     connected_at: Option<Instant>,
     /// Where the overlay was before its monitor went away. It goes back
     /// there when the monitor does, unless the user has moved it.
-    pub(super) home: Option<Rect>,
+    pub(super) home: Option<Home>,
+}
+
+/// The place an overlay goes back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Home {
+    frame: Rect,
+    /// It could hardly be reached there before the monitors changed either,
+    /// or nobody knows. Then the user put it there, and seeing some of it is
+    /// enough.
+    tucked: bool,
+}
+
+impl Home {
+    /// Where the overlay goes on `layout`, and the home to keep for it if
+    /// that is somewhere else.
+    fn on(self, layout: &DesktopLayout) -> (Rect, Option<Self>) {
+        if self.tucked && layout.is_visible(self.frame) {
+            return (self.frame, None);
+        }
+        let frame = layout.keep_reachable(self.frame);
+        (frame, (frame != self.frame).then_some(self))
+    }
 }
 
 impl Recovery {
@@ -70,9 +93,11 @@ impl Recovery {
     }
 }
 
-/// Whether showing `crop` of a source shows only what was chosen. Of a
-/// monitor with a lower resolution the rest of the area will do. A window
-/// that is too small may only be minimized, so it has to hold all of it.
+/// Whether `crop` still makes sense on a source the user picked. Of a monitor
+/// with a lower resolution the rest of the area will do. A window that is too
+/// small may only be minimized, so it has to hold all of it. An overlay that
+/// is connected without the user always needs all of it ([`holds`]): what is
+/// cut off is not coming back with the old resolution.
 fn keeps_crop(source: &SourceInfo, crop: Option<Rect>) -> bool {
     let Some(area) = crop.filter(|_| source.target().is_monitor()) else {
         return holds(source, crop);
@@ -121,11 +146,14 @@ impl<B: CaptureBackend> Engine<B> {
             .into_iter()
             .map(|mut config| {
                 config.source.target = config.source.target.without_id();
-                let wanted = config.frame;
+                let mut home = None;
                 if let Some(layout) = &layout {
-                    config.frame = layout.keep_reachable(wanted);
+                    let saved = Home {
+                        frame: config.frame,
+                        tucked: true,
+                    };
+                    (config.frame, home) = saved.on(layout);
                 }
-                let home = (config.frame != wanted).then_some(wanted);
                 self.open_waiting(config, home)
             })
             .collect();
@@ -141,7 +169,7 @@ impl<B: CaptureBackend> Engine<B> {
     fn open_waiting(
         &mut self,
         config: OverlayConfig,
-        home: Option<Rect>,
+        home: Option<Home>,
     ) -> Result<OverlayId, EngineError> {
         config.validate()?;
         self.created += 1;
@@ -189,7 +217,7 @@ impl<B: CaptureBackend> Engine<B> {
             let mut config = entry.config.clone();
             // An overlay moved aside while its monitor is away belongs there.
             if let Some(home) = entry.recovery.home {
-                config.frame = home;
+                config.frame = home.frame;
             }
             // A lost source keeps the description it had.
             if entry.session.is_some() {
@@ -269,7 +297,7 @@ impl<B: CaptureBackend> Engine<B> {
                         && entry.lost.is_some()
                         && !entry.lifecycle.is_frozen()
                         && entry.config.source == lost
-                        && keeps_crop(&source, entry.config.crop)
+                        && holds(&source, entry.config.crop)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -330,6 +358,7 @@ impl<B: CaptureBackend> Engine<B> {
             }
         };
         let mut changed = false;
+        let had_source = self.count_with_source();
         // What failed for one overlay would fail, and start a capture, for
         // every other one of the same source.
         let mut failed: BTreeMap<CaptureTarget, bool> = BTreeMap::new();
@@ -360,7 +389,16 @@ impl<B: CaptureBackend> Engine<B> {
                 entry.recovery.failures += 1;
             }
         }
-        changed
+        // A failed attempt can find that a running capture has died, which
+        // takes the source from other overlays.
+        changed || self.count_with_source() != had_source
+    }
+
+    fn count_with_source(&self) -> usize {
+        self.overlays
+            .values()
+            .filter(|entry| entry.session.is_some())
+            .count()
     }
 
     /// The source of a lost overlay, if it is there beyond doubt. `sources`
@@ -383,7 +421,7 @@ impl<B: CaptureBackend> Engine<B> {
             let same = !source.stable_key.reveal().is_empty()
                 && now.stable_key == source.stable_key
                 && (!entry.config.sensitive || now.label == source.label)
-                && keeps_crop(&found, entry.config.crop);
+                && holds(&found, entry.config.crop);
             if same {
                 return Some(found);
             }
@@ -466,7 +504,10 @@ impl<B: CaptureBackend> Engine<B> {
 
     /// Moves overlays that can no longer be reached onto a monitor, and those
     /// moved earlier back to where they were once that place is there again.
+    /// One the user had put over the taskbar or mostly off an edge stays as
+    /// long as some of it can be seen.
     fn follow_desktop(&mut self) -> bool {
+        let before = self.seen_desktop.clone();
         let layout = match self.desktop() {
             Ok(layout) if !layout.displays().is_empty() => layout,
             // No monitor at all: a closed lid, a remote session between two
@@ -477,13 +518,18 @@ impl<B: CaptureBackend> Engine<B> {
                 return false;
             }
         };
-        let moves: Vec<(OverlayId, Rect, Option<Rect>)> = self
+        let moves: Vec<(OverlayId, Rect, Option<Home>)> = self
             .overlays
             .iter()
             .filter_map(|(id, entry)| {
-                let wanted = entry.recovery.home.unwrap_or(entry.config.frame);
-                let frame = layout.keep_reachable(wanted);
-                let home = (frame != wanted).then_some(wanted);
+                let wanted = entry.recovery.home.unwrap_or_else(|| {
+                    let frame = entry.config.frame;
+                    let tucked = before
+                        .as_ref()
+                        .is_none_or(|before| !before.is_reachable(frame));
+                    Home { frame, tucked }
+                });
+                let (frame, home) = wanted.on(&layout);
                 let same = frame == entry.config.frame && home == entry.recovery.home;
                 (!same).then_some((*id, frame, home))
             })

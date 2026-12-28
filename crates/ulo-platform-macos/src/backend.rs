@@ -25,9 +25,9 @@ use objc2_foundation::{NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSStri
 use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, BackendEvent, CaptureBackend, CaptureSession, CaptureTarget,
-    EventSink, MonitorInfo, OverlayId, OverlaySurface, PermissionState, SessionEndReason,
-    SessionId, SessionKey, SessionTuning, SourceInfo, SourceList, SurfacePool, SurfaceSpec,
-    WindowInfo,
+    EventSink, MonitorInfo, OverlayId, OverlaySurface, PermissionState, SensitiveText,
+    SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo, SourceList, SurfacePool,
+    SurfaceSpec, WindowInfo,
 };
 use ulo_core::{Point, Rect, Size};
 
@@ -1101,6 +1101,10 @@ impl CaptureSession for MacSession {
 
     fn ended(&self) -> Option<SessionEndReason> {
         self.hub.ended()
+    }
+
+    fn source_title(&self) -> Option<SensitiveText> {
+        self.hub.source_title()
     }
 }
 

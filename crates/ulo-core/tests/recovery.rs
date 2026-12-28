@@ -302,6 +302,90 @@ fn a_loss_nobody_could_look_at_counts_as_doubtful() {
 }
 
 #[test]
+fn a_window_is_looked_for_by_the_title_it_had_last() {
+    let (mut engine, fake) = setup();
+    fake.set_sources(with_player_windows([window(101, "New tab")]));
+    let overlay = create(&mut engine, WINDOW);
+    // The user goes on to something else in it, and then closes it.
+    fake.set_sources(with_player_windows([window(101, "Sample video")]));
+    close_window(&mut engine, &fake, vec![]);
+    let source = info(&engine, overlay.id).config.source;
+    assert_eq!(source.label.reveal(), "Sample video");
+
+    // A new window that is called what the old one was at first.
+    fake.set_sources(with_player_windows([window(900, "New tab")]));
+    assert!(!engine.recover());
+    fake.set_sources(with_player_windows([
+        window(900, "New tab"),
+        window(901, "Sample video"),
+    ]));
+    assert!(engine.recover());
+    let source = info(&engine, overlay.id).config.source;
+    assert_eq!(source.target, CaptureTarget::window(901));
+}
+
+#[test]
+fn an_old_doubt_ends_when_the_overlay_has_its_source_again() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    fake.set_sources(with_player_windows([
+        window(101, "Sample video"),
+        window(102, "Sample video"),
+    ]));
+    // The capture is restarted at once: the window itself was there.
+    end(&mut engine, &fake, WINDOW, SessionEndReason::DeviceLost);
+    let back = info(&engine, overlay.id);
+    assert_eq!(back.state, OverlayState::Live);
+    assert!(!back.config.source.ambiguous);
+
+    // Later there is no double, so nothing is in doubt.
+    fake.set_sources(with_player_windows([window(101, "Sample video")]));
+    close_window(&mut engine, &fake, vec![]);
+    fake.set_sources(with_player_windows([window(900, "Sample video")]));
+    assert!(engine.recover());
+}
+
+#[test]
+fn a_part_of_a_monitor_waits_for_the_resolution_it_was_chosen_at() {
+    let (mut engine, fake) = setup();
+    let crop = Rect::new(1000, 500, 800, 500);
+    let overlay = engine
+        .create_overlay(&CreateOverlay {
+            crop: Some(crop),
+            ..CreateOverlay::of(MONITOR)
+        })
+        .expect("create");
+    // The capture dies while a game runs the monitor at a lower resolution.
+    let mut low = sample_sources();
+    low.monitors[0].bounds = Rect::new(0, 0, 1280, 720);
+    fake.set_sources(low);
+    end(&mut engine, &fake, MONITOR, SessionEndReason::Failed);
+    assert!(!engine.recover(), "part of it is missing");
+
+    fake.set_sources(sample_sources());
+    assert!(engine.recover());
+    let back = info(&engine, overlay.id);
+    assert_eq!(back.state, OverlayState::Live);
+    assert_eq!(back.config.crop, Some(crop));
+}
+
+#[test]
+fn a_failed_attempt_that_finds_a_dead_capture_is_a_change() {
+    let (mut engine, fake) = setup();
+    let lost = create(&mut engine, MONITOR);
+    end(&mut engine, &fake, MONITOR, SessionEndReason::Failed);
+    let running = create(&mut engine, MONITOR);
+    // That capture dies too, and the news has not arrived yet.
+    let session = fake.session_for(MONITOR).expect("session").id;
+    let _ = fake.end_session(session, SessionEndReason::Failed);
+    fake.fail_next(FakeCall::StartSession, BackendError::Failed("busy".into()));
+    assert!(engine.recover(), "the screens have to hear of it");
+    for overlay in [lost, running] {
+        assert_eq!(info(&engine, overlay.id).state, OverlayState::SourceLost);
+    }
+}
+
+#[test]
 fn a_monitor_comes_back_under_another_id() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, OTHER_MONITOR);
@@ -851,4 +935,69 @@ fn a_new_resolution_limits_a_crop_to_what_is_left() {
         .reconnect_overlay_to(overlay.id, CaptureTarget::monitor(5))
         .expect("the user says so");
     assert_eq!(back.config.crop, Some(Rect::new(1000, 500, 280, 220)));
+}
+
+const TASKBAR: u32 = 40;
+
+/// Both monitors with a taskbar at the bottom.
+fn with_taskbars(monitors: &[(u64, Rect)]) -> Option<DesktopLayout> {
+    Some(DesktopLayout::from_pixels(monitors.iter().map(
+        |(id, bounds)| {
+            let free = Rect::new(bounds.x, bounds.y, bounds.width, bounds.height - TASKBAR);
+            (*id, *bounds, free, 100, *id == 1)
+        },
+    )))
+}
+
+#[test]
+fn an_overlay_the_user_tucked_away_stays_there() {
+    // Over the taskbar, and with only a strip left at the edge.
+    for place in [
+        Rect::new(100, 1042, 300, 36),
+        Rect::new(-370, 300, 400, 300),
+    ] {
+        let (mut engine, fake, overlay) = on_the_right();
+        fake.set_desktop_layout(with_taskbars(&[(1, LEFT), (2, RIGHT)]));
+        engine.handle_event(BackendEvent::DesktopChanged);
+        assert!(!engine.recover());
+        engine.handle_event(BackendEvent::SurfaceMoved {
+            overlay: overlay.id,
+            frame: place,
+        });
+        let mut wake = |monitors: &[(u64, Rect)]| {
+            fake.set_desktop_layout(with_taskbars(monitors));
+            engine.handle_event(BackendEvent::DesktopChanged);
+            let moved = engine.recover();
+            (moved, info(&engine, overlay.id).config.frame)
+        };
+        // The computer wakes up, and then the other monitor is unplugged.
+        assert_eq!(wake(&[(1, LEFT), (2, RIGHT)]), (false, place));
+        assert_eq!(wake(&[(1, LEFT)]), (false, place));
+
+        // It opens there again too.
+        let configs = saved(&mut engine, &[overlay.id]);
+        let (mut engine, fake) = setup();
+        fake.set_desktop_layout(with_taskbars(&[(1, LEFT)]));
+        let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+        assert_eq!(opened.config.frame, place);
+        // Asked to bring everything on screen, the engine does.
+        assert!(engine.bring_on_screen().expect("bring"));
+        assert_ne!(info(&engine, opened.id).config.frame, place);
+    }
+}
+
+#[test]
+fn an_overlay_pushed_aside_by_a_new_resolution_comes_within_reach() {
+    let (mut engine, fake, overlay) = on_the_right();
+    engine.handle_event(BackendEvent::SurfaceMoved {
+        overlay: overlay.id,
+        frame: Rect::new(1250, 100, 400, 300),
+    });
+    // Only a strip of 30 pixels would be left, which nobody asked for.
+    let small = Rect::new(0, 0, 1280, 720);
+    assert!(desktop_becomes(&mut engine, &fake, &[(1, small)]));
+    assert_eq!(
+        info(&engine, overlay.id).config.frame,
+        Rect::new(880, 100, 400, 300)
+    );
 }

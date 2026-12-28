@@ -582,15 +582,20 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
 - **The rule for matching** (`engine/matching.rs`): a wrong match shows the wrong window, a
   missed one costs a click. So a source is taken without asking only when there is no doubt.
   - A window needs the same application key and the same title, apart from marks that
-    applications add and drop on their own (a count of messages, a sign for unsaved changes).
-    A similar title is never enough. A sensitive overlay needs the title letter for letter.
+    applications add and drop on their own (a count of up to three digits in front, a sign
+    for unsaved changes). A similar title is never enough. A sensitive overlay needs the title
+    letter for letter. What counts is the title the window had last: a backend looks at it
+    about once a second (`CaptureSession::source_title`), and the engine takes it over when the
+    window is lost.
   - A monitor needs the same hardware key.
   - A second source that fits as well is a reason not to match, also when it is out of sight
     on another virtual desktop (`SourceList::out_of_sight`), and also when it was there while
     the source was saved or lost (`OverlaySource::ambiguous`). The windows that were open when
     a window closed are remembered, so none of them is taken for it later. On macOS two displays
-    with the same vendor, model and serial number get no key at all.
-  - The part of the source that is shown must still be inside it.
+    with the same vendor, model and serial number get no key at all, also after one of them was
+    unplugged.
+  - The part of the source that is shown must still be inside it. An overlay of a part of a
+    monitor waits for the resolution it was chosen at, unless the user reconnects it.
 - **Everything else is the user's.** The overlay opens as `sourceLost` with the reason
   `notRestored`, and its window stays off the screen: there is no picture to show.
   `overlay_recovery_candidates` ranks the sources, and `overlay_reconnect` with a target takes
@@ -607,7 +612,9 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   `DesktopChanged`. Until then the place of a window is the system's doing, so it is not
   reported as the user's. The engine then moves what can no longer be reached onto a monitor
   and remembers where it was (`Recovery::home`). It goes back when the monitor does, unless the
-  user has moved it, and a layout saved in between keeps the remembered place.
+  user has moved it, and a layout saved in between keeps the remembered place. An overlay the
+  user had put over the taskbar or mostly off an edge stays there as long as some of it can be
+  seen (`Home::tucked`); only "bring everything on screen" moves it.
   Windows sends `WM_DISPLAYCHANGE` and `WM_POWERBROADCAST` to every overlay window; macOS has
   notifications for both (`watch.rs`).
 - **Restoring** opens the saved overlays first and closes the old ones after, so a layout that

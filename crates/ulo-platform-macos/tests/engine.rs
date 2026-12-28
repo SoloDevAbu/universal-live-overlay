@@ -867,6 +867,10 @@ mod macos {
             Some(new_size)
         );
 
+        // The backend looks at the title about once a second.
+        window.setTitle(&NSString::from_str("ULO renamed window"));
+        rig.pump(Duration::from_secs(2));
+
         // Closing the source ends the session, once, and the overlay stays
         // with its last frame as "source lost". The window object goes too,
         // as it does when another application closes a window: only then
@@ -906,6 +910,11 @@ mod macos {
         let lost = rig.engine.overlay(overlay).expect("overlay");
         assert_eq!(lost.state, OverlayState::SourceLost);
         assert_eq!(lost.lost_reason, Some(SessionEndReason::SourceClosed));
+        assert_eq!(
+            lost.config.source.label.reveal(),
+            "ULO renamed window",
+            "the window is looked for by the title it had last"
+        );
         assert!(
             !rig.diagnostics().live_activity,
             "a lost source costs nothing"

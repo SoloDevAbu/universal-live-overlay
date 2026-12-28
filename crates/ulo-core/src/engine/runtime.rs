@@ -91,6 +91,9 @@ pub struct Engine<B: CaptureBackend> {
     privacy_mode: bool,
     /// The monitors changed since [`Engine::recover`] last looked at them.
     desktop_changed: bool,
+    /// The monitors as they were when nothing had changed since: tells
+    /// whether an overlay was put where it can hardly be reached on purpose.
+    seen_desktop: Option<DesktopLayout>,
     /// Counts the reasons to look for lost sources, see
     /// [`Engine::recovery_wanted`].
     reasons_to_look: u64,
@@ -115,6 +118,7 @@ impl<B: CaptureBackend> Engine<B> {
             recovering: false,
             privacy_mode: false,
             desktop_changed: false,
+            seen_desktop: None,
             reasons_to_look: 0,
         }
     }
@@ -228,6 +232,12 @@ impl<B: CaptureBackend> Engine<B> {
             self.retune(session);
         }
         self.fit_crop_to_source(id);
+        if self.seen_desktop.is_none() && !self.desktop_changed {
+            self.seen_desktop = self
+                .backend
+                .desktop_layout()
+                .filter(|layout| !layout.displays().is_empty());
+        }
         self.overlay(id)
     }
 
@@ -564,6 +574,16 @@ impl<B: CaptureBackend> Engine<B> {
 
     /// Where the monitors are now.
     fn desktop(&mut self) -> Result<DesktopLayout, BackendError> {
+        let layout = self.read_desktop()?;
+        // Before the overlays have followed a change, the monitors they were
+        // placed on are still wanted.
+        if !self.desktop_changed && !layout.displays().is_empty() {
+            self.seen_desktop = Some(layout.clone());
+        }
+        Ok(layout)
+    }
+
+    fn read_desktop(&mut self) -> Result<DesktopLayout, BackendError> {
         if let Some(layout) = self.backend.desktop_layout() {
             return Ok(layout);
         }
@@ -585,8 +605,17 @@ impl<B: CaptureBackend> Engine<B> {
             return false;
         };
         let users: Vec<OverlayId> = shared.users().collect();
+        // What the window was called last, not when it was chosen: that is
+        // the one to look for.
+        let title = shared
+            .session
+            .source_title()
+            .filter(|title| !shared.key.target.is_monitor() && !title.reveal().is_empty());
         for id in &users {
             if let Some(entry) = self.overlays.get_mut(id) {
+                if let Some(title) = &title {
+                    entry.config.source.label = title.clone();
+                }
                 self.backend
                     .disconnect(&mut shared.session, &mut entry.surface);
                 entry.session = None;
@@ -812,6 +841,9 @@ impl<B: CaptureBackend> Engine<B> {
     fn mark_restored(&mut self, id: OverlayId) {
         if let Some(entry) = self.overlays.get_mut(&id) {
             entry.lost = None;
+            // Doubt about which source it is ends with having it. It is
+            // looked at anew when the source is lost or saved.
+            entry.config.source.ambiguous = false;
             entry.recovery.connected();
             let _ = entry.lifecycle.source_restored();
         }

@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use crate::controls::OverlayControl;
 use crate::engine::overlay::{OverlayId, OverlayStyle};
-use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
+use crate::engine::source::{CaptureTarget, SensitiveText, SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::view::ViewSpec;
@@ -332,6 +332,16 @@ pub trait CaptureSession: Send {
     /// join the session, so nothing is ever connected to a dead capture.
     /// Must be cheap and must not block.
     fn ended(&self) -> Option<SessionEndReason>;
+
+    /// The title a captured window had when it was last looked at, about a
+    /// second ago at most while the session has a demand. Also after the
+    /// window was closed: this is what the engine then looks for, and a
+    /// title from the start of the capture could by now belong to another
+    /// window. `None` when the backend does not follow it. Must be cheap and
+    /// must not block.
+    fn source_title(&self) -> Option<SensitiveText> {
+        None
+    }
 }
 
 /// One native overlay window and what it draws into.
