@@ -1830,6 +1830,92 @@ fn a_half_changed_window_is_taken_off_its_source_and_put_right_later() {
     assert!(!fake.surface(overlay.id).expect("surface").spec.visible);
 }
 
+/// The window refuses the next change and to go back, both times it is asked.
+fn refuse_and_stay_half_changed(fake: &FakeHandle) {
+    for _ in 0..3 {
+        fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    }
+}
+
+#[test]
+fn a_refused_change_that_reveals_nothing_costs_no_source() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    refuse_and_stay_half_changed(&fake);
+    let fainter = OverlayPatch {
+        opacity_percent: Some(50),
+        ..Default::default()
+    };
+    assert!(engine.update_overlay(overlay.id, &fainter).is_err());
+    assert_eq!(engine.overlay(overlay.id), Ok(overlay));
+}
+
+#[test]
+fn privacy_mode_also_reaches_a_window_that_is_only_thought_to_be_hidden() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    patch(&mut engine, overlay.id, sensitive(true));
+    patch(&mut engine, overlay.id, hide());
+    refuse_and_stay_half_changed(&fake);
+    let show = OverlayPatch {
+        visible: Some(true),
+        ..Default::default()
+    };
+    assert!(engine.update_overlay(overlay.id, &show).is_err());
+    assert!(!engine.privacy_mode_settled());
+    let asked = fake.surface(overlay.id).expect("surface").applied_while_on;
+    engine.set_privacy_mode(true);
+    assert!(engine.privacy_mode_settled());
+    let now = fake.surface(overlay.id).expect("surface").applied_while_on;
+    assert_eq!(now.len(), asked.len() + 1);
+}
+
+#[test]
+fn a_refused_press_on_a_control_that_puts_something_else_right_is_news() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    // Something from before is still to be put right, and is with the press.
+    patch(&mut engine, overlay.id, sensitive(true));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    fake.fail_next(FakeCall::Apply, BackendError::Failed("busy".into()));
+    engine.set_privacy_mode(true);
+    let press = BackendEvent::ControlPressed {
+        overlay: overlay.id,
+        control: OverlayControl::EnableClickThrough,
+    };
+    fake.fail_after(FakeCall::Apply, 1, BackendError::Failed("busy".into()));
+    assert!(engine.handle_event(press));
+    assert!(
+        engine
+            .overlay(overlay.id)
+            .expect("overlay")
+            .hidden_by_privacy_mode
+    );
+}
+
+#[test]
+fn an_overlay_taken_off_its_source_comes_back_by_itself() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    let cropped = OverlayPatch {
+        crop: Some(Some(Rect::new(0, 0, 200, 100))),
+        ..Default::default()
+    };
+    let before = engine.recovery_wanted();
+    refuse_and_stay_half_changed(&fake);
+    assert!(engine.update_overlay(overlay.id, &cropped).is_err());
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").state,
+        OverlayState::SourceLost
+    );
+    assert_ne!(engine.recovery_wanted(), before);
+    assert!(engine.recover());
+    assert_eq!(
+        engine.overlay(overlay.id).expect("overlay").state,
+        OverlayState::Live
+    );
+}
+
 #[test]
 fn an_overlay_that_was_hidden_since_does_not_count_as_refusing() {
     let (mut engine, fake) = setup();

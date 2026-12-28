@@ -462,8 +462,10 @@ impl<B: CaptureBackend> Engine<B> {
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
         } else {
             let applied = caught(|| self.apply_spec(id, &spec));
-            if applied.is_err() && !self.restore_spec(id, &old_spec) {
-                // Half changed, it could show what its crop is there to hide.
+            // Half changed, it could show what its crop or privacy mode is
+            // there to hide.
+            let reveals = spec.crop != old_spec.crop || (spec.visible && !old_spec.visible);
+            if applied.is_err() && !self.restore_spec(id, &old_spec) && reveals {
                 self.lose_source(id, old_session);
             }
             applied
@@ -610,6 +612,7 @@ impl<B: CaptureBackend> Engine<B> {
                 changed
             }
             BackendEvent::ControlPressed { overlay, control } => {
+                let before = self.overlays();
                 let done = match control {
                     OverlayControl::Close => self.close_overlay(overlay).is_ok(),
                     OverlayControl::ToggleFrozen => self
@@ -637,10 +640,11 @@ impl<B: CaptureBackend> Engine<B> {
                 };
                 if !done {
                     // The overlay was closed while the press was on its way,
-                    // or the backend refused. Nothing changed either way.
+                    // or the backend refused.
                     tracing::debug!("a press on an overlay control had no effect");
                 }
-                done
+                // A refusal can cost an overlay its source.
+                done || self.overlays() != before
             }
             BackendEvent::InputOutcome { overlay, refused } => {
                 let snapping = self.snapping();
@@ -696,7 +700,10 @@ impl<B: CaptureBackend> Engine<B> {
         let mut changed = false;
         let mut sessions = Vec::new();
         for (id, entry) in &mut self.overlays {
-            if !entry.config.sensitive || !entry.config.visible {
+            // One that did not take its last change back may be on the
+            // screen, whatever is recorded.
+            let concerned = entry.config.sensitive && entry.config.visible;
+            if !concerned && !entry.unapplied {
                 continue;
             }
             let spec = entry.spec(on, snapping);
@@ -733,7 +740,7 @@ impl<B: CaptureBackend> Engine<B> {
     pub fn privacy_mode_settled(&self) -> bool {
         self.overlays
             .values()
-            .all(|entry| !entry.unapplied || !entry.config.sensitive || !entry.config.visible)
+            .all(|entry| !entry.unapplied || !entry.config.sensitive)
     }
 
     /// Tries again to bring the windows that refused the last switch of
@@ -839,19 +846,11 @@ impl<B: CaptureBackend> Engine<B> {
             return false;
         };
         let users: Vec<OverlayId> = shared.users().collect();
-        // What the window was called last, not when it was chosen: that is
-        // the one to look for.
-        let title = shared
-            .session
-            .source_title()
-            .filter(|title| !shared.key.target.is_monitor() && !title.reveal().is_empty());
+        let title = shared.session.source_title();
         for id in &users {
             if let Some(entry) = self.overlays.get_mut(id) {
                 let source = &mut entry.config.source;
-                if let Some(title) = &title {
-                    source.label = title.clone();
-                }
-                source.size = Some(shared.source_size);
+                source.note_last_state(shared.source_size, title.clone());
                 self.backend
                     .disconnect(&mut shared.session, &mut entry.surface);
                 entry.session = None;
@@ -941,10 +940,27 @@ impl<B: CaptureBackend> Engine<B> {
         let Some(session) = session else {
             return;
         };
+        let target = self.sessions.get(session).map(|shared| shared.key.target);
+        self.note_source(id, session);
         self.leave(id, session);
         self.release(id, session);
         self.mark_lost(id, SessionEndReason::Failed);
+        if let Some(target) = target {
+            self.remember_loss(&[id], target, SessionEndReason::Failed);
+        }
         self.end_interaction_without_source(id);
+    }
+
+    /// See [`OverlaySource::note_last_state`].
+    fn note_source(&mut self, id: OverlayId, session: SessionId) {
+        if let (Some(shared), Some(entry)) =
+            (self.sessions.get(session), self.overlays.get_mut(&id))
+        {
+            entry
+                .config
+                .source
+                .note_last_state(shared.source_size, shared.session.source_title());
+        }
     }
 
     /// Gives the overlay a session for its current configuration and

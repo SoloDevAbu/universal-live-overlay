@@ -182,6 +182,18 @@ impl OverlaySource {
         let (known, now) = (self.stable_key.reveal(), found.stable_key.reveal());
         known.is_empty() || now.is_empty() || known == now
     }
+
+    /// Notes what the source is like when it is lost, not when it was
+    /// chosen: that is the one to look for.
+    pub(super) fn note_last_state(&mut self, size: Size, title: Option<SensitiveText>) {
+        self.size = Some(size);
+        if let Some(title) = title
+            && !self.target.is_monitor()
+            && !title.reveal().is_empty()
+        {
+            self.label = title;
+        }
+    }
 }
 
 impl From<&SourceInfo> for OverlaySource {
