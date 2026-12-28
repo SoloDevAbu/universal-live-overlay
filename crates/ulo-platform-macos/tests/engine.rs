@@ -21,9 +21,12 @@ mod macos {
 
     use objc2::MainThreadOnly;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSBackingStoreType, NSColor, NSWindow, NSWindowStyleMask};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType,
+        NSColor, NSWindow, NSWindowStyleMask,
+    };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSNotificationCenter, NSString};
     use ulo_core::controls::{ControlLayout, OverlayControl};
     use ulo_core::engine::{
         BackendError, BackendEvent, CaptureTarget, Color, CreateOverlay, Engine, EngineError,
@@ -120,6 +123,18 @@ mod macos {
         (
             "a_window_is_captured_resized_and_lost",
             a_window_is_captured_resized_and_lost,
+        ),
+        (
+            "changed_displays_are_reported_and_move_no_overlay",
+            changed_displays_are_reported_and_move_no_overlay,
+        ),
+        (
+            "a_saved_overlay_of_a_display_opens_on_it_or_waits_out_of_sight",
+            a_saved_overlay_of_a_display_opens_on_it_or_waits_out_of_sight,
+        ),
+        (
+            "an_overlay_takes_the_window_picked_for_it",
+            an_overlay_takes_the_window_picked_for_it,
         ),
     ];
 
@@ -853,6 +868,10 @@ mod macos {
             Some(new_size)
         );
 
+        // The backend looks at the title about once a second.
+        window.setTitle(&NSString::from_str("ULO renamed window"));
+        rig.pump(Duration::from_secs(2));
+
         // Closing the source ends the session, once, and the overlay stays
         // with its last frame as "source lost". The window object goes too,
         // as it does when another application closes a window: only then
@@ -892,6 +911,11 @@ mod macos {
         let lost = rig.engine.overlay(overlay).expect("overlay");
         assert_eq!(lost.state, OverlayState::SourceLost);
         assert_eq!(lost.lost_reason, Some(SessionEndReason::SourceClosed));
+        assert_eq!(
+            lost.config.source.label.reveal(),
+            "ULO renamed window",
+            "the window is looked for by the title it had last"
+        );
         assert!(
             !rig.diagnostics().live_activity,
             "a lost source costs nothing"
@@ -904,6 +928,181 @@ mod macos {
         assert_eq!(error, EngineError::Backend(BackendError::SourceNotFound));
         rig.close_all();
         assert_eq!(rig.diagnostics().sessions, 0);
+        Ok(())
+    }
+
+    // ---- Phase 8: sources that go away and come back ----
+
+    fn changed_displays_are_reported_and_move_no_overlay(mtm: MainThreadMarker) -> Outcome {
+        let mut rig = Rig::synthetic(mtm);
+        let monitor = rig.monitor();
+        let id = rig.create(CreateOverlay {
+            frame: Some(START),
+            ..CreateOverlay::of(monitor)
+        });
+        let placed = rig.probe(id);
+        assert_eq!(rig.engine.recovery_wanted(), None);
+
+        // The system moves the window, as it does when a display goes away,
+        // and says that the displays changed.
+        let (x, y, width, height) = placed.points;
+        let window = NSApplication::sharedApplication(mtm)
+            .windows()
+            .iter()
+            .find(|window| {
+                let frame = window.frame();
+                window.isVisible()
+                    && (frame.origin.x, frame.origin.y) == (x, y)
+                    && (frame.size.width, frame.size.height) == (width, height)
+            })
+            .expect("the overlay's window");
+        window.setFrameOrigin(CGPoint::new(x + 60.0, y - 40.0));
+        assert_ne!(rig.probe(id).points, placed.points);
+        // SAFETY: the name is a constant of AppKit, and nothing is attached.
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                NSApplicationDidChangeScreenParametersNotification,
+                None,
+            );
+        }
+
+        let mut reported = Vec::new();
+        assert!(
+            rig.wait_until(Duration::from_secs(5), |rig| {
+                reported.extend(rig.events.try_iter());
+                reported.contains(&BackendEvent::DesktopChanged)
+            }),
+            "the change was not reported: {reported:?}"
+        );
+        assert_eq!(
+            rig.probe(id).points,
+            placed.points,
+            "the overlay is back in its place"
+        );
+        assert_eq!(rig.probe(id).frame, START);
+        rig.engine.handle_event(BackendEvent::DesktopChanged);
+        assert!(rig.engine.recovery_wanted().is_some());
+        assert!(
+            !rig.call(|engine| engine.recover()),
+            "it can be reached where it is"
+        );
+        assert_eq!(rig.recorded_frame(id), START);
+        assert_eq!(rig.engine.recovery_wanted(), None);
+        rig.close_all();
+        Ok(())
+    }
+
+    fn a_saved_overlay_of_a_display_opens_on_it_or_waits_out_of_sight(
+        mtm: MainThreadMarker,
+    ) -> Outcome {
+        if !capture::has_permission() {
+            return Err("Screen Recording permission is not granted".to_owned());
+        }
+        let mut rig = Rig::new(mtm, MacBackendOptions::default());
+        let monitor = rig.monitor();
+        let id = rig.create(request(monitor, 0, RefreshRate::Fps30));
+        let saved = rig
+            .call(|engine| engine.describe_for_saving(&[id]))
+            .expect("describe");
+        assert!(!saved[0].source.ambiguous);
+        rig.close_all();
+
+        let mut elsewhere = saved.clone();
+        elsewhere[0].source.stable_key = "another display".into();
+        let mut opened = rig.call(|engine| engine.restore_overlays(elsewhere, &[]));
+        let waiting = opened.remove(0).expect("restore");
+        assert_eq!(waiting.lost_reason, Some(SessionEndReason::NotRestored));
+        assert!(!rig.probe(waiting.id).visible, "no empty window is shown");
+        assert_eq!(rig.diagnostics().sessions, 0);
+
+        // The app's only window is off the screen. A capture of the display
+        // must be able to leave the app out all the same.
+        let connected = rig
+            .call(|engine| engine.reconnect_overlay_to(waiting.id, monitor))
+            .expect("connect to the picked display");
+        assert_eq!(connected.state, OverlayState::Live);
+        assert!(rig.probe(waiting.id).visible);
+        assert!(
+            rig.wait_until(Duration::from_secs(10), |rig| rig.presented(waiting.id)
+                >= 1),
+            "the display's picture reaches the overlay"
+        );
+        rig.close_all();
+
+        let mut opened = rig.call(|engine| engine.restore_overlays(saved, &[]));
+        let direct = opened.remove(0).expect("restore");
+        assert_eq!(direct.state, OverlayState::Live);
+        assert_eq!(direct.config.frame, frame(0));
+        assert_eq!(direct.config.source.target, monitor);
+        assert!(
+            rig.wait_until(Duration::from_secs(10), |rig| rig.presented(direct.id) >= 1),
+            "the saved overlay shows its display"
+        );
+        rig.close_all();
+        Ok(())
+    }
+
+    fn an_overlay_takes_the_window_picked_for_it(mtm: MainThreadMarker) -> Outcome {
+        if !capture::has_permission() {
+            return Err("Screen Recording permission is not granted".to_owned());
+        }
+        const TITLE: &str = "ULO recovery source";
+        // Only a test captures a window of its own process.
+        let mut rig = Rig::new(
+            mtm,
+            MacBackendOptions {
+                capture_own_windows: true,
+                ..MacBackendOptions::default()
+            },
+        );
+        let window = test_window(mtm, TITLE);
+        let target = CaptureTarget::window(window.windowNumber() as u64);
+        standalone::pump(mtm, Duration::from_millis(500));
+        let overlay = rig.create(request(target, 0, RefreshRate::Fps30));
+        window.close();
+        drop(window);
+        let mut ended = None;
+        rig.wait_until(Duration::from_secs(10), |rig| {
+            ended = rig
+                .events
+                .try_iter()
+                .find(|event| matches!(event, BackendEvent::SessionEnded { .. }));
+            ended.is_some()
+        });
+        let ended = ended.expect("the closed window ends its capture");
+        rig.call(|engine| engine.handle_event(ended));
+        assert_eq!(
+            rig.engine.overlay(overlay).expect("overlay").state,
+            OverlayState::SourceLost
+        );
+
+        let window = test_window(mtm, TITLE);
+        let target = CaptureTarget::window(window.windowNumber() as u64);
+        standalone::pump(mtm, Duration::from_millis(500));
+        // This program has no bundle identifier, so nothing proves that the
+        // window is its own: the user has to say so.
+        assert!(!rig.call(|engine| engine.recover()));
+        let candidates = rig
+            .call(|engine| engine.recovery_candidates(overlay))
+            .expect("candidates");
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.target == target && candidate.label.reveal() == TITLE),
+            "the window can be picked"
+        );
+        let back = rig
+            .call(|engine| engine.reconnect_overlay_to(overlay, target))
+            .expect("connect to the picked window");
+        assert_eq!(back.state, OverlayState::Live);
+        let before = rig.presented(overlay);
+        assert!(
+            rig.wait_until(Duration::from_secs(10), |rig| rig.presented(overlay)
+                > before),
+            "the window's picture reaches the overlay"
+        );
+        rig.close_all();
+        window.close();
         Ok(())
     }
 

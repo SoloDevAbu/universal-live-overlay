@@ -42,7 +42,14 @@ const BASE_DPI: u32 = 96;
 
 /// Window classes of the desktop itself. They are visible, have a title and
 /// cover the screen, and are never what a user means by a window.
-const SHELL_CLASSES: [&str; 3] = ["Progman", "WorkerW", "Shell_TrayWnd"];
+const SHELL_CLASSES: [&str; 4] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    // The inside of a store app, which leaves its frame while the app is
+    // minimized. The frame is the window that people see.
+    "Windows.UI.Core.CoreWindow",
+];
 
 /// The window handle behind an engine id.
 pub(crate) fn window_handle(id: u64) -> HWND {
@@ -70,13 +77,22 @@ pub(crate) fn list() -> SourceList {
         .filter_map(|monitor| monitor_info(monitor_id(monitor)))
         .collect();
     monitors.sort_by_key(|monitor| (!monitor.primary, monitor.bounds.x, monitor.bounds.y));
-    let windows = window_handles()
+    let (cloaked, shown): (Vec<HWND>, Vec<HWND>) = window_handles()
         .into_iter()
-        .filter(|hwnd| is_listed(*hwnd))
-        .map(describe_window)
-        .filter(|window| window.minimized || !window.bounds.is_empty())
-        .collect();
-    SourceList { monitors, windows }
+        .filter(|hwnd| is_main_window(*hwnd))
+        .partition(|hwnd| is_cloaked(*hwnd));
+    let describe = |handles: Vec<HWND>| {
+        handles
+            .into_iter()
+            .map(describe_window)
+            .filter(|window| window.minimized || !window.bounds.is_empty())
+            .collect()
+    };
+    SourceList {
+        monitors,
+        windows: describe(shown),
+        out_of_sight: describe(cloaked),
+    }
 }
 
 /// Describes one monitor, or `None` when the id is not a connected monitor.
@@ -97,7 +113,9 @@ pub(crate) fn monitor_info(id: u64) -> Option<MonitorInfo> {
     Some(MonitorInfo {
         id,
         name: display_name(&device),
-        stable_key: device_path(&info.szDevice).unwrap_or(device),
+        // The system's own name for the monitor ("\\\\.\\DISPLAY1") goes to
+        // whichever is connected first, so it identifies nothing.
+        stable_key: device_path(&info.szDevice).unwrap_or_default(),
         bounds: rect_of(info.monitorInfo.rcMonitor),
         scale_percent: dpi_x.max(1) * 100 / BASE_DPI,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
@@ -179,9 +197,8 @@ fn window_handles() -> Vec<HWND> {
     handles
 }
 
-/// Whether a window belongs in the source list: a visible main window of
-/// another application.
-fn is_listed(hwnd: HWND) -> bool {
+/// Whether a user would recognize this as a window of another application.
+fn is_main_window(hwnd: HWND) -> bool {
     // SAFETY: plain queries about a window handle. A window that vanished
     // meanwhile makes them return zero, which reads as "not listed".
     unsafe {
@@ -209,18 +226,6 @@ fn is_listed(hwnd: HWND) -> bool {
         if owned && !app_window {
             return false;
         }
-        // Hidden by the system although "visible": windows on another
-        // virtual desktop and suspended store apps.
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast::<c_void>(),
-            size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
-            return false;
-        }
     }
     if window_title(hwnd).is_empty() {
         return false;
@@ -229,10 +234,26 @@ fn is_listed(hwnd: HWND) -> bool {
     !SHELL_CLASSES.contains(&class.as_str())
 }
 
+/// Hidden by the system although "visible": windows on another virtual
+/// desktop and suspended store apps.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: the out pointer refers to a local of the size passed.
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    };
+    cloaked != 0
+}
+
 fn describe_window(hwnd: HWND) -> WindowInfo {
     // SAFETY: plain queries about a window handle.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-    let path = process_path(app_window(hwnd));
+    let path = app_window(hwnd).and_then(process_path);
     let app_name = path
         .as_deref()
         .and_then(|path| Path::new(path).file_stem())
@@ -270,7 +291,8 @@ fn window_bounds(hwnd: HWND, minimized: bool) -> Rect {
     rect_of(rect)
 }
 
-fn window_title(hwnd: HWND) -> String {
+/// The title of a window. Empty when it has none or no longer exists.
+pub(crate) fn window_title(hwnd: HWND) -> String {
     let mut buffer = [0u16; 512];
     // Read from the window manager's own record. `GetWindowTextW` would ask
     // a window of this process by sending it a message, and wait for a
@@ -287,22 +309,23 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
 }
 
-/// Full path of the executable that owns the window. `None` when the
-/// process cannot be asked, such as one that runs elevated.
 /// The window that belongs to the application itself. The frame of a store
 /// app is a window of the system's `ApplicationFrameHost`, the same for all
-/// of them; the app is the core window inside it.
-fn app_window(hwnd: HWND) -> HWND {
+/// of them; the app is the core window inside it. `None` while the frame has
+/// none, as when it is minimized: the frame does not say whose it is, and its
+/// own process would make every store app look like the same application.
+fn app_window(hwnd: HWND) -> Option<HWND> {
     if window_class(hwnd) != STORE_APP_FRAME_CLASS {
-        return hwnd;
+        return Some(hwnd);
     }
     // SAFETY: plain query; the class name is a static string.
     unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }
         .ok()
         .filter(|core| !core.0.is_null())
-        .unwrap_or(hwnd)
 }
 
+/// Full path of the executable that owns the window. `None` when the
+/// process cannot be asked, such as one that runs elevated.
 fn process_path(hwnd: HWND) -> Option<String> {
     let mut process_id = 0u32;
     // SAFETY: the out pointer refers to a local.

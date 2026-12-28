@@ -132,8 +132,6 @@ impl Licensing {
     /// Fails with `needsPro` when the user's version does not include
     /// `feature`. For features the engine knows nothing of; what an overlay
     /// may be is checked by the engine itself.
-    // Used by saved layouts (Phase 8).
-    #[allow(dead_code)]
     pub fn require(&self, feature: Feature) -> Result<(), CommandError> {
         self.capabilities().require(feature).map_err(needs_pro)
     }

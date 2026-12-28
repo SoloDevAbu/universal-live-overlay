@@ -35,20 +35,20 @@
 //! - **Device loss.** The overlay thread builds a new device and new swap
 //!   chains and reports every session as ended with `DeviceLost`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 
 use ulo_core::Size;
 use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, CaptureBackend, CaptureSession, CaptureTarget, EventSink,
-    OverlayId, OverlaySurface, PermissionState, SessionEndReason, SessionId, SessionKey,
-    SessionTuning, SourceInfo, SourceList, SurfaceSpec,
+    OverlayId, OverlaySurface, PermissionState, SensitiveText, SessionEndReason, SessionId,
+    SessionKey, SessionTuning, SourceInfo, SourceList, SurfaceSpec,
 };
 
 use crate::diagnostics::Image;
-use crate::runtime::{self, BackendStats, Link, Presentation, SurfaceProbe};
+use crate::runtime::{self, BackendStats, Link, Presentation, SharedTitle, SurfaceProbe};
 
 /// Capture and overlays on Windows, for [`ulo_core::engine::Engine`].
 #[derive(Debug)]
@@ -66,6 +66,7 @@ pub struct WindowsSession {
     id: SessionId,
     source_size: Size,
     ended: Arc<AtomicU8>,
+    title: SharedTitle,
     link: Link,
 }
 
@@ -200,12 +201,12 @@ impl CaptureBackend for WindowsBackend {
     ) -> Result<WindowsSession, BackendError> {
         let link = self.link()?.clone();
         let (key, tuning) = (*key, *tuning);
-        let (source_size, ended) =
-            link.call(move |runtime| runtime.start_session(id, &key, &tuning))??;
+        let started = link.call(move |runtime| runtime.start_session(id, &key, &tuning))??;
         Ok(WindowsSession {
             id,
-            source_size,
-            ended,
+            source_size: started.source_size,
+            ended: started.ended,
+            title: started.title,
             link,
         })
     }
@@ -263,6 +264,14 @@ impl CaptureSession for WindowsSession {
     fn ended(&self) -> Option<SessionEndReason> {
         // Set by the overlay thread the moment it learns of it. No call.
         runtime::decode(self.ended.load(Ordering::Acquire))
+    }
+
+    fn source_title(&self) -> Option<SensitiveText> {
+        // Kept up to date by the overlay thread. No call.
+        self.title
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 

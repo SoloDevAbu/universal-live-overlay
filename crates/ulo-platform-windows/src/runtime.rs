@@ -10,20 +10,22 @@
 //!
 //! - the job event: the engine asked for something;
 //! - the frame event, shared by all capture sessions: a source changed;
-//! - one timer: an overlay's next frame is due by its refresh rate, or a
-//!   source owes a current frame;
+//! - one timer: an overlay's next frame is due by its refresh rate, a
+//!   source owes a current frame, or it is time to look at the titles of the
+//!   captured windows;
 //! - the swap chains that are holding a frame back because the compositor
 //!   has not taken their previous one yet;
 //! - the message queue of the overlay windows.
 //!
-//! Nothing polls. With no overlay showing a changing source, none of these
-//! is ever signalled and the thread costs nothing.
+//! Nothing polls for frames. With no overlay showing a changing source none
+//! of these is signalled, except for one look at the title of each captured
+//! window every [`TITLE_INTERVAL`].
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,8 +33,8 @@ use ulo_core::controls::{self, ControlLayout, OverlayControl};
 use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendCapabilities, BackendError, BackendEvent, CaptureTarget as SourceTarget, EventSink,
-    FramePacer, OverlayId, SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo,
-    SourceList, SurfacePool, SurfaceSpec,
+    FramePacer, OverlayId, SensitiveText, SessionEndReason, SessionId, SessionKey, SessionTuning,
+    SourceInfo, SourceList, SurfacePool, SurfaceSpec,
 };
 use ulo_core::interact::{Drag, DragOptions, GRIP_WIDTH, Grip, ReportedFrames, grip_at, scaled};
 use ulo_core::shadow::ShadowLayout;
@@ -57,9 +59,28 @@ use crate::sources;
 use crate::surface::{DrawLook, OverlaySurface, SourceCrop, copy_frame};
 use crate::time::QpcTime;
 use crate::window::{
-    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, drag_keys,
-    show_cursor_for, take_pointer_events, use_physical_pixels_on_this_thread,
+    OverlayWindow, PointerAction, PointerEvent, ShadowWindow, WindowRect, desktop_change_waits,
+    drag_keys, show_cursor_for, take_desktop_change, take_pointer_events,
+    use_physical_pixels_on_this_thread,
 };
+
+/// The title a captured window had when it was last looked at.
+pub(crate) type SharedTitle = Arc<Mutex<Option<SensitiveText>>>;
+
+/// What the engine's handle of a session needs to know about it.
+#[derive(Debug)]
+pub(crate) struct StartedSession {
+    pub source_size: Size,
+    /// Tells that the capture has ended, see [`decode`].
+    pub ended: Arc<AtomicU8>,
+    pub title: SharedTitle,
+}
+
+/// How often the titles of captured windows are read. After a window was
+/// closed the engine looks for one with the title it had last.
+const TITLE_INTERVAL: Duration = Duration::from_secs(1);
+/// The same while no overlay shows any of them.
+const TITLE_INTERVAL_UNSEEN: Duration = Duration::from_secs(5);
 
 /// Work for the overlay thread.
 pub(crate) type Job = Box<dyn FnOnce(&mut Runtime) + Send>;
@@ -97,6 +118,10 @@ const REUSE_WAIT: Duration = Duration::from_millis(100);
 /// stays away. The wait doubles each time.
 const HARDWARE_PROBE_FIRST: Duration = Duration::from_secs(5);
 const HARDWARE_PROBE_LONGEST: Duration = Duration::from_secs(300);
+/// How long after the last word of a change of the monitors the overlays
+/// are put back in their places: the desktop first moves windows around
+/// itself.
+const DESKTOP_SETTLE: Duration = Duration::from_millis(500);
 /// Buffer size of a window while it waits in the pool, so an idle window
 /// holds no overlay-sized memory.
 const POOLED_SIDE: u32 = 8;
@@ -380,12 +405,14 @@ struct SessionState {
     demand: Option<RefreshRate>,
     source_size: Size,
     ended: Arc<AtomicU8>,
+    /// For a window: its id and what it is called.
+    window: Option<(u64, SharedTitle)>,
     /// When to make the source deliver a current frame, unless one arrived.
     fresh_due: Option<Duration>,
     /// Renewing the frame pool failed and the failure has been logged.
     renew_failing: bool,
-    /// For a monitor: where its top left corner is on the desktop.
-    origin: Option<(i32, i32)>,
+    /// For a monitor: its id and where its top left corner is on the desktop.
+    origin: Option<(u64, (i32, i32))>,
     /// Until then every frame is handed on, see [`ACCEPT_ALL_FOR`].
     accept_all_until: Duration,
     /// The frames in the pool are from before the session was last without
@@ -423,6 +450,10 @@ pub(crate) struct Runtime {
     /// the wait before that look was.
     hardware_probe_due: Option<Duration>,
     hardware_probe_wait: Duration,
+    /// When to act on a change of the monitors, see [`DESKTOP_SETTLE`].
+    desktop_due: Option<Duration>,
+    /// When to read the titles of the captured windows next. `None` is now.
+    title_due: Option<Duration>,
     quit: bool,
 }
 
@@ -454,6 +485,8 @@ impl Runtime {
             had_hardware: false,
             hardware_probe_due: None,
             hardware_probe_wait: HARDWARE_PROBE_FIRST,
+            desktop_due: None,
+            title_due: None,
             quit: false,
         })
     }
@@ -483,6 +516,8 @@ impl Runtime {
             let now = self.now();
             self.return_to_hardware(now);
             self.renew_stale_sources(now);
+            self.follow_desktop(now);
+            let title_due = self.follow_titles(now);
             waiting.clear();
             let next_due = self.draw_due(now, &mut waiting);
             let stop_due = self.give_up_freeze_frames(now);
@@ -491,6 +526,8 @@ impl Runtime {
                 stop_due,
                 self.next_fresh_due(),
                 self.hardware_probe_due,
+                self.desktop_due,
+                title_due,
             ]
             .into_iter()
             .flatten()
@@ -573,6 +610,37 @@ impl Runtime {
         }
     }
 
+    /// Notes what the captured windows are called now, and returns when to
+    /// do so again.
+    fn follow_titles(&mut self, now: Duration) -> Option<Duration> {
+        let mut windows = self
+            .sessions
+            .values()
+            .filter(|session| session.capture.is_some())
+            .filter_map(|session| Some((session.window.as_ref()?, session.demand.is_some())))
+            .peekable();
+        windows.peek()?;
+        if let Some(due) = self.title_due.filter(|due| now < *due) {
+            return Some(due);
+        }
+        let mut seen = false;
+        for ((id, shared), shown) in windows {
+            seen |= shown;
+            let title = sources::window_title(sources::window_handle(*id));
+            // A window that is just closing has none any more.
+            if !title.is_empty() {
+                *shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(title.into());
+            }
+        }
+        let wait = if seen {
+            TITLE_INTERVAL
+        } else {
+            TITLE_INTERVAL_UNSEEN
+        };
+        self.title_due = Some(now + wait);
+        self.title_due
+    }
+
     fn next_fresh_due(&self) -> Option<Duration> {
         // A session nobody watches is still asked when an overlay is owed
         // a picture from it: one that was just frozen, on a source that
@@ -630,7 +698,7 @@ impl Runtime {
             // not in it. Handing such a frame on would make the overlay
             // present again, and a still screen would be redrawn for ever.
             let changed = capture.take_changed();
-            if let Some(origin) = session.origin
+            if let Some((_, origin)) = session.origin
                 && now >= session.accept_all_until
                 && only_own_presents(
                     changed.as_deref(),
@@ -893,14 +961,13 @@ impl Runtime {
         .ok_or(BackendError::SourceNotFound)
     }
 
-    /// Starts a capture. Returns the size of the source and the flag the
-    /// session's handle reads to learn that the capture has ended.
+    /// Starts a capture.
     pub(crate) fn start_session(
         &mut self,
         id: SessionId,
         key: &SessionKey,
         tuning: &SessionTuning,
-    ) -> Result<(Size, Arc<AtomicU8>), BackendError> {
+    ) -> Result<StartedSession, BackendError> {
         if !is_capture_supported() {
             return Err(BackendError::Unsupported);
         }
@@ -953,7 +1020,7 @@ impl Runtime {
         self.stats.sessions_started += 1;
         let origin = match key.target {
             SourceTarget::Monitor { id } => {
-                sources::monitor_info(id).map(|monitor| (monitor.bounds.x, monitor.bounds.y))
+                sources::monitor_info(id).map(|monitor| (id, (monitor.bounds.x, monitor.bounds.y)))
             }
             SourceTarget::Window { .. } => None,
         };
@@ -962,6 +1029,12 @@ impl Runtime {
         let size = capture.source_size();
         let size = Size::new(size.width, size.height);
         let ended = Arc::new(AtomicU8::new(RUNNING));
+        let title = SharedTitle::default();
+        let window = match key.target {
+            SourceTarget::Window { id } => Some((id, Arc::clone(&title))),
+            SourceTarget::Monitor { .. } => None,
+        };
+        self.title_due = None;
         self.sessions.insert(
             id,
             SessionState {
@@ -970,6 +1043,7 @@ impl Runtime {
                 demand: tuning.demand,
                 source_size: size,
                 ended: Arc::clone(&ended),
+                window,
                 fresh_due: None,
                 renew_failing: false,
                 origin,
@@ -977,7 +1051,11 @@ impl Runtime {
                 stale: false,
             },
         );
-        Ok((size, ended))
+        Ok(StartedSession {
+            source_size: size,
+            ended,
+            title,
+        })
     }
 
     pub(crate) fn stop_session(&mut self, id: SessionId) {
@@ -1008,6 +1086,7 @@ impl Runtime {
             capture.set_min_update_interval(update_interval(tuning.demand));
         }
         if resumed {
+            self.title_due = None;
             // What waited in the pool is as old as the moment the last
             // overlay stopped looking. The source must send what it shows now.
             match capture.request_fresh_frame() {
@@ -1449,6 +1528,59 @@ impl Runtime {
         self.want_fresh_frame(session);
     }
 
+    /// Puts the windows back where they belong some time after the monitors
+    /// changed or the computer woke up, and tells the engine.
+    fn follow_desktop(&mut self, now: Duration) {
+        if take_desktop_change() {
+            self.desktop_due = Some(now + DESKTOP_SETTLE);
+        }
+        if self.desktop_due.is_none_or(|due| now < due) {
+            return;
+        }
+        self.desktop_due = None;
+        for session in self.sessions.values_mut() {
+            if let Some((id, origin)) = &mut session.origin
+                && let Some(monitor) = sources::monitor_info(*id)
+            {
+                *origin = (monitor.bounds.x, monitor.bounds.y);
+            }
+        }
+        let keys: Vec<u32> = self.surfaces.keys().copied().collect();
+        for key in keys {
+            let Some(state) = self.surfaces.get(&key) else {
+                continue;
+            };
+            if state.drag.is_some() {
+                continue;
+            }
+            let excluded = self.excluded(&state.spec);
+            let Some(state) = self.surfaces.get_mut(&key) else {
+                continue;
+            };
+            let wanted = window_rect(state.placed);
+            let window = &state.native.window;
+            if window.rect().is_ok_and(|real| real != wanted)
+                && let Err(error) = window.set_rect(wanted)
+            {
+                tracing::warn!(%error, "could not put an overlay back after the monitors changed");
+            }
+            // The place may have another scale now.
+            let rescaled = scale_of(window) != state.drawn_scale;
+            sync_shadow(state, excluded);
+            sync_controls(state, self.gpu.as_ref());
+            if rescaled {
+                self.refresh_picture(key);
+            }
+        }
+        self.events.send(BackendEvent::DesktopChanged);
+    }
+
+    /// The monitors have just changed: where the windows are now is the
+    /// system's doing, and they are about to be put back.
+    fn desktop_is_settling(&self) -> bool {
+        self.desktop_due.is_some() || desktop_change_waits()
+    }
+
     // ---- The user's hands -----------------------------------------------
 
     /// Acts on what the pointer did on the overlay windows.
@@ -1494,6 +1626,10 @@ impl Runtime {
     }
 
     fn pointer_down(&mut self, key: u32, at: Point, layout: &mut Option<DesktopLayout>) {
+        // The window is not where it belongs, so there is nothing to grab.
+        if self.desktop_is_settling() {
+            return;
+        }
         let others: Vec<Rect> = self
             .surfaces
             .iter()
@@ -1543,6 +1679,7 @@ impl Runtime {
             .surfaces
             .get(&key)
             .is_some_and(|state| self.excluded(&state.spec));
+        let settling = self.desktop_is_settling();
         let gpu = self.gpu.as_ref();
         let Some(state) = self.surfaces.get_mut(&key) else {
             return;
@@ -1555,7 +1692,7 @@ impl Runtime {
             return;
         }
         let Some(drag) = state.drag.as_ref() else {
-            let displaced = settle_place(state, &self.events);
+            let displaced = !settling && settle_place(state, &self.events);
             let local = local_point(state.placed, at);
             let scale = scale_of(&state.native.window);
             let controls = controls_layout(state, scale);
@@ -1921,6 +2058,8 @@ fn encode(reason: SessionEndReason) -> u8 {
         SessionEndReason::StoppedBySystem => 2,
         SessionEndReason::DeviceLost => 3,
         SessionEndReason::Failed => 4,
+        // Only the engine says this, about an overlay without a session.
+        SessionEndReason::NotRestored => 4,
     }
 }
 

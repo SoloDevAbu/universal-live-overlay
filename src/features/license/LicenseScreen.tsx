@@ -164,7 +164,7 @@ function CurrentLicense({ license }: { license: LicenseDetails }) {
         <dt className="text-muted">Purchase number</dt>
         <dd>{license.number}</dd>
         <dt className="text-muted">Issued</dt>
-        <dd>{formatDate(new Date(license.issuedAt * 1000).toISOString())}</dd>
+        <dd>{formatDate(license.issuedAt)}</dd>
         <dt className="text-muted">Valid for</dt>
         <dd>Up to {devicesText(license.devices)} of yours, with no end date</dd>
       </dl>

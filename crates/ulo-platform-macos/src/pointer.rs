@@ -36,6 +36,7 @@ use ulo_core::{Point, Rect};
 use crate::desktop::{Desktop, PointRect};
 use crate::hub::lock;
 use crate::overlay::place_window;
+use crate::watch::desktop_is_settling;
 
 /// How long the arrangement of the displays is trusted while the pointer
 /// only hovers. A drag reads it afresh when it begins.
@@ -358,6 +359,20 @@ impl OverlayView {
         self.show_controls(hands);
     }
 
+    /// Takes over the scale of the display the window is on, after the
+    /// displays changed.
+    pub(crate) fn set_scale(&self, scale_percent: u32) {
+        let Ok(mut hands) = self.ivars().hands.try_borrow_mut() else {
+            return;
+        };
+        // Read again with the next event of the pointer.
+        hands.desktop = None;
+        if hands.scale_percent != scale_percent {
+            hands.scale_percent = scale_percent;
+            self.show_controls(&mut hands);
+        }
+    }
+
     pub(crate) fn status(&self) -> Option<PointerStatus> {
         let hands = self.ivars().hands.try_borrow().ok()?;
         Some(PointerStatus {
@@ -383,6 +398,10 @@ impl OverlayView {
                 .map(|window| window.convertPointToScreen(event.locationInWindow())),
             PointerAction::Move | PointerAction::Leave => None,
         };
+        // The window is not where it belongs, so there is nothing to grab.
+        if action == PointerAction::Down && desktop_is_settling() {
+            return;
+        }
         let Some(at) = self.pointer(happened_at) else {
             return;
         };
@@ -429,6 +448,7 @@ impl OverlayView {
         });
         if let Some(real) = real
             && displaced(real, hands.placed)
+            && !desktop_is_settling()
         {
             hands.placed = real;
             if let Some(binding) = &hands.binding {

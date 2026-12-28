@@ -1999,6 +1999,12 @@ fn the_free_version_can_reconnect_a_region_that_no_longer_fits_its_monitor() {
         monitor.bounds.height = 720;
     }
     fake.set_sources(sources);
-    let again = engine.reconnect_overlay(region.id).expect("reconnect");
+    // Not by itself: all of the monitor is more than was chosen.
+    engine
+        .reconnect_overlay(region.id)
+        .expect_err("only the user can say so");
+    let again = engine
+        .reconnect_overlay_to(region.id, MONITOR)
+        .expect("reconnect");
     assert_eq!(again.config.crop, None);
 }

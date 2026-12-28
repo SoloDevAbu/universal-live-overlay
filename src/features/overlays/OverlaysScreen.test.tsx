@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { FakeBackend } from "@/dev/fakeBackend";
+import { type FakeBackend, SAMPLE_SOURCES } from "@/dev/fakeBackend";
 import type { OverlayInfo } from "@/ipc/commands";
 import { makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
 
@@ -228,28 +228,103 @@ describe("Overlay manager", () => {
     await user.click(within(alert).getByRole("button", { name: "Reconnect" }));
 
     expect(await screen.findByText("Reconnected")).toBeInTheDocument();
-    expect(backend.callsOf("overlay_update")).toEqual([
-      { id: 3, patch: { target: { kind: "monitor", id: 2 } } },
-    ]);
+    expect(backend.callsOf("overlay_reconnect")).toEqual([{ id: 3, target: null }]);
     await waitFor(() => expect(screen.queryByText("The source is no longer available")).toBeNull());
     expect(screen.getByRole("button", { name: "Freeze" })).toBeEnabled();
   });
 
-  it("says so when the source is still gone", async () => {
+  it("asks which window it is when the source is not found beyond doubt", async () => {
     const { user, backend } = await open();
-    await user.click(screen.getByRole("tab", { name: /Stock chart/ }));
-    backend.failNext("overlay_update", {
-      code: "sourceUnavailable",
-      message: "This window or monitor is no longer available.",
-    });
+    await backend.loseSource(1);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("It reconnects by itself once its source is back");
 
-    await user.click(screen.getByRole("button", { name: "Reconnect" }));
+    await user.click(within(alert).getByRole("button", { name: "Reconnect" }));
+    const dialog = await screen.findByRole("dialog", { name: "Choose the window" });
+    expect(dialog).toHaveAccessibleDescription(/"Tutorial video" showed Browser/);
+    // Nothing is the likely one, so nothing is presented as such.
+    const list = await within(dialog).findByRole("list", { name: "Other windows" });
+    expect(within(dialog).queryByRole("list", { name: "Most likely" })).toBeNull();
+    expect(within(list).getAllByRole("listitem")).toHaveLength(3);
+
+    await user.click(within(list).getByRole("button", { name: "Use Project notes" }));
+
+    expect(await screen.findByText("Reconnected")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(backend.callsOf("overlay_reconnect")).toEqual([
+      { id: 1, target: null },
+      { id: 1, target: { kind: "window", id: 101 } },
+    ]);
+    expect(config(backend, 1)?.source.label).toBe("Project notes");
+  });
+
+  it("lists windows of the same application first", async () => {
+    const [video] = seedOverlays();
+    if (!video) throw new Error("no overlay");
+    video.config.source = { ...video.config.source, label: "Old notes", stableKey: "editor" };
+    const { user, backend } = await open({ overlays: [video] });
+    await backend.loseSource(1);
+    await user.click(await screen.findByRole("button", { name: "Reconnect" }));
+
+    const likely = await screen.findByRole("list", { name: "Most likely" });
+    expect(within(likely).getAllByRole("listitem")).toHaveLength(1);
+    expect(likely).toHaveTextContent("Project notesText editor");
+  });
+
+  it("keeps the choice open when the chosen window is gone, and can look again", async () => {
+    const { user, backend } = await open();
+    await backend.loseSource(1);
+    await user.click(await screen.findByRole("button", { name: "Reconnect" }));
+    const use = await screen.findByRole("button", { name: "Use Terminal" });
+    backend.setSources({ monitors: [], windows: [] });
+
+    await user.click(use);
 
     expect(
       await screen.findByText("That window or display is no longer there."),
     ).toBeInTheDocument();
-    expect(screen.getByText("The source is no longer available")).toBeInTheDocument();
+    expect(await screen.findByText(/No windows are open/)).toBeInTheDocument();
+
+    backend.setSources(SAMPLE_SOURCES);
+    await user.click(screen.getByRole("button", { name: "Look again" }));
+    await user.click(await screen.findByRole("button", { name: "Use Terminal" }));
+    expect(await screen.findByText("Reconnected")).toBeInTheDocument();
+  });
+
+  it("closes the choice when the app finds the source by itself", async () => {
+    const { user, backend } = await open();
+    await backend.loseSource(1);
+    await user.click(await screen.findByRole("button", { name: "Reconnect" }));
+    await screen.findByRole("dialog", { name: "Choose the window" });
+
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("overlay_reconnect", { id: 1, target: { kind: "window", id: 101 } });
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("reports a reconnection that fails for another reason", async () => {
+    const { user, backend } = await open();
+    await user.click(screen.getByRole("tab", { name: /Stock chart/ }));
+    backend.failNext("overlay_reconnect", { code: "sourceRefused", message: "Refused." });
+
+    await user.click(screen.getByRole("button", { name: "Reconnect" }));
+
+    expect(await screen.findByText("The overlay could not be reconnected")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+  });
+
+  it("lets a frozen overlay that lost its source go on, and does not promise to reconnect it", async () => {
+    const [video] = seedOverlays();
+    if (!video) throw new Error("no overlay");
+    const { user, backend } = await open({ overlays: [{ ...video, frozen: true }] });
+    await backend.loseSource(1);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Reconnect it when the source is back.");
+
+    await user.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(alert).toHaveTextContent("It reconnects by itself"));
   });
 
   it("shows a source that is lost while the screen is open", async () => {

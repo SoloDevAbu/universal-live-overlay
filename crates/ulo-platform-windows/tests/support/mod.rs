@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ulo_platform_windows::overlay::pump_messages;
@@ -16,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjectsEx, QS_ALLINPUT, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
     WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
-use windows::core::w;
+use windows::core::{HSTRING, w};
 
 /// The colour the test source window is filled with, as `[red, green, blue]`.
 pub const SOURCE_COLOR: [u8; 3] = [30, 144, 200];
@@ -28,6 +30,11 @@ pub struct SourceWindow {
 
 impl SourceWindow {
     pub fn show() -> Self {
+        Self::show_titled("Test source")
+    }
+
+    pub fn show_titled(title: &str) -> Self {
+        let title = HSTRING::from(title);
         let [red, green, blue] = SOURCE_COLOR;
         let color = COLORREF(u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16));
         // SAFETY: the class structure and strings outlive the calls. Registering
@@ -46,7 +53,7 @@ impl SourceWindow {
             CreateWindowExW(
                 Default::default(),
                 w!("UniversalLiveOverlay.TestSource"),
-                w!("Test source"),
+                &title,
                 WS_OVERLAPPEDWINDOW,
                 80,
                 80,
@@ -124,6 +131,61 @@ extern "system" fn source_window_proc(
 ) -> LRESULT {
     // SAFETY: forwarding the unchanged arguments of this message.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Set for a test binary that was started only to own a window.
+const CHILD_TITLE: &str = "ULO_TEST_WINDOW_TITLE";
+
+/// A window of another application: this test binary, started once more. The
+/// engine never lists windows of its own process.
+pub struct OtherApp {
+    process: Child,
+}
+
+impl OtherApp {
+    /// Opens a window with this title. The binary must have an ignored test
+    /// `window_of_another_application` that calls [`OtherApp::run`].
+    pub fn open(title: &str) -> Self {
+        let program = std::env::current_exe().expect("path of the test binary");
+        let process = Command::new(program)
+            .args(["window_of_another_application", "--exact", "--ignored"])
+            .env(CHILD_TITLE, title)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start the other application");
+        Self { process }
+    }
+
+    /// What the other process does: shows its window until it is told to stop.
+    pub fn run() {
+        let Ok(title) = std::env::var(CHILD_TITLE) else {
+            return;
+        };
+        let window = SourceWindow::show_titled(&title);
+        let (sender, stop) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Ends when the test closes the pipe, also by ending itself.
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            let _ = sender.send(());
+        });
+        while stop.recv_timeout(Duration::from_millis(20)).is_err() {
+            window.repaint();
+            pump_messages();
+        }
+        window.close();
+    }
+
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+impl Drop for OtherApp {
+    fn drop(&mut self) {
+        drop(self.process.stdin.take());
+        let _ = self.process.wait();
+    }
 }
 
 /// Waits until `source` signals, pumping window messages meanwhile. Returns

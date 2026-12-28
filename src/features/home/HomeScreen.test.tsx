@@ -1,8 +1,13 @@
 import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { useLayoutsStore } from "@/stores/layouts";
 import { useOverlaysStore } from "@/stores/overlays";
-import { makeLayout, makeOverlayInfo, mockAppInfo, renderApp } from "@/test/render";
+import {
+  makeOverlayInfo,
+  makeSavedLayout,
+  mockAppInfo,
+  mockBackend,
+  renderApp,
+} from "@/test/render";
 
 describe("Home", () => {
   it("explains what to do when there is nothing yet", () => {
@@ -74,26 +79,34 @@ describe("Home", () => {
     expect(screen.getByText("And 2 more.")).toBeInTheDocument();
   });
 
-  it("shows the three most recent layouts and restores one", async () => {
-    mockAppInfo();
-    useLayoutsStore.setState({
-      layouts: ["Coding", "Trading", "Design", "Old"].map((name, index) =>
-        makeLayout({ id: `l${index}`, name, overlayCount: index + 1 }),
-      ),
+  it("shows the three layouts used last and restores one", async () => {
+    const chart = makeOverlayInfo("Stock chart", 1, { kind: "monitor", id: 2 });
+    const backend = mockBackend({
+      layouts: [
+        makeSavedLayout({ id: 1, name: "Never used", lastUsedAt: null }, [chart]),
+        makeSavedLayout({ id: 2, name: "Old", lastUsedAt: 100 }, [chart]),
+        makeSavedLayout({ id: 3, name: "Trading", lastUsedAt: 300 }, [chart, chart]),
+        makeSavedLayout({ id: 4, name: "Coding", lastUsedAt: 400 }, [chart]),
+      ],
     });
     const { user } = renderApp("/");
 
-    const list = screen.getByRole("list", { name: "Recent layouts" });
+    const list = await screen.findByRole("list", { name: "Recent layouts" });
     const rows = within(list).getAllByRole("listitem");
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining("Coding"),
       expect.stringContaining("Trading"),
-      expect.stringContaining("Design"),
+      expect.stringContaining("Old"),
     ]);
     expect(rows[0]).toHaveTextContent("1 overlay ·");
     expect(rows[1]).toHaveTextContent("2 overlays ·");
 
     await user.click(within(list).getByRole("button", { name: "Restore Trading" }));
     expect(await screen.findByText('Restored "Trading"')).toBeInTheDocument();
+    expect(backend.overlays()).toHaveLength(2);
+    // It is the one used last now.
+    expect(
+      within(screen.getByRole("list", { name: "Recent layouts" })).getAllByRole("listitem")[0],
+    ).toHaveTextContent("Trading");
   });
 });

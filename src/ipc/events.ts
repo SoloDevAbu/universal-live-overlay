@@ -9,6 +9,7 @@
  * here: they stay in the native capture and rendering pipeline.
  */
 import { listen } from "@tauri-apps/api/event";
+import type { LayoutInfo } from "./bindings/LayoutInfo";
 import type { OverlayInfo } from "./bindings/OverlayInfo";
 import type { ShortcutInfo } from "./bindings/ShortcutInfo";
 
@@ -18,6 +19,8 @@ export interface IpcEventMap {
   "overlays:changed": OverlayInfo[];
   /** Every shortcut, sent after any of them was changed, reset or dropped with its overlay. */
   "shortcuts:changed": ShortcutInfo[];
+  /** Every saved layout in order, sent after any of them was saved, changed, used or deleted. */
+  "layouts:changed": LayoutInfo[];
   /**
    * A combination the app has registered, pressed while the shortcut editor
    * records (see `setShortcutRecording`), in its canonical spelling.

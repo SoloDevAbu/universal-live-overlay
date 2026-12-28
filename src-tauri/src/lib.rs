@@ -6,6 +6,7 @@ mod commands;
 mod desktop;
 #[cfg(test)]
 mod ipc_tests;
+mod layouts;
 mod licensing;
 mod overlays;
 mod platform;
@@ -20,10 +21,12 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager, Runtime};
 use ulo_core::Settings;
 use ulo_core::engine::{CaptureBackend, EventSink};
-use ulo_core::ipc::OVERLAYS_CHANGED_EVENT;
+use ulo_core::ipc::{LAYOUTS_CHANGED_EVENT, OVERLAYS_CHANGED_EVENT};
+use ulo_core::plan::Feature;
 use ulo_core::shortcuts::SHORTCUTS_CHANGED_EVENT;
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::layouts::LayoutService;
 use crate::licensing::Licensing;
 use crate::overlays::{EngineHost, OverlayService};
 use crate::shortcuts::{HotkeyRegistrar, ShortcutService};
@@ -104,6 +107,8 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
     app: &tauri::App<R>,
     database: Option<PathBuf>,
     create_backend: impl FnOnce(EventSink) -> B,
+    // A license key signed by it unlocks Pro. Without one the app is free.
+    seller: licensing::testing::TestSeller,
 ) -> Result<(), Box<dyn std::error::Error>> {
     struct NoShell;
     impl Shell for NoShell {
@@ -116,8 +121,6 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
     let auto_launch = startup::testing::FakeAutoLaunch::default();
     app.manage(hotkeys.clone());
     app.manage(auto_launch.clone());
-    // A license key signed by it unlocks Pro. Without one the app is free.
-    let seller = licensing::testing::TestSeller::new();
     let license_verifier = seller.verifier();
     app.manage(seller);
     let services = Services {
@@ -186,11 +189,12 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     app.manage(state);
 
     let license_storage = app.handle().clone();
-    app.manage(Arc::new(Licensing::start(
+    let licensing = Arc::new(Licensing::start(
         services.license_verifier,
         Box::new(move |work| work(&license_storage.state::<AppState>().storage())),
         host.clone(),
-    )));
+    ));
+    app.manage(licensing.clone());
 
     let storage_handle = app.handle().clone();
     let events_handle = app.handle().clone();
@@ -208,6 +212,25 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     shortcuts.retain_overlays(&[]);
     let queue = ActionQueue::start(host.clone(), shortcuts.clone(), services.shell)?;
 
+    let storage_handle = app.handle().clone();
+    let events_handle = app.handle().clone();
+    let layouts = Arc::new(LayoutService::new(
+        host.clone(),
+        shortcuts.clone(),
+        Box::new(move |work| work(&storage_handle.state::<AppState>().storage())),
+        Box::new(move |layouts| {
+            if let Err(error) = events_handle.emit(LAYOUTS_CHANGED_EVENT, layouts) {
+                tracing::warn!(%error, "could not announce the layouts");
+            }
+        }),
+    ));
+    // Switched on with a license that is gone since, it stays switched on and
+    // does nothing.
+    if settings.restore_last_layout && licensing.require(Feature::LayoutRestore).is_ok() {
+        layouts::restore_last_in_background(layouts.clone())?;
+    }
+
+    app.manage(layouts);
     app.manage(host);
     app.manage(shortcuts);
     app.manage(queue);
@@ -232,6 +255,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::overlay_create,
         commands::overlay_update,
         commands::overlay_close,
+        commands::overlay_recovery_candidates,
+        commands::overlay_reconnect,
         commands::overlays_bring_on_screen,
         commands::privacy_mode_get,
         commands::privacy_mode_set,
@@ -244,5 +269,14 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::shortcut_reset,
         commands::shortcuts_reset_all,
         commands::shortcuts_set_recording,
+        commands::layouts_list,
+        commands::layout_save,
+        commands::layout_update,
+        commands::layout_rename,
+        commands::layouts_reorder,
+        commands::layout_delete,
+        commands::layout_details,
+        commands::layout_item_remove,
+        commands::layout_restore,
     ])
 }

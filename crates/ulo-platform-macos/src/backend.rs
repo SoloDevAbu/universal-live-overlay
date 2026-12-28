@@ -24,9 +24,10 @@ use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString};
 use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
-    BackendCapabilities, BackendError, CaptureBackend, CaptureSession, CaptureTarget, EventSink,
-    MonitorInfo, OverlayId, OverlaySurface, PermissionState, SessionEndReason, SessionId,
-    SessionKey, SessionTuning, SourceInfo, SourceList, SurfacePool, SurfaceSpec, WindowInfo,
+    BackendCapabilities, BackendError, BackendEvent, CaptureBackend, CaptureSession, CaptureTarget,
+    EventSink, MonitorInfo, OverlayId, OverlaySurface, PermissionState, SensitiveText,
+    SessionEndReason, SessionId, SessionKey, SessionTuning, SourceInfo, SourceList, SurfacePool,
+    SurfaceSpec, WindowInfo,
 };
 use ulo_core::{Point, Rect, Size};
 
@@ -40,6 +41,7 @@ use crate::overlay::{OverlayOptions, OverlayPanel};
 use crate::pointer::{Binding, DragKeys, Manner, Places, PointerAction};
 use crate::stats::PresenterStats;
 use crate::synthetic::SyntheticSource;
+use crate::watch::DesktopWatch;
 use crate::{MacError, is_capture_supported};
 
 /// How long a list of sources is reused. The engine asks for a source's
@@ -142,6 +144,63 @@ pub struct SurfaceProbe {
     pub controls_shown: bool,
     /// Whether the user is moving or resizing the overlay right now.
     pub dragging: bool,
+}
+
+/// The window of an overlay that exists, with what else depends on the
+/// display it is on.
+#[derive(Clone)]
+struct OpenWindow {
+    overlay: OverlayId,
+    panel: Weak<MainBound<OverlayPanel>>,
+    view: SharedView,
+    hub: HubLink,
+}
+
+type OpenWindows = Arc<Mutex<HashMap<u64, OpenWindow>>>;
+
+/// Puts the windows back where they belong after the displays changed: the
+/// system moves windows off a display that goes away, and a place in desktop
+/// pixels can be another one in points afterwards.
+fn follow_desktop(mtm: MainThreadMarker, windows: &OpenWindows) {
+    let open: Vec<(u64, OpenWindow)> = lock(windows)
+        .iter()
+        .map(|(key, window)| (*key, window.clone()))
+        .collect();
+    let desktop = Desktop::current();
+    if desktop.displays().is_empty() {
+        return;
+    }
+    for (key, window) in open {
+        let Some(panel) = window.panel.upgrade() else {
+            continue;
+        };
+        let panel = panel.get(mtm);
+        let Some(status) = panel.view().status().filter(|status| !status.dragging) else {
+            continue;
+        };
+        let placement = Placement::of(&desktop, status.placed);
+        let points = placement.points;
+        if panel.frame() != (points.x, points.y, points.width, points.height) {
+            panel.set_frame(
+                points.x,
+                points.y,
+                points.width,
+                points.height,
+                placement.pixel_size,
+            );
+        }
+        panel.view().set_scale(placement.scale_percent);
+        let rescaled = {
+            let mut view = lock(&window.view);
+            let old = std::mem::replace(&mut view.scale_percent, placement.scale_percent);
+            old != placement.scale_percent
+        };
+        let hub = lock(&window.hub).upgrade();
+        if rescaled && let Some(hub) = hub {
+            // Corners and borders are drawn for the scale.
+            hub.refresh(key, false, false);
+        }
+    }
 }
 
 /// One native overlay window with the way frames get into it. Outlives the
@@ -296,7 +355,7 @@ fn monitor_info(
         name: name
             .cloned()
             .unwrap_or_else(|| format!("Display {}", index + 1)),
-        stable_key: display.stable_key(),
+        stable_key: desktop.identifying_key(display),
         bounds: desktop.pixel_bounds(display.id).unwrap_or_default(),
         scale_percent: display.scale_percent(),
         primary: display.primary,
@@ -338,7 +397,9 @@ pub struct MacBackend {
     places: Arc<Places>,
     /// The windows of the overlays that exist, for [`MacBackend::probe`]
     /// and [`MacBackend::pointer`].
-    windows: HashMap<u64, (OverlayId, Weak<MainBound<OverlayPanel>>)>,
+    windows: OpenWindows,
+    /// Started with the first overlay.
+    watch: Option<MainBound<DesktopWatch>>,
     content: Option<(Instant, Arc<ShareableContent>)>,
     next_surface_key: u64,
 }
@@ -369,7 +430,8 @@ impl MacBackend {
             counters: Arc::new(Counters::default()),
             stats: Arc::default(),
             places: Arc::default(),
-            windows: HashMap::new(),
+            windows: OpenWindows::default(),
+            watch: None,
             content: None,
             next_surface_key: 0,
         }
@@ -395,10 +457,10 @@ impl MacBackend {
     }
 
     fn window_of(&self, overlay: OverlayId) -> Option<Arc<MainBound<OverlayPanel>>> {
-        self.windows
+        lock(&self.windows)
             .values()
-            .filter(|(owner, _)| *owner == overlay)
-            .find_map(|(_, window)| window.upgrade())
+            .filter(|window| window.overlay == overlay)
+            .find_map(|window| window.panel.upgrade())
     }
 
     /// An overlay's window as the system has it right now. `None` for an
@@ -459,6 +521,24 @@ impl MacBackend {
     /// Name of the GPU, once an overlay has existed.
     pub fn gpu_name(&self) -> Option<String> {
         self.gpu.as_ref().map(|gpu| gpu.device_name())
+    }
+
+    /// Follows changes of the displays from now on.
+    fn watch_desktop(&mut self) {
+        if self.watch.is_some() {
+            return;
+        }
+        let windows = self.windows.clone();
+        let events = self.events.clone();
+        // Without an answer the next overlay asks again.
+        self.watch = on_main(move |mtm| {
+            let watch = DesktopWatch::new(mtm, move |mtm| {
+                follow_desktop(mtm, &windows);
+                events.send(BackendEvent::DesktopChanged);
+            });
+            MainBound::new(mtm, watch)
+        })
+        .ok();
     }
 
     fn is_synthetic(&self) -> bool {
@@ -649,7 +729,12 @@ impl CaptureBackend for MacBackend {
                 .iter()
                 .map(|window| window_info(window, &desktop))
                 .collect();
-            Ok(SourceList { monitors, windows })
+            // Windows on other Spaces are in the list like all others.
+            Ok(SourceList {
+                monitors,
+                windows,
+                ..SourceList::default()
+            })
         })
     }
 
@@ -771,6 +856,7 @@ impl CaptureBackend for MacBackend {
     ) -> Result<MacSurface, BackendError> {
         autoreleasepool(|_| {
             let gpu = self.gpu()?;
+            self.watch_desktop();
             let placement = Placement::of(&Desktop::current(), spec.frame);
             let pooled = self.pool.take();
             let counters = self.counters.clone();
@@ -834,16 +920,25 @@ impl CaptureBackend for MacBackend {
             .map_err(backend_error)?;
 
             lock(&self.stats).insert(key, (overlay, panel.outlet.stats().clone()));
-            self.windows
-                .retain(|_, (_, window)| window.strong_count() > 0);
-            self.windows
-                .insert(key, (overlay, Arc::downgrade(&panel.native)));
+            let view = Arc::new(Mutex::new(view_of(&spec, placement.scale_percent)));
+            {
+                let mut windows = lock(&self.windows);
+                windows.retain(|_, window| window.panel.strong_count() > 0);
+                windows.insert(
+                    key,
+                    OpenWindow {
+                        overlay,
+                        panel: Arc::downgrade(&panel.native),
+                        view: view.clone(),
+                        hub: link.clone(),
+                    },
+                );
+            }
             Ok(MacSurface {
                 key,
                 panel: Some(panel),
-                view: Arc::new(Mutex::new(view_of(&spec, placement.scale_percent))),
+                view,
                 applied: spec,
-                scale_percent: placement.scale_percent,
                 hub: link,
                 stats: self.stats.clone(),
             })
@@ -855,7 +950,7 @@ impl CaptureBackend for MacBackend {
             if let Some(hub) = surface.session() {
                 hub.detach(surface.key);
             }
-            self.windows.remove(&surface.key);
+            lock(&self.windows).remove(&surface.key);
             let Some(panel) = surface.panel.take() else {
                 return;
             };
@@ -1007,6 +1102,10 @@ impl CaptureSession for MacSession {
     fn ended(&self) -> Option<SessionEndReason> {
         self.hub.ended()
     }
+
+    fn source_title(&self) -> Option<SensitiveText> {
+        self.hub.source_title()
+    }
 }
 
 impl Drop for MacSession {
@@ -1029,8 +1128,6 @@ pub struct MacSurface {
     view: SharedView,
     /// The description applied last.
     applied: SurfaceSpec,
-    /// Scale of the display the window was last placed on.
-    scale_percent: u32,
     /// The session this surface shows, if any.
     hub: HubLink,
     stats: StatsRegistry,
@@ -1083,16 +1180,18 @@ impl OverlaySurface for MacSurface {
         for_window.view = old.view;
         for_window.refresh_rate = old.refresh_rate;
         let drawing_only = for_window == old;
-        let old_scale = self.scale_percent;
+        // Of the display the window was last placed on.
+        let old_scale = lock(&self.view).scale_percent;
+        let mut scale = old_scale;
         if !drawing_only {
             let placement = Placement::of(&Desktop::current(), spec.frame);
             let native = panel.native.clone();
             let new = *spec;
             on_main(move |mtm| apply_to_panel(native.get(mtm), Some(&old), &new, &placement))
                 .map_err(|_| main_thread_busy())?;
-            self.scale_percent = placement.scale_percent;
+            scale = placement.scale_percent;
         }
-        *lock(&self.view) = view_of(spec, self.scale_percent);
+        *lock(&self.view) = view_of(spec, scale);
         self.applied = *spec;
 
         // A source that stands still sends no frame to show the change
@@ -1106,7 +1205,7 @@ impl OverlaySurface for MacSurface {
             || spec.view != old.view
             || spec.style != old.style
             || spec.frame.size() != old.frame.size()
-            || self.scale_percent != old_scale;
+            || scale != old_scale;
         let redraw = spec.visible && (looks_different || was_showing != is_showing || !old.visible);
         // The frame an overlay stops on is the newest at the moment it
         // stops showing new ones.

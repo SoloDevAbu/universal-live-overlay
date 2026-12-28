@@ -65,6 +65,11 @@
 //! session as ended with [`SessionEndReason::DeviceLost`]; the engine starts
 //! them again.
 //!
+//! **Getting them back.** The engine looks for a lost source itself, with
+//! [`Engine::recover`], and takes one only when it is the same beyond doubt.
+//! A backend reports what makes looking worthwhile with
+//! [`BackendEvent::DesktopChanged`] and never reconnects anything.
+//!
 //! **Privacy.** A [`BackendError`] and anything a backend logs carry no
 //! window title, application name or path. Those travel only inside
 //! [`SensitiveText`].
@@ -90,10 +95,12 @@
 mod backend;
 pub mod fake;
 mod lifecycle;
+mod matching;
 mod overlay;
 mod pacing;
 mod pool;
 mod runtime;
+mod schedule;
 mod sessions;
 mod source;
 mod unavailable;
@@ -104,6 +111,7 @@ pub use backend::{
     SurfaceSpec,
 };
 pub use lifecycle::{Lifecycle, LifecycleError, OverlayState};
+pub use matching::{Likeness, SourceCandidate};
 pub use overlay::{
     BORDER_WIDTH_MAX, CORNER_RADIUS_MAX, Color, ConfigError, CreateOverlay, DEFAULT_FRAME_BOX,
     EngineSettings, FRAME_MAX_SIDE, FRAME_MIN_SIDE, NAME_MAX_CHARS, OPACITY_PERCENT, OverlayConfig,
@@ -112,6 +120,7 @@ pub use overlay::{
 pub use pacing::{AdaptiveRate, FramePacer, IDLE_STEPS};
 pub use pool::SurfacePool;
 pub use runtime::{Engine, EngineError, EngineStats};
+pub use schedule::RecoverySchedule;
 pub use sessions::{Acquired, SessionManager, SharedSession};
 pub use source::{CaptureTarget, MonitorInfo, SensitiveText, SourceInfo, SourceList, WindowInfo};
 pub use unavailable::{Never, UnavailableBackend};

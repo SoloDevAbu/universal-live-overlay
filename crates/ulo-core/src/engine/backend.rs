@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use crate::controls::OverlayControl;
 use crate::engine::overlay::{OverlayId, OverlayStyle};
-use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
+use crate::engine::source::{CaptureTarget, SensitiveText, SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::view::ViewSpec;
@@ -159,6 +159,9 @@ pub enum SessionEndReason {
     DeviceLost,
     /// Anything else.
     Failed,
+    /// The overlay comes from a saved layout and its source was not found
+    /// beyond doubt. Only the engine uses this; no session ends for it.
+    NotRestored,
 }
 
 /// Something a backend tells the engine on its own initiative.
@@ -186,6 +189,12 @@ pub enum BackendEvent {
         overlay: OverlayId,
         control: OverlayControl,
     },
+    /// Monitors were connected, disconnected, moved or changed their
+    /// resolution or scale, or the computer woke up. Sent after the system
+    /// made the change; several in a row are fine. The backend puts its
+    /// windows back where their descriptions say first, in case the system
+    /// moved them.
+    DesktopChanged,
 }
 
 /// Where a backend sends its [`BackendEvent`]s. Cheap to clone and usable
@@ -337,6 +346,16 @@ pub trait CaptureSession: Send {
     /// join the session, so nothing is ever connected to a dead capture.
     /// Must be cheap and must not block.
     fn ended(&self) -> Option<SessionEndReason>;
+
+    /// The title a captured window had when it was last looked at, about a
+    /// second ago at most while the session has a demand. Also after the
+    /// window was closed: this is what the engine then looks for, and a
+    /// title from the start of the capture could by now belong to another
+    /// window. `None` when the backend does not follow it. Must be cheap and
+    /// must not block.
+    fn source_title(&self) -> Option<SensitiveText> {
+        None
+    }
 }
 
 /// One native overlay window and what it draws into.

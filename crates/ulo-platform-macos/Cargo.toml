@@ -22,10 +22,13 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSDictionary",
     "NSError",
     "NSGeometry",
+    "NSNotification",
+    "NSOperation",
     "NSProcessInfo",
     "NSRunLoop",
     "NSString",
     "NSValue",
+    "block2",
     "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
@@ -42,6 +45,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSTrackingArea",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
     "objc2-core-foundation",
     "objc2-quartz-core",
 ] }

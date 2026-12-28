@@ -23,7 +23,7 @@ pub struct LayoutSummary {
     pub created_at: i64,
     /// Unix time in seconds of the last change to the name or the items.
     pub updated_at: i64,
-    /// Unix time in seconds of the last restore. `None` if never restored.
+    /// Unix time in seconds of the last restore, see [`Layouts::mark_used`].
     pub last_used_at: Option<i64>,
 }
 
@@ -31,8 +31,9 @@ pub struct LayoutSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout<C> {
     pub summary: LayoutSummary,
-    /// In stacking order, lowest first.
-    pub items: Vec<C>,
+    /// In stacking order, lowest first. The number names the item for
+    /// [`Layouts::remove_item`].
+    pub items: Vec<(i64, C)>,
     /// Number of items left out because their configuration could not be
     /// read. `summary.item_count` includes them.
     pub unreadable_items: u32,
@@ -109,7 +110,7 @@ impl<'a> Layouts<'a> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Layouts that have been restored at least once, most recent first.
+    /// Layouts that have been used at least once, most recent first.
     pub fn recent(&self, limit: u32) -> Result<Vec<LayoutSummary>> {
         let mut statement = self.conn.prepare(&format!(
             "{SELECT_SUMMARY} WHERE l.last_used_at IS NOT NULL
@@ -128,10 +129,10 @@ impl<'a> Layouts<'a> {
             "SELECT id, config FROM layout_items WHERE layout_id = ?1 ORDER BY position",
         )?;
         let rows = statement.query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let (decoded, unreadable_items) = decode_configs(rows, "layout_items")?;
+        let (items, unreadable_items) = decode_configs(rows, "layout_items")?;
         Ok(Some(Layout {
             summary,
-            items: decoded.into_iter().map(|(_, config)| config).collect(),
+            items,
             unreadable_items,
         }))
     }
@@ -164,10 +165,32 @@ impl<'a> Layouts<'a> {
         Ok(exists)
     }
 
-    /// Records that a layout was restored just now. Returns whether it exists.
+    /// Takes one item out of a layout. Returns whether the layout had it.
+    pub fn remove_item(&self, id: i64, item: i64) -> Result<bool> {
+        let transaction = self.conn.unchecked_transaction()?;
+        let removed = transaction.execute(
+            "DELETE FROM layout_items WHERE id = ?2 AND layout_id = ?1",
+            params![id, item],
+        )? > 0;
+        if removed {
+            transaction.execute(
+                "UPDATE layouts SET updated_at = unixepoch() WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    /// Records that a layout was used just now: saved from what was open, or
+    /// restored. It is the latest from then on, also when two are used within
+    /// a second or the clock was set back. Returns whether it exists.
     pub fn mark_used(&self, id: i64) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE layouts SET last_used_at = unixepoch() WHERE id = ?1",
+            "UPDATE layouts SET last_used_at = max(
+                unixepoch(),
+                coalesce((SELECT max(last_used_at) + 1 FROM layouts WHERE id <> ?1), 0)
+             ) WHERE id = ?1",
             params![id],
         )? > 0)
     }
@@ -251,6 +274,10 @@ mod tests {
             .collect()
     }
 
+    fn configs(layout: Layout<Config>) -> Vec<Config> {
+        layout.items.into_iter().map(|(_, config)| config).collect()
+    }
+
     fn names(summaries: &[LayoutSummary]) -> Vec<&str> {
         summaries
             .iter()
@@ -288,8 +315,8 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(layout.summary, created);
-        assert_eq!(layout.items, items(&["chart", "news", "chat"]));
         assert_eq!(layout.unreadable_items, 0);
+        assert_eq!(configs(layout), items(&["chart", "news", "chat"]));
 
         assert!(
             layouts
@@ -389,10 +416,10 @@ mod tests {
             .get::<Config>(created.id)
             .expect("get")
             .expect("exists");
-        assert_eq!(layout.items, items(&["x", "y", "z"]));
         assert_eq!(layout.summary.item_count, 3);
         assert!(layout.summary.updated_at >= created.updated_at);
         assert_eq!(layout.summary.created_at, created.created_at);
+        assert_eq!(configs(layout), items(&["x", "y", "z"]));
 
         assert!(
             !layouts
@@ -404,6 +431,31 @@ mod tests {
             .query_row("SELECT count(*) FROM layout_items", [], |row| row.get(0))
             .expect("count");
         assert_eq!(item_rows, 3);
+    }
+
+    #[test]
+    fn one_item_can_be_taken_out() {
+        let storage = Storage::open_in_memory().expect("open");
+        let layouts = storage.layouts();
+        let id = layouts
+            .create("Work", &items(&["a", "b", "c"]))
+            .expect("create")
+            .id;
+        let other = layouts.create("Play", &items(&["d"])).expect("create").id;
+        let get = |id| layouts.get::<Config>(id).expect("get").expect("exists");
+        let middle = get(id).items[1].0;
+
+        assert!(!layouts.remove_item(other, middle).expect("wrong layout"));
+        age(&storage, id, "updated_at", 100);
+        let before = get(id).summary.updated_at;
+        assert!(layouts.remove_item(id, middle).expect("remove"));
+        assert!(!layouts.remove_item(id, middle).expect("remove again"));
+        let layout = get(id);
+        assert!(layout.summary.updated_at > before);
+        assert_eq!(layout.summary.item_count, 2);
+        let left: Vec<String> = configs(layout).into_iter().map(|c| c.source).collect();
+        assert_eq!(left, ["a", "c"]);
+        assert_eq!(configs(get(other)), items(&["d"]));
     }
 
     #[test]
@@ -491,6 +543,18 @@ mod tests {
     }
 
     #[test]
+    fn the_layout_used_last_is_the_latest_even_within_a_second() {
+        let storage = Storage::open_in_memory().expect("open");
+        let layouts = storage.layouts();
+        let a = layouts.create::<Config>("A", &[]).expect("create").id;
+        let b = layouts.create::<Config>("B", &[]).expect("create").id;
+        for (id, latest) in [(a, "A"), (b, "B"), (a, "A"), (a, "A"), (b, "B")] {
+            assert!(layouts.mark_used(id).expect("mark"));
+            assert_eq!(names(&layouts.recent(1).expect("recent")), [latest]);
+        }
+    }
+
+    #[test]
     fn an_unreadable_item_is_counted_and_skipped() {
         let storage = Storage::open_in_memory().expect("open");
         let layouts = storage.layouts();
@@ -514,7 +578,7 @@ mod tests {
             layout
                 .items
                 .iter()
-                .map(|item| item.source.as_str())
+                .map(|(_, item)| item.source.as_str())
                 .collect::<Vec<_>>(),
             ["a", "c"]
         );
@@ -538,6 +602,6 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(layout.summary.name, "Saved");
-        assert_eq!(layout.items, items(&["a", "b"]));
+        assert_eq!(configs(layout), items(&["a", "b"]));
     }
 }
