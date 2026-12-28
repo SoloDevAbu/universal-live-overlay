@@ -91,6 +91,8 @@ pub struct Engine<B: CaptureBackend> {
     privacy_mode: bool,
     /// The monitors changed since [`Engine::recover`] last looked at them.
     desktop_changed: bool,
+    /// How often following that change has failed.
+    desktop_failures: u8,
     /// The monitors as they were when nothing had changed since: tells
     /// whether an overlay was put where it can hardly be reached on purpose.
     seen_desktop: Option<DesktopLayout>,
@@ -118,6 +120,7 @@ impl<B: CaptureBackend> Engine<B> {
             recovering: false,
             privacy_mode: false,
             desktop_changed: false,
+            desktop_failures: 0,
             seen_desktop: None,
             reasons_to_look: 0,
         }
@@ -445,6 +448,7 @@ impl<B: CaptureBackend> Engine<B> {
                 // Looked at in `recover`, once the system has settled: it
                 // reports several changes for one.
                 self.desktop_changed = true;
+                self.desktop_failures = 0;
                 self.look_soon();
                 false
             }
@@ -613,9 +617,11 @@ impl<B: CaptureBackend> Engine<B> {
             .filter(|title| !shared.key.target.is_monitor() && !title.reveal().is_empty());
         for id in &users {
             if let Some(entry) = self.overlays.get_mut(id) {
+                let source = &mut entry.config.source;
                 if let Some(title) = &title {
-                    entry.config.source.label = title.clone();
+                    source.label = title.clone();
                 }
+                source.size = Some(shared.source_size);
                 self.backend
                     .disconnect(&mut shared.session, &mut entry.surface);
                 entry.session = None;

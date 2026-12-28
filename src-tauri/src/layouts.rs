@@ -28,6 +28,8 @@ pub struct LayoutService {
     /// never opened into each other. The database is never locked while the
     /// engine or the shortcuts are asked.
     order: Mutex<()>,
+    /// Held while a list is read and sent to the frontend.
+    announcing: Mutex<()>,
 }
 
 impl std::fmt::Debug for LayoutService {
@@ -105,6 +107,7 @@ impl LayoutService {
             storage,
             notify,
             order: Mutex::new(()),
+            announcing: Mutex::new(()),
         }
     }
 
@@ -147,6 +150,11 @@ impl LayoutService {
     }
 
     fn announce_list(&self) -> Result<Vec<LayoutInfo>, CommandError> {
+        // Held until the list is sent, so an older one never goes out last.
+        let _announcing = self
+            .announcing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let list = self.list()?;
         (self.notify)(&list);
         Ok(list)
@@ -183,12 +191,9 @@ impl LayoutService {
     pub fn save(&self, name: &str, overlays: &[OverlayId]) -> Result<LayoutInfo, CommandError> {
         let _in_order = self.in_order();
         let items = self.describe(overlays)?;
-        let id = self.stored(|storage| {
-            let id = storage.layouts().create(name, &items)?.id;
-            // It is what is open right now.
-            storage.layouts().mark_used(id)?;
-            Ok(id)
-        })?;
+        let id = self.stored(|storage| Ok(storage.layouts().create(name, &items)?.id))?;
+        // It is what is open right now.
+        self.note_used(id);
         self.announce(id)
     }
 
@@ -196,11 +201,17 @@ impl LayoutService {
     pub fn update(&self, id: i64, overlays: &[OverlayId]) -> Result<LayoutInfo, CommandError> {
         let _in_order = self.in_order();
         let items = self.describe(overlays)?;
-        self.stored(|storage| {
-            storage.layouts().replace_items(id, &items)?;
-            storage.layouts().mark_used(id)
-        })?;
+        self.stored(|storage| storage.layouts().replace_items(id, &items))?;
+        self.note_used(id);
         self.announce(id)
+    }
+
+    /// Notes that a layout is the one in use. What it follows has happened,
+    /// so a failure here must not be reported as a failure of that.
+    fn note_used(&self, id: i64) {
+        if let Err(error) = self.stored(|storage| storage.layouts().mark_used(id)) {
+            tracing::warn!(code = ?error.code, "could not note that a layout was used");
+        }
     }
 
     pub fn rename(&self, id: i64, name: &str) -> Result<LayoutInfo, CommandError> {
@@ -292,8 +303,11 @@ impl LayoutService {
         // One of the new overlays may have been closed again by now.
         self.forget_closed_overlays();
 
-        self.stored(|storage| storage.layouts().mark_used(id))?;
-        self.announce_list()?;
+        // The overlays are open, whatever the database says now.
+        self.note_used(id);
+        if let Err(error) = self.announce_list() {
+            tracing::warn!(code = ?error.code, "could not read the layouts after opening one");
+        }
         Ok(result)
     }
 

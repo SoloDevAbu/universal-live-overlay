@@ -152,6 +152,11 @@ pub struct OverlaySource {
     /// asking the user.
     #[serde(default)]
     pub ambiguous: bool,
+    /// Size of the source in pixels when it was last seen. A crop means the
+    /// same area only in a source of about this size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub size: Option<Size>,
 }
 
 impl OverlaySource {
@@ -180,6 +185,7 @@ impl From<&SourceInfo> for OverlaySource {
                 app_name: SensitiveText::default(),
                 stable_key: monitor.stable_key.as_str().into(),
                 ambiguous: false,
+                size: Some(source.size()),
             },
             SourceInfo::Window(window) => Self {
                 target: source.target(),
@@ -187,6 +193,7 @@ impl From<&SourceInfo> for OverlaySource {
                 app_name: window.app_name.clone(),
                 stable_key: window.app_key.clone(),
                 ambiguous: false,
+                size: Some(source.size()),
             },
         }
     }
@@ -243,6 +250,12 @@ pub struct OverlayConfig {
     /// is hidden while privacy mode is on.
     #[serde(default)]
     pub sensitive: bool,
+    /// Only in a saved overlay: it could hardly be reached at `frame` when
+    /// it was saved, so the user had put it there, over the taskbar or
+    /// mostly off an edge. It opens there again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(skip)]
+    pub tucked: bool,
 }
 
 fn yes() -> bool {
@@ -332,6 +345,7 @@ impl OverlayConfig {
             snap: request.snap.unwrap_or(true),
             show_controls: request.show_controls.unwrap_or(true),
             sensitive: request.sensitive.unwrap_or(false),
+            tucked: false,
         };
         config.validate()?;
         Ok(config)

@@ -13,13 +13,16 @@
 //!   apart from marks that applications add and drop on their own ("3 new
 //!   messages", "not saved"), and no second window that fits as well. A title
 //!   that is merely similar is never enough: "Invoice 41" and "Invoice 42"
-//!   are nearly the same text and are not the same window.
+//!   are nearly the same text and are not the same window. Nor are
+//!   "(1) Contract" and "(2) Contract": a count may come or go, but two
+//!   different ones can be names.
 //! - An overlay marked sensitive needs the title letter for letter.
 //! - A monitor: the same hardware key, and no second monitor with it.
 //! - A source that already had a double when it was described cannot be told
 //!   from that double later, so it is never matched.
-//! - The part of the source that is shown must lie inside what was found.
-//!   Limiting it would show another part than the one chosen.
+//! - When only a part of the source is shown, the source must have about the
+//!   size it had. In another size the same rectangle is another part, and
+//!   could show what it was chosen to leave out.
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -89,12 +92,13 @@ impl OverlaySource {
             SourceInfo::Monitor(first.clone())
         } else {
             // Doubles are looked for among all windows, the excluded ones
-            // and those out of sight too: a window that looks the same and is known to be another
-            // one is what makes a third that looks the same doubtful.
-            let mut same = sources.all_windows().filter(|w| self.is_window(w));
+            // and those out of sight too: a window that looks the same and
+            // is known to be another one is what makes a third that looks
+            // the same doubtful.
+            let mut same = sources.all_windows().filter(|w| self.could_be_window(w));
             let first = same.next()?;
             let offered = sources.windows.iter().any(|w| w.id == first.id);
-            if same.next().is_some() || !offered {
+            if same.next().is_some() || !offered || !self.is_window(first) {
                 return None;
             }
             if search.sensitive && first.title != self.label {
@@ -103,7 +107,18 @@ impl OverlaySource {
             SourceInfo::Window(first.clone())
         };
         let excluded = search.excluded.contains(&found.target());
-        (!excluded && holds(&found, search.crop)).then_some(found)
+        (!excluded && self.keeps_part(&found, search.crop)).then_some(found)
+    }
+
+    /// Whether `crop` shows in `found` what it showed in this source.
+    pub(crate) fn keeps_part(&self, found: &SourceInfo, crop: Option<Rect>) -> bool {
+        let about = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE;
+        let now = found.size();
+        crop.is_none()
+            || holds(found, crop)
+                && self.size.is_some_and(|then| {
+                    about(then.width, now.width) && about(then.height, now.height)
+                })
     }
 
     /// Whether another source in the list fits this description as well as
@@ -117,7 +132,7 @@ impl OverlaySource {
         } else {
             sources
                 .all_windows()
-                .any(|w| CaptureTarget::window(w.id) != self.target && self.is_window(w))
+                .any(|w| CaptureTarget::window(w.id) != self.target && self.could_be_window(w))
         }
     }
 
@@ -169,12 +184,22 @@ impl OverlaySource {
 
     /// Whether the window fits the whole description.
     fn is_window(&self, window: &WindowInfo) -> bool {
+        let then = SteadyTitle::of(self.label.reveal());
+        let now = SteadyTitle::of(window.title.reveal());
+        let same_count = then.counts == now.counts;
+        self.could_be_window(window)
+            && (same_count || then.counts.is_empty() || now.counts.is_empty())
+    }
+
+    /// Whether the window fits the description apart from a count in its
+    /// title. Enough to make another window doubtful.
+    fn could_be_window(&self, window: &WindowInfo) -> bool {
         let key = self.stable_key.reveal();
-        let title = steady_title(self.label.reveal());
+        let title = SteadyTitle::of(self.label.reveal()).text;
         !key.is_empty()
             && !title.is_empty()
             && window.app_key.reveal() == key
-            && steady_title(window.title.reveal()) == title
+            && SteadyTitle::of(window.title.reveal()).text == title
     }
 
     /// How close a window comes, and how alike the titles are in percent.
@@ -199,6 +224,11 @@ impl OverlaySource {
 /// How alike two titles must be to be listed as similar, in percent.
 const SIMILAR_PERCENT: u32 = 50;
 
+/// How much a source may differ in size, in pixels, for a crop to mean the
+/// same area. The listed size of a window and that of its picture are not
+/// always the same: one can include a border the other leaves out.
+const SIZE_TOLERANCE: u32 = 32;
+
 /// Whether the shown part lies inside the source as it is now.
 pub(crate) fn holds(source: &SourceInfo, crop: Option<Rect>) -> bool {
     let size = source.size();
@@ -210,21 +240,34 @@ pub(crate) fn holds(source: &SourceInfo, crop: Option<Rect>) -> bool {
 /// window stays the same: a count of new messages in front, a mark for
 /// unsaved changes at either end, characters that cannot be seen, and
 /// different spacing.
-fn steady_title(title: &str) -> String {
-    let visible: String = title.chars().filter(|c| !is_invisible(*c)).collect();
-    let mut text = visible.trim();
-    loop {
-        let before = text;
-        text = text.trim_start_matches(UNSAVED_MARKS).trim_start();
-        text = text.trim_end_matches('*').trim_end();
-        if let Some(rest) = without_count(text) {
-            text = rest;
+struct SteadyTitle {
+    text: String,
+    /// The counts that were left out.
+    counts: Vec<String>,
+}
+
+impl SteadyTitle {
+    fn of(title: &str) -> Self {
+        let visible: String = title.chars().filter(|c| !is_invisible(*c)).collect();
+        let mut text = visible.trim();
+        let mut counts = Vec::new();
+        loop {
+            let before = text;
+            text = text.trim_start_matches(UNSAVED_MARKS).trim_start();
+            text = text.trim_end_matches('*').trim_end();
+            if let Some((count, rest)) = split_count(text) {
+                counts.push(count.to_owned());
+                text = rest;
+            }
+            if text == before {
+                break;
+            }
         }
-        if text == before {
-            break;
+        Self {
+            text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+            counts,
         }
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Marks editors put in front of the title of a file with unsaved changes.
@@ -235,15 +278,16 @@ fn is_invisible(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}')
 }
 
-/// "(3) Inbox" without the count. A title that is only a count keeps it.
-fn without_count(title: &str) -> Option<&str> {
-    let (count, rest) = title.strip_prefix('(')?.split_once(')')?;
-    let count = count.strip_suffix('+').unwrap_or(count);
+/// "(3) Inbox" as the count and the rest. A title that is only a count is
+/// not split.
+fn split_count(title: &str) -> Option<(&str, &str)> {
+    let (shown, rest) = title.strip_prefix('(')?.split_once(')')?;
+    let count = shown.strip_suffix('+').unwrap_or(shown);
     // A longer number, such as a year, is part of the name.
     let is_count = (1..=3).contains(&count.len()) && count.chars().all(|c| c.is_ascii_digit());
     // Something like "(1)notes" is a name, not a count before a name.
     let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
-    (is_count && !rest.is_empty()).then_some(rest)
+    (is_count && !rest.is_empty()).then_some((shown, rest))
 }
 
 /// How many of the words of two titles are in both, in percent. The
@@ -356,6 +400,8 @@ mod tests {
             ("Report.pdf", "Report.pdf (2)"),
             ("", ""),
             ("(3)", "(4)"),
+            ("(1) Contract", "(2) Contract"),
+            ("(12) Inbox", "(99+) Inbox"),
             ("(2023) Annual report", "(2024) Annual report"),
             ("(2024) Annual report", "Annual report"),
             ("*", "*"),
@@ -372,7 +418,9 @@ mod tests {
     fn marks_that_come_and_go_do_not_hide_a_window() {
         for (then, now) in [
             ("Inbox - Google Chrome", "(3) Inbox - Google Chrome"),
-            ("(12) Inbox", "(99+) Inbox"),
+            ("(12) Inbox", "Inbox"),
+            ("Inbox", "(99+) Inbox"),
+            ("(12) Inbox", "* (12) Inbox"),
             ("notes.txt - Notepad", "*notes.txt - Notepad"),
             ("main.rs - Code", "● main.rs - Code"),
             ("photo.psd", "photo.psd *"),

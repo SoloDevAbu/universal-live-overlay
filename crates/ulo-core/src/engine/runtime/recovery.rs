@@ -93,18 +93,19 @@ impl Recovery {
     }
 }
 
-/// Whether `crop` still makes sense on a source the user picked. Of a monitor
-/// with a lower resolution the rest of the area will do. A window that is too
-/// small may only be minimized, so it has to hold all of it. An overlay that
-/// is connected without the user always needs all of it ([`holds`]): what is
-/// cut off is not coming back with the old resolution.
-fn keeps_crop(source: &SourceInfo, crop: Option<Rect>) -> bool {
-    let Some(area) = crop.filter(|_| source.target().is_monitor()) else {
-        return holds(source, crop);
-    };
+/// The part of `source`, which the user picked, that stands for `crop` of
+/// the source they had. Of a monitor with a lower resolution the rest of the
+/// area will do. A window that is too small is shown whole, unless it is only
+/// minimized: then its size says nothing, and the part is there again when
+/// the window is opened.
+fn crop_on(source: &SourceInfo, crop: Option<Rect>) -> Option<Rect> {
     let size = source.size();
-    area.clamped_to(Rect::new(0, 0, size.width, size.height))
-        .is_some()
+    match source {
+        SourceInfo::Monitor(_) => {
+            crop.and_then(|area| area.clamped_to(Rect::new(0, 0, size.width, size.height)))
+        }
+        SourceInfo::Window(window) => crop.filter(|_| window.minimized || holds(source, crop)),
+    }
 }
 
 impl<S> Entry<S> {
@@ -150,10 +151,11 @@ impl<B: CaptureBackend> Engine<B> {
                 if let Some(layout) = &layout {
                     let saved = Home {
                         frame: config.frame,
-                        tucked: true,
+                        tucked: config.tucked,
                     };
                     (config.frame, home) = saved.on(layout);
                 }
+                config.tucked = false;
                 self.open_waiting(config, home)
             })
             .collect();
@@ -211,14 +213,27 @@ impl<B: CaptureBackend> Engine<B> {
             return Err(EngineError::NotFound(*missing));
         }
         let sources = self.backend.list_sources().ok();
+        let now = self.desktop().ok();
+        // Until the overlays have followed a change, their places are those
+        // on the monitors before it.
+        let layout = match self.desktop_changed {
+            true => self.seen_desktop.clone().or(now),
+            false => now,
+        };
         let mut configs = Vec::with_capacity(ids.len());
         for id in ids {
             let entry = self.overlays.get(id).ok_or(EngineError::NotFound(*id))?;
             let mut config = entry.config.clone();
             // An overlay moved aside while its monitor is away belongs there.
-            if let Some(home) = entry.recovery.home {
-                config.frame = home.frame;
-            }
+            config.tucked = match entry.recovery.home {
+                Some(home) => {
+                    config.frame = home.frame;
+                    home.tucked
+                }
+                None => layout
+                    .as_ref()
+                    .is_some_and(|layout| !layout.is_reachable(config.frame)),
+            };
             // A lost source keeps the description it had.
             if entry.session.is_some() {
                 let target = config.source.target;
@@ -229,8 +244,16 @@ impl<B: CaptureBackend> Engine<B> {
                     None => self.backend.source_info(target).ok(),
                 };
                 if let Some(now) = &now {
-                    config.source = now.into();
+                    let known = std::mem::replace(&mut config.source, now.into());
+                    // Some windows do not say whose they are while they are
+                    // minimized. It is still the same window.
+                    if config.source.stable_key.reveal().is_empty() {
+                        config.source.stable_key = known.stable_key;
+                        config.source.app_name = known.app_name;
+                    }
                 }
+                // Not the listed size: a minimized window has a small one.
+                config.source.size = self.source_size(entry.session).or(config.source.size);
                 // Without the list nobody knows about a double.
                 config.source.ambiguous = sources
                     .as_ref()
@@ -297,7 +320,7 @@ impl<B: CaptureBackend> Engine<B> {
                         && entry.lost.is_some()
                         && !entry.lifecycle.is_frozen()
                         && entry.config.source == lost
-                        && holds(&source, entry.config.crop)
+                        && lost.keeps_part(&source, entry.config.crop)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -319,9 +342,11 @@ impl<B: CaptureBackend> Engine<B> {
     pub fn recover(&mut self) -> bool {
         let mut changed = false;
         if std::mem::take(&mut self.desktop_changed) {
-            for entry in self.overlays.values_mut() {
-                // What failed on the old desktop may work on the new one.
-                entry.recovery.failures = 0;
+            if self.desktop_failures == 0 {
+                for entry in self.overlays.values_mut() {
+                    // What failed on the old desktop may work on the new one.
+                    entry.recovery.failures = 0;
+                }
             }
             changed = self.follow_desktop();
         }
@@ -437,8 +462,7 @@ impl<B: CaptureBackend> Engine<B> {
     }
 
     /// Connects a lost overlay to `source`, which stands for the source it
-    /// had: the part of it that was shown is shown again. A window too small
-    /// for that part, which only the user can have picked, is shown whole.
+    /// had: the part of it that was shown is shown again, see [`crop_on`].
     fn connect_to(
         &mut self,
         id: OverlayId,
@@ -446,17 +470,14 @@ impl<B: CaptureBackend> Engine<B> {
     ) -> Result<OverlayInfo, EngineError> {
         let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
         let frozen = entry.lifecycle.is_frozen();
-        let mut config = entry.config.clone();
-        let is_monitor = config.source.target.is_monitor();
-        let target = source.target();
-        // Under its new id it is the same source, so the crop stays. It is
-        // not limited to a smaller window: that would be another part than
-        // the one chosen.
-        config.source.target = target;
-        if !keeps_crop(source, config.crop) || is_monitor != target.is_monitor() {
-            config.crop = None;
-        }
-        let config = config.patched(&OverlayPatch::default(), Some(source), Some(source.size()))?;
+        let same_kind = entry.config.source.target.is_monitor() == source.target().is_monitor();
+        let crop = entry.config.crop.filter(|_| same_kind);
+        let mut config =
+            entry
+                .config
+                .patched(&OverlayPatch::default(), Some(source), Some(source.size()))?;
+        // Under its new id it is the same source, so the crop stays.
+        config.crop = crop_on(source, crop);
         self.commit(id, config, frozen, true)
     }
 
@@ -515,6 +536,7 @@ impl<B: CaptureBackend> Engine<B> {
             Ok(_) => return false,
             Err(error) => {
                 tracing::warn!(%error, "could not read the monitors after they changed");
+                self.follow_again(before);
                 return false;
             }
         };
@@ -535,6 +557,7 @@ impl<B: CaptureBackend> Engine<B> {
             })
             .collect();
         let mut moved = false;
+        let mut failed = false;
         for (id, frame, home) in moves {
             let Some(entry) = self.overlays.get_mut(&id) else {
                 continue;
@@ -551,9 +574,27 @@ impl<B: CaptureBackend> Engine<B> {
                 }
                 Err(error) => {
                     tracing::warn!(%error, overlay = id.0, "could not move an overlay with its monitor");
+                    failed = true;
                 }
             }
         }
+        if failed {
+            self.follow_again(before);
+        } else {
+            self.desktop_failures = 0;
+        }
         moved
+    }
+
+    /// Has [`Engine::recover`] follow the changed desktop once more, a few
+    /// times at most. `before` is what the monitors were before the change.
+    fn follow_again(&mut self, before: Option<DesktopLayout>) {
+        self.desktop_failures += 1;
+        if self.desktop_failures <= MAX_FAILURES {
+            self.desktop_changed = true;
+            self.seen_desktop = before;
+        } else {
+            self.desktop_failures = 0;
+        }
     }
 }

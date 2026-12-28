@@ -40,10 +40,13 @@ const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// How often a session that is being watched looks for its source when no
 /// sample arrives. ScreenCaptureKit says nothing when a captured window is
 /// closed: the stream just falls silent, exactly as it does for a window
-/// that stands still. The timer may be late by the leeway, so the system
-/// can fire it together with other work.
+/// that stands still. The timer may be late by half the interval, so the
+/// system can fire it together with other work.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
-const WATCH_LEEWAY: Duration = Duration::from_millis(500);
+/// The same for a window nobody watches at the moment. It is still looked
+/// for: when it is closed and opened again unnoticed, the new window would
+/// later look like a double that was there all along.
+const WATCH_INTERVAL_UNSEEN: Duration = Duration::from_secs(5);
 
 /// Time between frames while no overlay wants any. ScreenCaptureKit cannot
 /// pause a stream without ending it, so it is slowed until it costs next to
@@ -104,10 +107,13 @@ impl View {
 }
 
 /// A slow timer that asks a hub to look for its source. Stops when dropped.
-struct Watch(DispatchRetained<DispatchSource>);
+struct Watch {
+    timer: DispatchRetained<DispatchSource>,
+    interval: Duration,
+}
 
 impl Watch {
-    fn start(hub: Weak<Hub>) -> Self {
+    fn start(hub: Weak<Hub>, interval: Duration) -> Self {
         let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
             DispatchQoS::Utility,
         ));
@@ -131,11 +137,11 @@ impl Watch {
         unsafe { timer.set_event_handler_with_block(RcBlock::as_ptr(&handler)) };
         timer.set_timer(
             DispatchTime::NOW,
-            WATCH_INTERVAL.as_nanos() as u64,
-            WATCH_LEEWAY.as_nanos() as u64,
+            interval.as_nanos() as u64,
+            interval.as_nanos() as u64 / 2,
         );
         timer.activate();
-        Self(timer)
+        Self { timer, interval }
     }
 }
 
@@ -143,7 +149,7 @@ impl Drop for Watch {
     fn drop(&mut self) {
         // Does not wait for a handler that is running, so it is safe to
         // drop from inside the handler too.
-        self.0.cancel();
+        self.timer.cancel();
     }
 }
 
@@ -402,7 +408,7 @@ struct State {
     /// with the next look at the source.
     refused: Arc<AtomicBool>,
     last_source_check: Duration,
-    /// Runs while some overlay wants this session's frames.
+    /// Looks for the source from time to time, see [`Hub::sync_watch`].
     watch: Option<Watch>,
 }
 
@@ -572,19 +578,18 @@ impl Hub {
         }
     }
 
-    /// Starts or stops the watch timer: it runs while the capture is alive,
-    /// has a source that can go away, and some overlay wants its frames. A
-    /// session nobody watches has no timer; it looks for its source the
-    /// moment a demand returns.
+    /// Starts or stops the watch timer: it runs while the capture is alive
+    /// and has a source that can go away. While nobody watches, a display is
+    /// not looked for until the moment a demand returns, and a window rarely.
     fn sync_watch(&self, state: &mut State) {
-        let wanted = !state.closed
-            && self.ended().is_none()
-            && self.source != SourceRef::Synthetic
-            && state.tuning.demand.is_some();
-        if !wanted {
-            state.watch = None;
-        } else if state.watch.is_none() {
-            state.watch = Some(Watch::start(self.me.clone()));
+        let interval = match (self.source, state.tuning.demand) {
+            _ if state.closed || self.ended().is_some() => None,
+            (SourceRef::Synthetic, _) | (SourceRef::Display(_), None) => None,
+            (SourceRef::Window(_), None) => Some(WATCH_INTERVAL_UNSEEN),
+            (_, Some(_)) => Some(WATCH_INTERVAL),
+        };
+        if interval != state.watch.as_ref().map(|watch| watch.interval) {
+            state.watch = interval.map(|interval| Watch::start(self.me.clone(), interval));
         }
     }
 

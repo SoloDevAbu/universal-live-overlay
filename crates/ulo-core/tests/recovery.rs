@@ -386,6 +386,87 @@ fn a_failed_attempt_that_finds_a_dead_capture_is_a_change() {
 }
 
 #[test]
+fn a_part_of_a_source_of_another_size_is_left_to_the_user() {
+    let crop = Rect::new(500, 300, 200, 200);
+    let (mut engine, _fake) = setup();
+    let region = |target| CreateOverlay {
+        crop: Some(crop),
+        ..CreateOverlay::of(target)
+    };
+    let screen = engine.create_overlay(&region(MONITOR)).expect("create");
+    let part = engine.create_overlay(&region(WINDOW)).expect("create");
+    let whole = create(&mut engine, WINDOW);
+    let layout = saved(&mut engine, &[screen.id, part.id, whole.id]);
+
+    // The monitor has twice the resolution now, and the window is larger.
+    let mut sources = with_player_windows([WindowInfo {
+        bounds: Rect::new(0, 0, 1600, 900),
+        ..window(900, "Sample video")
+    }]);
+    sources.monitors[0].bounds = Rect::new(0, 0, 3840, 2160);
+    let (mut engine, _fake, opened) = restore(layout, sources);
+    assert_eq!(opened[0].state, OverlayState::SourceLost);
+    assert_eq!(opened[1].state, OverlayState::SourceLost);
+    assert_eq!(
+        opened[2].state,
+        OverlayState::Live,
+        "all of it is all of it"
+    );
+    let back = engine
+        .reconnect_overlay_to(opened[0].id, MONITOR)
+        .expect("the user says so");
+    assert_eq!(back.config.crop, Some(crop));
+}
+
+#[test]
+fn picking_a_minimized_window_does_not_uncover_the_rest_of_it() {
+    let (mut engine, fake) = setup();
+    let crop = Rect::new(100, 100, 400, 300);
+    let overlay = engine
+        .create_overlay(&CreateOverlay {
+            crop: Some(crop),
+            ..CreateOverlay::of(WINDOW)
+        })
+        .expect("create");
+    let minimized = WindowInfo {
+        minimized: true,
+        bounds: Rect::new(-32000, -32000, 160, 28),
+        ..window(101, "Sample video")
+    };
+    fake.set_sources(with_player_windows([minimized]));
+    end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
+    assert!(!engine.recover());
+    let back = engine
+        .reconnect_overlay_to(overlay.id, WINDOW)
+        .expect("choose");
+    assert_eq!(back.config.crop, Some(crop));
+}
+
+#[test]
+fn a_window_that_hides_whose_it_is_keeps_its_description() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    // Like a store app that is minimized.
+    fake.set_sources(with_player_windows([WindowInfo {
+        app_key: "".into(),
+        app_name: "".into(),
+        minimized: true,
+        bounds: Rect::new(-32000, -32000, 160, 28),
+        ..window(101, "Sample video")
+    }]));
+    let layout = saved(&mut engine, &[overlay.id]);
+    assert_eq!(
+        layout[0].source.stable_key,
+        overlay.config.source.stable_key
+    );
+    assert_eq!(layout[0].source.app_name, overlay.config.source.app_name);
+    assert_eq!(layout[0].source.size, Some(Size::new(1280, 720)));
+
+    let (_engine, _fake, opened) = restore(layout, sample_sources());
+    assert_eq!(opened[0].state, OverlayState::Live);
+}
+
+#[test]
 fn a_monitor_comes_back_under_another_id() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, OTHER_MONITOR);
@@ -983,6 +1064,50 @@ fn an_overlay_the_user_tucked_away_stays_there() {
         // Asked to bring everything on screen, the engine does.
         assert!(engine.bring_on_screen().expect("bring"));
         assert_ne!(info(&engine, opened.id).config.frame, place);
+    }
+}
+
+#[test]
+fn a_place_that_was_fine_when_it_was_saved_opens_within_reach() {
+    let (mut engine, _fake, overlay) = on_the_right();
+    engine.handle_event(BackendEvent::SurfaceMoved {
+        overlay: overlay.id,
+        frame: Rect::new(1250, 100, 400, 300),
+    });
+    let configs = saved(&mut engine, &[overlay.id]);
+
+    let (mut engine, fake) = setup();
+    fake.set_desktop_layout(desktop(&[(1, Rect::new(0, 0, 1280, 720))]));
+    let opened = engine.restore_overlays(configs).remove(0).expect("restore");
+    assert_eq!(opened.config.frame, Rect::new(880, 100, 400, 300));
+}
+
+#[test]
+fn an_overlay_that_could_not_be_moved_is_moved_later() {
+    let (mut engine, fake, overlay) = on_the_right();
+    let busy = || BackendError::Failed("busy".into());
+    fake.set_desktop_layout(desktop(&[(1, LEFT)]));
+    engine.handle_event(BackendEvent::DesktopChanged);
+    fake.fail_next(FakeCall::Apply, busy());
+    assert!(!engine.recover());
+    assert_eq!(info(&engine, overlay.id).config.frame, overlay.config.frame);
+    assert!(engine.recovery_wanted().is_some());
+    assert!(engine.recover());
+    assert_eq!(
+        info(&engine, overlay.id).config.frame,
+        Rect::new(1520, 200, 400, 300)
+    );
+    assert_eq!(engine.recovery_wanted(), None);
+
+    // A window that never moves is not asked forever.
+    engine.handle_event(BackendEvent::DesktopChanged);
+    fake.set_desktop_layout(desktop(&[(1, LEFT), (2, RIGHT)]));
+    let mut tries = 0;
+    while engine.recovery_wanted().is_some() {
+        fake.fail_next(FakeCall::Apply, busy());
+        engine.recover();
+        tries += 1;
+        assert!(tries < 10, "it goes on and on");
     }
 }
 

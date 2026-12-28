@@ -253,7 +253,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 fn describe_window(hwnd: HWND) -> WindowInfo {
     // SAFETY: plain queries about a window handle.
     let minimized = unsafe { IsIconic(hwnd) }.as_bool();
-    let path = process_path(app_window(hwnd));
+    let path = app_window(hwnd).and_then(process_path);
     let app_name = path
         .as_deref()
         .and_then(|path| Path::new(path).file_stem())
@@ -311,16 +311,17 @@ fn window_class(hwnd: HWND) -> String {
 
 /// The window that belongs to the application itself. The frame of a store
 /// app is a window of the system's `ApplicationFrameHost`, the same for all
-/// of them; the app is the core window inside it.
-fn app_window(hwnd: HWND) -> HWND {
+/// of them; the app is the core window inside it. `None` while the frame has
+/// none, as when it is minimized: the frame does not say whose it is, and its
+/// own process would make every store app look like the same application.
+fn app_window(hwnd: HWND) -> Option<HWND> {
     if window_class(hwnd) != STORE_APP_FRAME_CLASS {
-        return hwnd;
+        return Some(hwnd);
     }
     // SAFETY: plain query; the class name is a static string.
     unsafe { FindWindowExW(Some(hwnd), None, w!("Windows.UI.Core.CoreWindow"), None) }
         .ok()
         .filter(|core| !core.0.is_null())
-        .unwrap_or(hwnd)
 }
 
 /// Full path of the executable that owns the window. `None` when the
