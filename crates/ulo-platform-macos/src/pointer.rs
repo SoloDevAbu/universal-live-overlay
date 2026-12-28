@@ -678,8 +678,17 @@ impl OverlayView {
     }
 
     fn moved(&self, hands: &mut Hands, at: Point, keys: DragKeys) {
-        hands.hover = true;
         if hands.pressed.is_some() {
+            hands.hover = true;
+            return;
+        }
+        // The system goes on telling of a pointer whose button went down here,
+        // wherever it is, also when the press was ended for the user.
+        hands.hover = hands.dragging.is_some() || hands.placed.contains(at);
+        if !hands.hover {
+            hands.hot = None;
+            pointer_left(hands);
+            self.show_controls(hands);
             return;
         }
         if hands.dragging.is_none() {
