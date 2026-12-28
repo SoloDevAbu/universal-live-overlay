@@ -25,6 +25,12 @@ crop?: Rect | null, frame?: Rect, opacityPercent?: number, clickThrough?: boolea
  */
 frozen?: boolean, 
 /**
+ * Passes what the pointer does on the picture on to the source, or
+ * stops that. Turning it on turns click-through off and the other way
+ * round. Lasts until the overlay loses its source or gets another one.
+ */
+interactive?: boolean, 
+/**
  * The whole style: a patch replaces all of it.
  */
 style?: OverlayStyle, 

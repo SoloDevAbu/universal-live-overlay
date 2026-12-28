@@ -27,6 +27,7 @@ pub type Notifier = Box<dyn Fn(&[OverlayInfo]) + Send + Sync>;
 pub trait OverlayService: Send + Sync {
     fn status(&self) -> CaptureStatus;
     fn request_permission(&self) -> PermissionState;
+    fn request_input_permission(&self) -> PermissionState;
     fn sources(&self) -> Result<SourceList, CommandError>;
     fn overlays(&self) -> Vec<OverlayInfo>;
     fn create(&self, request: &CreateOverlay) -> Result<OverlayInfo, CommandError>;
@@ -41,8 +42,8 @@ pub trait OverlayService: Send + Sync {
     /// Moves every overlay that is on no monitor any more back onto one.
     /// Returns whether any had to be moved.
     fn bring_on_screen(&self) -> Result<bool, CommandError>;
-    /// Emergency recovery: turns click-through off for every overlay and
-    /// hides it, in one step that nothing else can interleave with. An
+    /// Emergency recovery: turns click-through and interactive mode off for
+    /// every overlay and hides it, in one step that nothing else can interleave with. An
     /// overlay that cannot be brought into that state is closed, so that
     /// afterwards no overlay is visible or lets the mouse through, whatever
     /// went wrong. Returns the overlays that were visible before.
@@ -143,12 +144,15 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
     }
 }
 
-/// Makes one overlay invisible and solid to the mouse, or closes it.
+/// Makes one overlay invisible, solid to the mouse and cut off from its
+/// source's input, or closes it.
 fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
     let is_safe = |engine: &Engine<B>| {
         engine
             .overlay(id)
-            .map(|overlay| !overlay.config.visible && !overlay.config.click_through)
+            .map(|overlay| {
+                !overlay.config.visible && !overlay.config.click_through && !overlay.interactive
+            })
             .unwrap_or(true)
     };
     if is_safe(engine) {
@@ -156,6 +160,7 @@ fn make_safe<B: CaptureBackend>(engine: &mut Engine<B>, id: OverlayId) {
     }
     let solid = OverlayPatch {
         click_through: Some(false),
+        interactive: Some(false),
         ..Default::default()
     };
     let hidden = OverlayPatch {
@@ -190,11 +195,16 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         CaptureStatus {
             capabilities: engine.capabilities(),
             permission: engine.permission(),
+            input_permission: engine.input_permission(),
         }
     }
 
     fn request_permission(&self) -> PermissionState {
         self.engine().request_permission()
+    }
+
+    fn request_input_permission(&self) -> PermissionState {
+        self.engine().request_input_permission()
     }
 
     fn sources(&self) -> Result<SourceList, CommandError> {
@@ -290,6 +300,10 @@ fn engine_error(error: EngineError) -> CommandError {
         EngineError::Backend(BackendError::PermissionDenied) => CommandError::new(
             ErrorCode::PermissionDenied,
             "The app is not allowed to capture the screen.",
+        ),
+        EngineError::Backend(BackendError::InputPermissionDenied) => CommandError::new(
+            ErrorCode::InputPermissionDenied,
+            "The app is not allowed to send clicks to other applications.",
         ),
         EngineError::Backend(BackendError::SourceNotFound) => CommandError::new(
             ErrorCode::SourceUnavailable,

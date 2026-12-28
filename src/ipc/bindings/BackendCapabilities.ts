@@ -20,4 +20,14 @@ canExcludeFromCapture: boolean,
 /**
  * Whether the user has to grant a permission before capture works.
  */
-needsPermission: boolean, };
+needsPermission: boolean, 
+/**
+ * Whether what the pointer does on an overlay can be passed on to its
+ * source (interactive mode).
+ */
+canForwardInput: boolean, 
+/**
+ * Whether the user has to grant a permission before that works. It is
+ * another one than the permission to capture.
+ */
+inputNeedsPermission: boolean, };

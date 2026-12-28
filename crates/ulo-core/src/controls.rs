@@ -17,12 +17,16 @@ pub enum OverlayControl {
     /// that back, because the pointer can no longer reach one: the app, the
     /// tray and the emergency shortcut do.
     EnableClickThrough,
+    /// Ends interactive mode: the overlay takes the pointer itself again.
+    /// Takes the place of [`OverlayControl::EnableClickThrough`] while the
+    /// overlay is interactive.
+    LeaveInteractive,
     /// Closes the overlay.
     Close,
 }
 
 impl OverlayControl {
-    /// The controls from left to right.
+    /// The controls from left to right on an overlay that is not interactive.
     pub const ALL: [Self; 3] = [Self::ToggleFrozen, Self::EnableClickThrough, Self::Close];
 }
 
@@ -80,6 +84,25 @@ impl ControlLayout {
         })
     }
 
+    /// The layout with the controls of an interactive overlay, or of one
+    /// that is not. Every place stays the same.
+    #[must_use]
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        for (control, _) in &mut self.buttons {
+            if matches!(
+                control,
+                OverlayControl::EnableClickThrough | OverlayControl::LeaveInteractive
+            ) {
+                *control = if interactive {
+                    OverlayControl::LeaveInteractive
+                } else {
+                    OverlayControl::EnableClickThrough
+                };
+            }
+        }
+        self
+    }
+
     /// The control under a point of the overlay, if any.
     pub fn control_at(&self, point: Point) -> Option<OverlayControl> {
         self.buttons
@@ -135,6 +158,32 @@ fn stroke(x: f32, y: f32, a: (f32, f32), b: (f32, f32), width: f32) -> f32 {
     (px * px + py * py).sqrt() - width / 2.0
 }
 
+/// Distance to a filled arrow like the system's mouse pointer.
+fn pointer_arrow(x: f32, y: f32) -> f32 {
+    const OUTLINE: [(f32, f32); 7] = [
+        (-0.14, -0.24),
+        (-0.14, 0.17),
+        (-0.045, 0.085),
+        (0.015, 0.225),
+        (0.085, 0.195),
+        (0.025, 0.055),
+        (0.15, 0.045),
+    ];
+    let mut distance = f32::MAX;
+    let mut inside = false;
+    let mut from = OUTLINE[OUTLINE.len() - 1];
+    for to in OUTLINE {
+        distance = distance.min(stroke(x, y, from, to, 0.0));
+        if (from.1 > y) != (to.1 > y)
+            && x < (to.0 - from.0) * (y - from.1) / (to.1 - from.1) + from.0
+        {
+            inside = !inside;
+        }
+        from = to;
+    }
+    if inside { -distance } else { distance }
+}
+
 /// The symbol of a control, as a distance. `x` and `y` are from the middle
 /// of the control, in units of its side (so from -0.5 to 0.5).
 fn symbol(control: OverlayControl, frozen: bool, x: f32, y: f32) -> f32 {
@@ -157,6 +206,9 @@ fn symbol(control: OverlayControl, frozen: bool, x: f32, y: f32) -> f32 {
             let ring = (from_middle - 0.19).abs() - 0.035;
             ring.min(from_middle - 0.06)
         }
+        // The arrow of the mouse pointer: it reaches the source now, and a
+        // press here ends that.
+        OverlayControl::LeaveInteractive => pointer_arrow(x, y),
         OverlayControl::Close => {
             let down = stroke(x, y, (-0.17, -0.17), (0.17, 0.17), 0.075);
             let up = stroke(x, y, (-0.17, 0.17), (0.17, -0.17), 0.075);
@@ -231,6 +283,21 @@ mod tests {
 
     fn point(x: i32, y: i32) -> Point {
         Point { x, y }
+    }
+
+    #[test]
+    fn an_interactive_overlay_has_the_way_out_where_click_through_was() {
+        let plain = ControlLayout::for_surface(Size::new(480, 270), 100).expect("layout");
+        let interactive = plain.with_interactive(true);
+        assert_eq!(interactive.bar, plain.bar);
+        assert_eq!(interactive.buttons[0], plain.buttons[0]);
+        assert_eq!(
+            interactive.buttons[1],
+            (OverlayControl::LeaveInteractive, plain.buttons[1].1)
+        );
+        assert_eq!(interactive.buttons[2], plain.buttons[2]);
+        assert_eq!(interactive.with_interactive(false), plain);
+        assert_ne!(paint(&interactive, false, None), paint(&plain, false, None));
     }
 
     #[test]

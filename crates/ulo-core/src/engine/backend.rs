@@ -12,6 +12,7 @@ use ts_rs::TS;
 use crate::controls::OverlayControl;
 use crate::engine::overlay::{OverlayId, OverlayStyle};
 use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
+use crate::forward::InputRefusal;
 use crate::geometry::{Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::view::ViewSpec;
@@ -93,6 +94,14 @@ pub struct SurfaceSpec {
     pub snap: bool,
     /// Show the floating controls while the pointer is on the overlay.
     pub show_controls: bool,
+    /// What the pointer does on the picture goes to the source, see
+    /// [`crate::forward`]. Never `true` together with `click_through`. An
+    /// overlay that is hidden, frozen or not connected to a session
+    /// forwards nothing.
+    pub interactive: bool,
+    /// The source did not take the last input. The pointer over the picture
+    /// says so.
+    pub input_refused: bool,
 }
 
 /// What the running system can do. The interface uses it to hide or explain
@@ -109,6 +118,12 @@ pub struct BackendCapabilities {
     pub can_exclude_from_capture: bool,
     /// Whether the user has to grant a permission before capture works.
     pub needs_permission: bool,
+    /// Whether what the pointer does on an overlay can be passed on to its
+    /// source (interactive mode).
+    pub can_forward_input: bool,
+    /// Whether the user has to grant a permission before that works. It is
+    /// another one than the permission to capture.
+    pub input_needs_permission: bool,
 }
 
 impl BackendCapabilities {
@@ -118,10 +133,13 @@ impl BackendCapabilities {
         can_hide_cursor: false,
         can_exclude_from_capture: false,
         needs_permission: false,
+        can_forward_input: false,
+        input_needs_permission: false,
     };
 }
 
-/// Whether the app may capture the screen.
+/// Whether the user has given the app a permission: to capture the screen, or
+/// to send input to other applications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +190,13 @@ pub enum BackendEvent {
         overlay: OverlayId,
         control: OverlayControl,
     },
+    /// What became of a press or a scroll the user made on an interactive
+    /// overlay: the source took it, or why it did not. Sent when that
+    /// changes, not for every input.
+    InputOutcome {
+        overlay: OverlayId,
+        refused: Option<InputRefusal>,
+    },
 }
 
 /// Where a backend sends its [`BackendEvent`]s. Cheap to clone and usable
@@ -209,6 +234,8 @@ pub enum BackendError {
     Unsupported,
     #[error("the permission to capture the screen has not been granted")]
     PermissionDenied,
+    #[error("the permission to send input to other applications has not been granted")]
+    InputPermissionDenied,
     #[error("the capture source does not exist")]
     SourceNotFound,
     /// The source exists but the system will not capture it: a protected
@@ -241,6 +268,19 @@ pub trait CaptureBackend: Send {
     /// Asks the user for the permission, once, and returns the state
     /// afterwards. On macOS a new grant only counts after a restart.
     fn request_permission(&mut self) -> PermissionState;
+
+    /// Whether the app may send input to other applications. Never shows a
+    /// prompt. `Granted` where [`BackendCapabilities::input_needs_permission`]
+    /// is `false`.
+    fn input_permission(&self) -> PermissionState {
+        PermissionState::Granted
+    }
+
+    /// Asks the user for that permission and returns the state afterwards.
+    /// Called only when the user has asked for interactive mode.
+    fn request_input_permission(&mut self) -> PermissionState {
+        self.input_permission()
+    }
 
     /// Where the monitors are in desktop pixels and which part of each the
     /// system leaves free (no taskbar, menu bar or Dock), for putting

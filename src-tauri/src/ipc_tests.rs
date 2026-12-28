@@ -131,10 +131,14 @@ fn capture_status_has_the_shape_the_frontend_expects() {
                 "canHideCursor": true,
                 "canExcludeFromCapture": true,
                 "needsPermission": false,
+                "canForwardInput": true,
+                "inputNeedsPermission": false,
             },
             "permission": "granted",
+            "inputPermission": "granted",
         })
     );
+    assert_eq!(app.ok("input_request_permission", json!({})), "granted");
     assert_eq!(app.ok("capture_request_permission", json!({})), "granted");
     assert_eq!(app.ok("overlay_list", json!({})), json!([]));
 }
@@ -221,6 +225,34 @@ fn privacy_mode_hides_sensitive_overlays_and_says_so() {
         )
         .expect_err("zoom out of range");
     assert_eq!(error["code"], "invalidInput");
+}
+
+/// Interactive mode over the wire: off for a new overlay, on when asked, and
+/// taken back by emergency recovery.
+#[test]
+fn interactive_mode_is_switched_through_ipc() {
+    let app = TestApp::start("interactive");
+    let request = json!({ "request": { "target": { "kind": "window", "id": 101 } } });
+    let created = app.ok("overlay_create", request);
+    let id = created["id"].clone();
+    assert_eq!(created["interactive"], false);
+    assert_eq!(created["inputRefused"], json!(null));
+    app.next_announcement();
+
+    let on = json!({ "id": id, "patch": { "interactive": true } });
+    assert_eq!(app.ok("overlay_update", on)["interactive"], true);
+    assert_eq!(app.next_announcement()[0]["interactive"], true);
+    app.ok("overlays_emergency_recover", json!({}));
+    let safe = app.next_announcement();
+    assert_eq!(safe[0]["interactive"], false);
+    assert_eq!(safe[0]["config"]["visible"], false);
+
+    // It is not something a new overlay can be asked to start with.
+    let request = json!({ "request": {
+        "target": { "kind": "window", "id": 101 },
+        "interactive": true,
+    } });
+    assert!(app.invoke("overlay_create", request).is_err());
 }
 
 /// A system without capture, which until Phases 4W and 4M is also what

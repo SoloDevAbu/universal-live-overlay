@@ -7,6 +7,7 @@ use ts_rs::TS;
 use crate::engine::backend::{SessionEndReason, SessionKey, SurfaceSpec};
 use crate::engine::lifecycle::OverlayState;
 use crate::engine::source::{CaptureTarget, MonitorInfo, SensitiveText, SourceInfo};
+use crate::forward::InputRefusal;
 use crate::geometry::{Point, Rect, Size};
 use crate::refresh::RefreshRate;
 use crate::settings::{DEFAULT_OPACITY_PERCENT, Settings};
@@ -126,6 +127,12 @@ pub enum ConfigError {
     ZoomOutOfRange,
     #[error("The view cannot be moved that far.")]
     PanOutOfRange,
+    #[error("An overlay cannot let clicks through and pass them on to its source.")]
+    InteractiveAndClickThrough,
+    #[error("Interactive mode is not available on this system.")]
+    InteractiveUnsupported,
+    #[error("An overlay without a source cannot be interactive.")]
+    InteractiveWithoutSource,
 }
 
 /// What an overlay shows, described well enough to find it again later.
@@ -191,7 +198,10 @@ impl From<&SourceInfo> for OverlaySource {
 /// - it holds configuration and a source description only, never frames;
 /// - a new option is a new field with `#[serde(default)]`, never a migration;
 /// - whether an overlay is frozen is not part of it, because the frozen
-///   picture itself is not kept.
+///   picture itself is not kept;
+/// - neither is whether it is interactive, because the user turns that on
+///   for a source they see: an overlay that comes back never sends clicks
+///   to a window on its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -258,7 +268,7 @@ impl OverlayConfig {
     }
 
     /// What the backend is told to show. `privacy_mode` is whether the app's
-    /// privacy mode is on.
+    /// privacy mode is on. Not interactive; the engine adds that.
     pub fn surface_spec(&self, frozen: bool, privacy_mode: bool) -> SurfaceSpec {
         SurfaceSpec {
             frame: self.frame,
@@ -275,6 +285,8 @@ impl OverlayConfig {
             aspect_locked: self.aspect_locked,
             snap: self.snap,
             show_controls: self.show_controls,
+            interactive: false,
+            input_refused: false,
         }
     }
 
@@ -619,6 +631,11 @@ pub struct OverlayPatch {
     /// Freezes the overlay on its current frame, or lets it run again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<bool>,
+    /// Passes what the pointer does on the picture on to the source, or
+    /// stops that. Turning it on turns click-through off and the other way
+    /// round. Lasts until the overlay loses its source or gets another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<bool>,
     /// The whole style: a patch replaces all of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<OverlayStyle>,
@@ -655,6 +672,11 @@ pub struct OverlayInfo {
     /// Whether the user froze the overlay. Kept apart from `state` because a
     /// frozen overlay can also be hidden or have lost its source.
     pub frozen: bool,
+    /// Whether clicks and scrolling on the overlay go to its source.
+    pub interactive: bool,
+    /// Why the source did not take the last click or scroll. Missing when
+    /// it did, or when the overlay is not interactive.
+    pub input_refused: Option<InputRefusal>,
     /// Size of the source in pixels. Missing while the source is lost.
     pub source_size: Option<Size>,
     /// Why the source was lost. Present exactly when `state` is `sourceLost`.
