@@ -116,17 +116,17 @@ impl OverlaySource {
             return true;
         };
         let about = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE;
+        let most = |rest: u32, all: u32| u64::from(rest) * 4 >= u64::from(all) * 3;
         let now = found.size();
         let same_size = self
             .size
             .is_some_and(|then| about(then.width, now.width) && about(then.height, now.height));
-        // A little of it may be cut off by the difference in size.
+        // A little of it may be cut off by the difference in size, but not
+        // most of a small one.
         same_size
             && crop
                 .clamped_to(Rect::new(0, 0, now.width, now.height))
-                .is_some_and(|rest| {
-                    about(rest.width, crop.width) && about(rest.height, crop.height)
-                })
+                .is_some_and(|rest| most(rest.width, crop.width) && most(rest.height, crop.height))
     }
 
     /// Whether another source in the list fits this description as well as
@@ -519,6 +519,7 @@ mod tests {
         // The window can come back a little smaller.
         assert_eq!(fits(Rect::new(1000, 0, 201, 100)), Some(9));
         assert_eq!(fits(Rect::new(1000, 0, 300, 100)), None);
+        assert_eq!(fits(Rect::new(1190, 0, 24, 24)), None);
         assert_eq!(fits(Rect::new(5000, 0, 10, 10)), None);
     }
 

@@ -25,13 +25,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
     HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
     IDC_SIZEWE, IsWindowVisible, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PBT_APMRESUMEAUTOMATIC,
-    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    RegisterClassExW, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST,
-    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -495,6 +495,11 @@ extern "system" fn window_proc(
         // an overlay has on another monitor (`ulo_core::interact`).
         WM_DPICHANGED => LRESULT(0),
         WM_DISPLAYCHANGE => {
+            DESKTOP_CHANGED.set(true);
+            LRESULT(0)
+        }
+        // The taskbar moved, or another program took an edge of the screen.
+        WM_SETTINGCHANGE if wparam.0 as u32 == SPI_SETWORKAREA.0 => {
             DESKTOP_CHANGED.set(true);
             LRESULT(0)
         }

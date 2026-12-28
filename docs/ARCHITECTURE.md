@@ -650,7 +650,8 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   user had put over the taskbar or mostly off an edge stays there as long as some of it can be
   seen (`Home::tucked`, saved as `OverlayConfig::tucked`); only "bring everything on screen"
   moves it. When a window refuses to be moved, the engine tries again with the next look.
-  Windows sends `WM_DISPLAYCHANGE` and `WM_POWERBROADCAST` to every overlay window; macOS has
+  Windows sends `WM_DISPLAYCHANGE`, `WM_SETTINGCHANGE` (the taskbar moved) and
+  `WM_POWERBROADCAST` to every overlay window, so nothing while there is none; macOS has
   notifications for both (`watch.rs`).
 - **Free and Pro.** The commands that save, change or open a layout ask
   `Licensing::require(Feature::SavedLayouts)`, the start asks `Feature::LayoutRestore`. The

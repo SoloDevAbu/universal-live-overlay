@@ -94,19 +94,23 @@ impl Recovery {
     }
 }
 
-/// The part of `source`, which the user picked, that stands for `crop` of
-/// the source they had. Of a monitor with a lower resolution the rest of the
-/// area will do, and so it will of a window that is hardly smaller than
-/// before. A window that is too small is shown whole, unless it is only
-/// minimized: then its size says nothing, and the part is there again when
-/// the window is opened.
+/// The part of `source` that stands for `crop` of the source `lost`. It
+/// stays as the user chose it where only a little of it is missing: the
+/// backends limit it to the picture, and the source may well be as large as
+/// before the next time. Of a monitor with a lower resolution the rest of
+/// the area will do. A window that is too small is shown whole, unless it is
+/// only minimized: then its size says nothing, and the part is there again
+/// when the window is opened.
 fn crop_on(source: &SourceInfo, lost: &OverlaySource, crop: Option<Rect>) -> Option<Rect> {
-    let size = source.size();
-    let limited = crop?.clamped_to(Rect::new(0, 0, size.width, size.height));
+    if holds(source, crop) || lost.keeps_part(source, crop) {
+        return crop;
+    }
     match source {
-        SourceInfo::Window(window) if window.minimized || holds(source, crop) => crop,
-        SourceInfo::Window(_) if !lost.keeps_part(source, crop) => None,
-        _ => limited,
+        SourceInfo::Monitor(_) => {
+            let size = source.size();
+            crop?.clamped_to(Rect::new(0, 0, size.width, size.height))
+        }
+        SourceInfo::Window(window) => crop.filter(|_| window.minimized),
     }
 }
 
@@ -276,7 +280,9 @@ impl<B: CaptureBackend> Engine<B> {
                     let known = std::mem::replace(&mut config.source, now.into());
                     // Some windows do not say whose they are while they are
                     // minimized. It is still the same window. A monitor that
-                    // has lost its key has a twin, and must not keep it.
+                    // has lost its key has a twin, or for a moment could not
+                    // be asked. Without the key the user is asked when the
+                    // layout is opened, with it the twin could be shown.
                     if !target.is_monitor() && config.source.stable_key.reveal().is_empty() {
                         config.source.stable_key = known.stable_key;
                         config.source.app_name = known.app_name;
@@ -370,6 +376,7 @@ impl<B: CaptureBackend> Engine<B> {
     /// Left alone are overlays the user froze, whose last picture would be
     /// lost, and overlays whose capture the system ended on purpose.
     pub fn recover(&mut self) -> bool {
+        let before = self.count_found_and_looking();
         let mut changed = false;
         if std::mem::take(&mut self.desktop_changed) {
             if self.desktop_failures == 0 {
@@ -380,7 +387,12 @@ impl<B: CaptureBackend> Engine<B> {
             }
             changed = self.follow_desktop();
         }
-        self.find_lost_sources() || changed
+        changed |= self.find_lost_sources();
+        // Without any overlay found, it can also have been the last attempt
+        // for one, or the first after a change. And a failed attempt can
+        // find that a running capture has died, which takes the source from
+        // other overlays.
+        changed || self.count_found_and_looking() != before
     }
 
     /// `Some` while [`Engine::recover`] has something to do. The number
@@ -413,12 +425,12 @@ impl<B: CaptureBackend> Engine<B> {
             }
         };
         let mut changed = false;
-        let before = self.count_found_and_looking();
         // What failed for one overlay would fail, and start a capture, for
         // every other one of the same source.
         let mut failed: BTreeMap<CaptureTarget, bool> = BTreeMap::new();
         for id in lost {
             let Some(found) = self.find_source(id, &sources) else {
+                self.notice_closing(id);
                 continue;
             };
             let target = found.target();
@@ -444,9 +456,30 @@ impl<B: CaptureBackend> Engine<B> {
                 entry.recovery.failures += 1;
             }
         }
-        // A failed attempt can find that a running capture has died, which
-        // takes the source from other overlays. It can also be the last one.
-        changed || self.count_found_and_looking() != before
+        changed
+    }
+
+    /// Gives up on an overlay whose capture had failed when its source has
+    /// been closed since and could be mistaken for another one: it was only
+    /// to be found under its old id.
+    fn notice_closing(&mut self, id: OverlayId) {
+        let Some(entry) = self.overlays.get_mut(&id) else {
+            return;
+        };
+        let source = &entry.config.source;
+        if source.ambiguous && entry.lost != Some(SessionEndReason::NotRestored) {
+            let gone = match self.backend.source_info(source.target) {
+                Ok(now) => {
+                    // Some minimized windows do not say whose they are.
+                    let key = OverlaySource::from(&now).stable_key;
+                    !key.reveal().is_empty() && key != source.stable_key
+                }
+                Err(error) => error == BackendError::SourceNotFound,
+            };
+            if gone {
+                entry.lost = Some(SessionEndReason::SourceClosed);
+            }
+        }
     }
 
     /// How many overlays have a source, and how many are looking for one.
@@ -481,7 +514,8 @@ impl<B: CaptureBackend> Engine<B> {
             let same = !source.stable_key.reveal().is_empty()
                 && now.stable_key == source.stable_key
                 && (!entry.config.sensitive || now.label == source.label)
-                && holds(&found, entry.config.crop);
+                && (holds(&found, entry.config.crop)
+                    || source.keeps_part(&found, entry.config.crop));
             if same {
                 return Some(found);
             }

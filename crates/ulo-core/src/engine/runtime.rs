@@ -101,7 +101,7 @@ pub struct Engine<B: CaptureBackend> {
     /// How often following that change has failed.
     desktop_failures: u8,
     /// The monitors as they were when the overlays last followed a change,
-    /// or at first: tells whether an overlay was put where it can hardly be
+    /// or when the first of them was opened: tells whether an overlay was put where it can hardly be
     /// reached on purpose.
     seen_desktop: Option<DesktopLayout>,
     /// Counts the reasons to look for lost sources, see
@@ -266,6 +266,9 @@ impl<B: CaptureBackend> Engine<B> {
 
         // An id is spent even when creation fails, so the backend never sees
         // two surfaces with the same id.
+        if let Some(layout) = self.backend.desktop_layout() {
+            self.note_desktop(&layout);
+        }
         self.created += 1;
         let id = OverlayId(self.created);
         // The window exists before its capture starts: macOS can only leave
@@ -303,12 +306,6 @@ impl<B: CaptureBackend> Engine<B> {
             self.retune(session);
         }
         self.fit_crop_to_source(id);
-        if self.seen_desktop.is_none() && !self.desktop_changed {
-            self.seen_desktop = self
-                .backend
-                .desktop_layout()
-                .filter(|layout| !layout.displays().is_empty());
-        }
         self.overlay(id)
     }
 
@@ -671,14 +668,22 @@ impl<B: CaptureBackend> Engine<B> {
         Ok(moved)
     }
 
+    /// Notes the monitors that the overlays are placed on. While there are
+    /// overlays, that only changes when they follow: a change is reported
+    /// some time after it can be seen here. Without any, a backend may not
+    /// report it at all.
+    fn note_desktop(&mut self, layout: &DesktopLayout) {
+        let first = self.overlays.is_empty();
+        let unknown = self.seen_desktop.is_none() && !self.desktop_changed;
+        if (first || unknown) && !layout.displays().is_empty() {
+            self.seen_desktop = Some(layout.clone());
+        }
+    }
+
     /// Where the monitors are now.
     fn desktop(&mut self) -> Result<DesktopLayout, BackendError> {
         let layout = self.read_desktop()?;
-        // Once known it only changes when the overlays follow: a change is
-        // reported some time after it can be seen here.
-        if self.seen_desktop.is_none() && !self.desktop_changed && !layout.displays().is_empty() {
-            self.seen_desktop = Some(layout.clone());
-        }
+        self.note_desktop(&layout);
         Ok(layout)
     }
 

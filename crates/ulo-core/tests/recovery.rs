@@ -231,7 +231,15 @@ fn a_window_that_closes_after_its_capture_died_is_not_mistaken_for_its_double() 
     end(&mut engine, &fake, WINDOW, SessionEndReason::Failed);
     fake.set_sources(with_player_windows([double]));
 
-    assert!(!engine.recover());
+    assert!(info(&engine, overlay.id).looks_for_source);
+    assert!(
+        engine.recover(),
+        "it is given up, and the screens show that"
+    );
+    let lost = info(&engine, overlay.id);
+    assert_eq!(lost.lost_reason, Some(SessionEndReason::SourceClosed));
+    assert!(!lost.looks_for_source);
+    assert_eq!(engine.recovery_wanted(), None);
     assert_eq!(engine.reconnect_overlay(overlay.id), Err(NOT_FOUND));
 }
 
@@ -445,8 +453,20 @@ fn a_part_at_the_edge_of_a_window_survives_a_few_pixels() {
         }
         assert_eq!(
             info(&engine, overlay.id).config.crop,
-            Some(Rect::new(1000, 600, 278, 119))
+            Some(Rect::new(1000, 600, 280, 120)),
+            "the window may be as large as before the next time"
         );
+        // Its title changes, its capture dies, and it is still the same.
+        let mut renamed = slightly_smaller(900);
+        renamed.title = "Another video".into();
+        fake.set_sources(with_player_windows([renamed]));
+        end(
+            &mut engine,
+            &fake,
+            CaptureTarget::window(900),
+            SessionEndReason::Failed,
+        );
+        assert!(engine.recover());
     }
 }
 
@@ -638,7 +658,8 @@ fn a_capture_that_keeps_failing_is_not_restarted_forever() {
     // A changed desktop is worth another try.
     engine.handle_event(BackendEvent::DesktopChanged);
     assert!(engine.recovery_wanted().is_some());
-    engine.recover();
+    assert!(engine.recover(), "it is looked for again");
+    assert!(info(&engine, overlay.id).looks_for_source);
     assert!(engine.recovery_wanted().is_some());
     assert_eq!(info(&engine, overlay.id).state, OverlayState::SourceLost);
 }
@@ -1228,6 +1249,23 @@ fn a_layout_saved_before_a_change_was_reported_does_not_hide_the_change() {
         info(&engine, overlay.id).config.frame,
         Rect::new(880, 100, 400, 300)
     );
+}
+
+#[test]
+fn a_monitor_that_came_while_there_was_no_overlay_is_known() {
+    let (mut engine, fake) = setup();
+    fake.set_desktop_layout(desktop(&[(1, LEFT)]));
+    let first = create(&mut engine, WINDOW);
+    engine.close_overlay(first.id).expect("close");
+    // Nobody reports this: there is no overlay window to be told.
+    fake.set_desktop_layout(desktop(&[(1, LEFT), (2, RIGHT)]));
+    let overlay = engine
+        .create_overlay(&CreateOverlay {
+            frame: Some(Rect::new(2500, 300, 400, 300)),
+            ..CreateOverlay::of(WINDOW)
+        })
+        .expect("create");
+    assert!(!saved(&mut engine, &[overlay.id])[0].tucked);
 }
 
 // ----------------------------------------------------- the free version
