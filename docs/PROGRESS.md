@@ -48,6 +48,12 @@ One short entry per phase, newest first. Details are in the pull requests.
 - Phase 12: a layout that crashes the app at startup would do so at every start. Think about a
   marker that skips the automatic restore after a start that did not finish. Also measure the
   30-second look for lost sources with many windows open, and the memory of overlays that wait.
+- Phase 12, Windows: `WgcSession::request_fresh_frame` gives no frame when the source stands
+  still and the pool is empty. An overlay that is resized or frozen just then is not redrawn
+  until the source changes. This also makes tests fail now and then that wait for such a picture
+  (`an_edge_resizes_and_a_locked_overlay_keeps_its_proportions`,
+  `a_frozen_overlay_draws_the_picture_it_stopped_on_with_a_new_look`). When no frame follows
+  within a moment, a new capture of the source would bring one; it costs a system handle.
 - Phase 13, on real machines: unplug and replug a monitor with overlays on it, a dock with
   two identical monitors, change scaling and resolution, sleep and wake, windows on
   another virtual desktop or Space, store apps, a remote desktop session.
