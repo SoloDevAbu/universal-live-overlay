@@ -191,6 +191,12 @@ export function CaptureScreen() {
     void refreshSources();
   }, [sourceLost, refreshSources]);
 
+  // Emergency recovery closed the preview. It stays away until a source is chosen again.
+  const previewClosed = preview.status === "closed";
+  useEffect(() => {
+    if (previewClosed) setSelectedId(undefined);
+  }, [previewClosed]);
+
   if (unsupported) {
     return (
       <>
@@ -341,7 +347,7 @@ export function CaptureScreen() {
 
 interface PreviewTextProps {
   selected: SourceRow | undefined;
-  status: "off" | "starting" | "noRoom" | "live" | "error";
+  status: "off" | "starting" | "noRoom" | "live" | "closed" | "error";
   message: string | undefined;
 }
 

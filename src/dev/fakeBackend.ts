@@ -427,12 +427,14 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       case "shortcuts_set_recording":
         return undefined;
       case "overlays_emergency_recover":
-        overlays = overlays.map((overlay) => {
-          return settled({
-            ...overlay,
-            config: { ...overlay.config, clickThrough: false, visible: false },
+        overlays = overlays
+          .filter((overlay) => !overlay.preview)
+          .map((overlay) => {
+            return settled({
+              ...overlay,
+              config: { ...overlay.config, clickThrough: false, visible: false },
+            });
           });
-        });
         await changed();
         return undefined;
       // The window calls the capture preview makes to find its place on screen.

@@ -60,6 +60,11 @@ export class PreviewController {
     void this.work();
   }
 
+  /** Whether this overlay is the preview, as far as this side has decided. */
+  shows(id: OverlayId): boolean {
+    return this.shown?.id === id;
+  }
+
   private async work(): Promise<void> {
     if (this.working) return;
     this.working = true;

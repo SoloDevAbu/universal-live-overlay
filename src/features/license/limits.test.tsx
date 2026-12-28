@@ -191,5 +191,12 @@ describe("The other screens in the free version", () => {
         { action: "newCapture", accelerator: null, takeOver: false },
       ]),
     );
+
+    // A removed default can come back without Pro and without touching the others.
+    await user.click(await main.findByRole("button", { name: "Reset shortcut for New capture" }));
+    await waitFor(() =>
+      expect(main.queryByRole("button", { name: /^Reset shortcut for/ })).toBeNull(),
+    );
+    expect(backend.callsOf("shortcut_reset")).toEqual([{ action: "newCapture" }]);
   });
 });
