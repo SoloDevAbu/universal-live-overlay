@@ -1921,6 +1921,8 @@ fn encode(reason: SessionEndReason) -> u8 {
         SessionEndReason::StoppedBySystem => 2,
         SessionEndReason::DeviceLost => 3,
         SessionEndReason::Failed => 4,
+        // Only the engine says this, about an overlay without a session.
+        SessionEndReason::NotRestored => 4,
     }
 }
 

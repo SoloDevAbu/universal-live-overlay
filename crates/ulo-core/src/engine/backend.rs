@@ -145,6 +145,9 @@ pub enum SessionEndReason {
     DeviceLost,
     /// Anything else.
     Failed,
+    /// The overlay comes from a saved layout and its source was not found
+    /// beyond doubt. Only the engine uses this; no session ends for it.
+    NotRestored,
 }
 
 /// Something a backend tells the engine on its own initiative.
@@ -172,6 +175,12 @@ pub enum BackendEvent {
         overlay: OverlayId,
         control: OverlayControl,
     },
+    /// Monitors were connected, disconnected, moved or changed their
+    /// resolution or scale, or the computer woke up. Sent after the system
+    /// made the change; several in a row are fine. The backend puts its
+    /// windows back where their descriptions say first, in case the system
+    /// moved them.
+    DesktopChanged,
 }
 
 /// Where a backend sends its [`BackendEvent`]s. Cheap to clone and usable

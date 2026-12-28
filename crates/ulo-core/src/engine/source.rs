@@ -78,6 +78,16 @@ impl CaptureTarget {
     pub const fn is_monitor(self) -> bool {
         matches!(self, Self::Monitor { .. })
     }
+
+    /// The same kind of target without an id: what is left of a target once
+    /// the app that knew it has ended. No system uses 0 for a source, so
+    /// this never names one.
+    pub const fn without_id(self) -> Self {
+        match self {
+            Self::Monitor { .. } => Self::Monitor { id: 0 },
+            Self::Window { .. } => Self::Window { id: 0 },
+        }
+    }
 }
 
 /// A connected monitor.

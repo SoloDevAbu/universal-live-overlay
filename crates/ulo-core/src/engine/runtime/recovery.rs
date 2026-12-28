@@ -1,0 +1,492 @@
+//! Getting overlays back to their sources: overlays opened from a saved
+//! layout, and overlays whose window was closed, whose monitor was unplugged
+//! or whose capture died.
+//!
+//! The engine does nothing here on its own. The app calls
+//! [`Engine::recover`] when [`crate::engine::RecoverySchedule`] says so, and
+//! the schedule goes by [`Engine::recovery_wanted`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use crate::engine::backend::{BackendError, CaptureBackend, SessionEndReason};
+use crate::engine::lifecycle::Lifecycle;
+use crate::engine::matching::{Search, SourceCandidate};
+use crate::engine::overlay::{OverlayConfig, OverlayId, OverlayInfo, OverlayPatch, OverlaySource};
+use crate::engine::runtime::{Engine, EngineError, Entry};
+use crate::engine::source::{CaptureTarget, SourceInfo, SourceList};
+use crate::geometry::Rect;
+
+/// How often a source that is there but whose capture keeps failing is tried
+/// without the user asking. Windows keeps a small handle for every capture
+/// ever started, so this must end.
+const MAX_FAILURES: u8 = 3;
+
+/// A capture that ran this long worked. When it fails after that, the
+/// attempts are counted from the start again.
+const WORKED: Duration = Duration::from_secs(60);
+
+/// The same for a capture that ended because its source went away. People
+/// do open and close a window a few times in a row.
+const WAS_THERE: Duration = Duration::from_secs(5);
+
+/// What the engine keeps about one overlay for getting its source back.
+#[derive(Debug, Default)]
+pub(super) struct Recovery {
+    /// The overlay came from a saved layout and has not had a source yet.
+    /// Its window stays off the screen until it does.
+    pub(super) waiting: bool,
+    /// Windows that were open when the source went away. Whatever they show
+    /// later, they are not the window that was closed.
+    others: BTreeSet<CaptureTarget>,
+    /// Captures that failed since the last one that worked.
+    failures: u8,
+    /// When the overlay last got a source back.
+    connected_at: Option<Instant>,
+    /// Where the overlay was before its monitor went away. It goes back
+    /// there when the monitor does, unless the user has moved it.
+    pub(super) home: Option<Rect>,
+}
+
+impl Recovery {
+    /// The overlay has a running capture.
+    pub(super) fn connected(&mut self) {
+        self.waiting = false;
+        self.others.clear();
+        self.connected_at = Some(Instant::now());
+    }
+
+    /// The capture ended. One that ended soon after it was restarted failed.
+    fn ended(&mut self, reason: SessionEndReason) {
+        let enough = match reason {
+            SessionEndReason::SourceClosed => WAS_THERE,
+            _ => WORKED,
+        };
+        let failed = self
+            .connected_at
+            .take()
+            .is_some_and(|since| since.elapsed() < enough);
+        self.failures = if failed { self.failures + 1 } else { 0 };
+    }
+}
+
+impl<S> Entry<S> {
+    /// Whether looking for the source can lead anywhere.
+    fn wants_source(&self) -> bool {
+        let Some(reason) = self.lost else {
+            return false;
+        };
+        let source = &self.config.source;
+        let findable = match reason {
+            // The user or the system ended it on purpose.
+            SessionEndReason::StoppedBySystem => false,
+            // The source itself may still be there, under its old id.
+            SessionEndReason::Failed | SessionEndReason::DeviceLost => true,
+            SessionEndReason::SourceClosed | SessionEndReason::NotRestored => !source.ambiguous,
+        };
+        self.session.is_none()
+            // A frozen overlay keeps its last picture until the user says so.
+            && !self.lifecycle.is_frozen()
+            && self.recovery.failures < MAX_FAILURES
+            && !source.stable_key.reveal().is_empty()
+            && findable
+    }
+
+    /// The overlay's source, if it is in the list beyond doubt.
+    fn find_source(&self, sources: &SourceList) -> Option<SourceInfo> {
+        let source = &self.config.source;
+        let only_the_capture_died = matches!(
+            self.lost,
+            Some(
+                SessionEndReason::Failed
+                    | SessionEndReason::DeviceLost
+                    | SessionEndReason::StoppedBySystem
+            )
+        );
+        if only_the_capture_died && let Some(found) = sources.find(source.target) {
+            // The source was there all along, under the id it has.
+            let now = OverlaySource::from(&found);
+            let same = !source.stable_key.reveal().is_empty()
+                && now.stable_key == source.stable_key
+                && (!self.config.sensitive || now.label == source.label);
+            if same {
+                return Some(found);
+            }
+        }
+        source.find_in(
+            sources,
+            Search {
+                crop: self.config.crop,
+                sensitive: self.config.sensitive,
+                excluded: &self.recovery.others,
+            },
+        )
+    }
+}
+
+impl<B: CaptureBackend> Engine<B> {
+    /// Opens saved overlays: each one connected to its source where that is
+    /// found beyond doubt, and otherwise lost with
+    /// [`SessionEndReason::NotRestored`] and off the screen until its source
+    /// turns up ([`Engine::recover`]) or the user picks one
+    /// ([`Engine::reconnect_overlay_to`]). The results are in the order of
+    /// `configs`. One that cannot be opened leaves nothing behind.
+    pub fn restore_overlays(
+        &mut self,
+        configs: impl IntoIterator<Item = OverlayConfig>,
+    ) -> Vec<Result<OverlayInfo, EngineError>> {
+        let layout = self.desktop().ok();
+        let opened: Vec<Result<OverlayId, EngineError>> = configs
+            .into_iter()
+            .map(|mut config| {
+                config.source.target = config.source.target.without_id();
+                let wanted = config.frame;
+                if let Some(layout) = &layout {
+                    config.frame = layout.keep_reachable(wanted);
+                }
+                let home = (config.frame != wanted).then_some(wanted);
+                self.open_waiting(config, home)
+            })
+            .collect();
+        self.look_soon();
+        self.find_lost_sources();
+        opened
+            .into_iter()
+            .map(|opened| opened.and_then(|id| self.overlay(id)))
+            .collect()
+    }
+
+    /// Creates an overlay without a source.
+    fn open_waiting(
+        &mut self,
+        config: OverlayConfig,
+        home: Option<Rect>,
+    ) -> Result<OverlayId, EngineError> {
+        config.validate()?;
+        self.created += 1;
+        let id = OverlayId(self.created);
+        let mut spec = config.surface_spec(false, self.privacy_mode);
+        spec.visible = false;
+        let surface = self.backend.create_surface(id, &spec)?;
+        let mut lifecycle = Lifecycle::new();
+        let _ = lifecycle.set_visible(false);
+        let _ = lifecycle.start();
+        let _ = lifecycle.source_lost();
+        self.overlays.insert(
+            id,
+            Entry {
+                config,
+                lifecycle,
+                surface,
+                session: None,
+                lost: Some(SessionEndReason::NotRestored),
+                privacy_unapplied: false,
+                recovery: Recovery {
+                    waiting: true,
+                    home,
+                    ..Default::default()
+                },
+            },
+        );
+        Ok(id)
+    }
+
+    /// The overlays as they are saved with a layout: their sources described
+    /// as they are now, marked where they could not be told apart later, and
+    /// without ids that will mean nothing. In the order of `ids`.
+    pub fn describe_for_saving(
+        &mut self,
+        ids: &[OverlayId],
+    ) -> Result<Vec<OverlayConfig>, EngineError> {
+        if let Some(missing) = ids.iter().find(|id| !self.overlays.contains_key(id)) {
+            return Err(EngineError::NotFound(*missing));
+        }
+        let sources = self.backend.list_sources().ok();
+        let mut configs = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = self.overlays.get(id).ok_or(EngineError::NotFound(*id))?;
+            let mut config = entry.config.clone();
+            // A lost source keeps the description it had.
+            if entry.session.is_some() {
+                let target = config.source.target;
+                let now = match sources.as_ref().and_then(|list| list.find(target)) {
+                    Some(listed) => Some(listed),
+                    // A window can be left out of the list and still be
+                    // there, for example while it is minimized.
+                    None => self.backend.source_info(target).ok(),
+                };
+                if let Some(now) = &now {
+                    config.source = now.into();
+                }
+                // Without the list nobody knows about a double.
+                config.source.ambiguous = sources
+                    .as_ref()
+                    .is_none_or(|list| config.source.has_double_in(list));
+            }
+            config.source.target = config.source.target.without_id();
+            configs.push(config);
+        }
+        Ok(configs)
+    }
+
+    /// The sources the user can pick for an overlay, the likeliest first.
+    pub fn recovery_candidates(
+        &mut self,
+        id: OverlayId,
+    ) -> Result<Vec<SourceCandidate>, EngineError> {
+        let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
+        let sources = self.backend.list_sources()?;
+        Ok(entry.config.source.candidates(&sources))
+    }
+
+    /// Connects a lost overlay to its source again, if that is there beyond
+    /// doubt. Does nothing for an overlay that has its source. Fails with
+    /// [`BackendError::SourceNotFound`] when the source is gone or it is not
+    /// certain which one it is; the user then picks one of
+    /// [`Engine::recovery_candidates`].
+    pub fn reconnect_overlay(&mut self, id: OverlayId) -> Result<OverlayInfo, EngineError> {
+        let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
+        if entry.session.is_some() {
+            return self.overlay(id);
+        }
+        let sources = self.backend.list_sources()?;
+        let found = entry
+            .find_source(&sources)
+            .ok_or(BackendError::SourceNotFound)?;
+        self.forget_failures(id);
+        self.connect_to(id, &found)
+    }
+
+    /// Connects a lost overlay to the source the user picked for it. The
+    /// other lost overlays that showed exactly the same source follow, unless
+    /// that source could not be told from another one. An overlay that has
+    /// got its source back in the meantime stays with it.
+    pub fn reconnect_overlay_to(
+        &mut self,
+        id: OverlayId,
+        target: CaptureTarget,
+    ) -> Result<OverlayInfo, EngineError> {
+        let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
+        if entry.session.is_some() {
+            return self.overlay(id);
+        }
+        let lost = entry.config.source.clone();
+        let source = self.backend.source_info(target)?;
+        self.forget_failures(id);
+        self.connect_to(id, &source)?;
+
+        if !lost.ambiguous && !lost.stable_key.reveal().is_empty() {
+            let companions: Vec<OverlayId> = self
+                .overlays
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.session.is_none()
+                        && entry.lost.is_some()
+                        && !entry.lifecycle.is_frozen()
+                        && entry.config.source == lost
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for companion in companions {
+                if let Err(error) = self.connect_to(companion, &source) {
+                    tracing::debug!(%error, "another overlay of the same source stays lost");
+                }
+            }
+        }
+        self.overlay(id)
+    }
+
+    /// Follows a changed desktop and looks for the sources of lost overlays.
+    /// Returns whether any overlay changed.
+    ///
+    /// An overlay is connected only to a source that is its own beyond doubt.
+    /// Left alone are overlays the user froze, whose last picture would be
+    /// lost, and overlays whose capture the system ended on purpose.
+    pub fn recover(&mut self) -> bool {
+        let mut changed = false;
+        if std::mem::take(&mut self.desktop_changed) {
+            for entry in self.overlays.values_mut() {
+                // What failed on the old desktop may work on the new one.
+                entry.recovery.failures = 0;
+            }
+            changed = self.follow_desktop();
+        }
+        self.find_lost_sources() || changed
+    }
+
+    /// `Some` while [`Engine::recover`] has something to do. The number
+    /// changes with every new reason to look, which is when looking at once
+    /// is worthwhile.
+    pub fn recovery_wanted(&self) -> Option<u64> {
+        let wanted = self.desktop_changed || self.overlays.values().any(Entry::wants_source);
+        wanted.then_some(self.reasons_to_look)
+    }
+
+    pub(super) fn look_soon(&mut self) {
+        self.reasons_to_look = self.reasons_to_look.wrapping_add(1);
+    }
+
+    fn find_lost_sources(&mut self) -> bool {
+        let lost: Vec<OverlayId> = self
+            .overlays
+            .iter()
+            .filter(|(_, entry)| entry.wants_source())
+            .map(|(id, _)| *id)
+            .collect();
+        if lost.is_empty() {
+            return false;
+        }
+        let sources = match self.backend.list_sources() {
+            Ok(sources) => sources,
+            Err(error) => {
+                tracing::debug!(%error, "could not look for lost sources");
+                return false;
+            }
+        };
+        let mut changed = false;
+        // What failed for one overlay would fail, and start a capture, for
+        // every other one of the same source.
+        let mut failed: BTreeMap<CaptureTarget, bool> = BTreeMap::new();
+        for id in lost {
+            let Some(found) = self
+                .overlays
+                .get(&id)
+                .and_then(|entry| entry.find_source(&sources))
+            else {
+                continue;
+            };
+            let target = found.target();
+            let counts = match failed.get(&target) {
+                Some(counts) => *counts,
+                None => match self.connect_to(id, &found) {
+                    Ok(_) => {
+                        changed = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, overlay = id.0, "could not capture a source that came back");
+                        // Closed again while it was being connected: that is
+                        // no failure.
+                        let gone = EngineError::Backend(BackendError::SourceNotFound);
+                        let counts = error != gone;
+                        failed.insert(target, counts);
+                        counts
+                    }
+                },
+            };
+            if counts && let Some(entry) = self.overlays.get_mut(&id) {
+                entry.recovery.failures += 1;
+            }
+        }
+        changed
+    }
+
+    /// Connects a lost overlay to `source`, which stands for the source it
+    /// had: the part of it that was shown is shown again.
+    fn connect_to(
+        &mut self,
+        id: OverlayId,
+        source: &SourceInfo,
+    ) -> Result<OverlayInfo, EngineError> {
+        let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
+        let frozen = entry.lifecycle.is_frozen();
+        let mut config = entry.config.clone();
+        let target = source.target();
+        if config.source.target.is_monitor() == target.is_monitor() {
+            // Under its new id it is the same source, so the crop stays.
+            config.source.target = target;
+        }
+        let config = config.patched(&OverlayPatch::default(), Some(source), Some(source.size()))?;
+        self.commit(id, config, frozen, true)
+    }
+
+    fn forget_failures(&mut self, id: OverlayId) {
+        if let Some(entry) = self.overlays.get_mut(&id) {
+            entry.recovery.failures = 0;
+        }
+    }
+
+    /// Notes what will be needed to tell whether a source that turns up
+    /// later is the one that `overlays` just lost.
+    pub(super) fn remember_loss(
+        &mut self,
+        overlays: &[OverlayId],
+        target: CaptureTarget,
+        reason: SessionEndReason,
+    ) {
+        let window_closed = reason == SessionEndReason::SourceClosed && !target.is_monitor();
+        let sources =
+            (window_closed && !overlays.is_empty()).then(|| self.backend.list_sources().ok());
+        for id in overlays {
+            let Some(entry) = self.overlays.get_mut(id) else {
+                continue;
+            };
+            let recovery = &mut entry.recovery;
+            recovery.ended(reason);
+            let Some(sources) = &sources else {
+                continue;
+            };
+            let source = &mut entry.config.source;
+            let Some(sources) = sources else {
+                // There may have been a double, and nobody can tell any more.
+                source.ambiguous = true;
+                continue;
+            };
+            source.ambiguous |= source.has_double_in(sources);
+            recovery.others = sources
+                .windows
+                .iter()
+                .map(|window| CaptureTarget::window(window.id))
+                .filter(|other| *other != target)
+                .collect();
+        }
+        self.look_soon();
+    }
+
+    /// Moves overlays that can no longer be reached onto a monitor, and those
+    /// moved earlier back to where they were once that place is there again.
+    fn follow_desktop(&mut self) -> bool {
+        let layout = match self.desktop() {
+            Ok(layout) if !layout.displays().is_empty() => layout,
+            // No monitor at all: a closed lid, a remote session between two
+            // connections. Another change follows when one is back.
+            Ok(_) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the monitors after they changed");
+                return false;
+            }
+        };
+        let moves: Vec<(OverlayId, Rect, Option<Rect>)> = self
+            .overlays
+            .iter()
+            .filter_map(|(id, entry)| {
+                let wanted = entry.recovery.home.unwrap_or(entry.config.frame);
+                let frame = layout.keep_reachable(wanted);
+                let home = (frame != wanted).then_some(wanted);
+                let same = frame == entry.config.frame && home == entry.recovery.home;
+                (!same).then_some((*id, frame, home))
+            })
+            .collect();
+        let mut moved = false;
+        for (id, frame, home) in moves {
+            let Some(entry) = self.overlays.get_mut(&id) else {
+                continue;
+            };
+            let mut config = entry.config.clone();
+            let frozen = entry.lifecycle.is_frozen();
+            config.frame = frame;
+            match self.commit(id, config, frozen, false) {
+                Ok(_) => {
+                    moved = true;
+                    if let Some(entry) = self.overlays.get_mut(&id) {
+                        entry.recovery.home = home;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, overlay = id.0, "could not move an overlay with its monitor");
+                }
+            }
+        }
+        moved
+    }
+}

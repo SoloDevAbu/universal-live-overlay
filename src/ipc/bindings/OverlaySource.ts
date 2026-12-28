@@ -6,8 +6,8 @@ import type { SensitiveText } from "./SensitiveText";
  * What an overlay shows, described well enough to find it again later.
  *
  * `target` only means something while the source exists. The texts are what
- * a saved layout uses to find the same window or monitor after a restart
- * (Phase 8); they are personal data and are never logged.
+ * a saved layout uses to find the same window or monitor after a restart;
+ * they are personal data and are never logged.
  */
 export type OverlaySource = { target: CaptureTarget, 
 /**
@@ -22,4 +22,10 @@ appName: SensitiveText,
  * [`crate::engine::WindowInfo::app_key`] or
  * [`crate::engine::MonitorInfo::stable_key`].
  */
-stableKey: SensitiveText, };
+stableKey: SensitiveText, 
+/**
+ * Another source fitted this description as well when it was written or
+ * when the source went away. Such a source is never found again without
+ * asking the user.
+ */
+ambiguous: boolean, };

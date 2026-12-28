@@ -131,8 +131,8 @@ pub enum ConfigError {
 /// What an overlay shows, described well enough to find it again later.
 ///
 /// `target` only means something while the source exists. The texts are what
-/// a saved layout uses to find the same window or monitor after a restart
-/// (Phase 8); they are personal data and are never logged.
+/// a saved layout uses to find the same window or monitor after a restart;
+/// they are personal data and are never logged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -147,6 +147,11 @@ pub struct OverlaySource {
     /// [`crate::engine::MonitorInfo::stable_key`].
     #[serde(default)]
     pub stable_key: SensitiveText,
+    /// Another source fitted this description as well when it was written or
+    /// when the source went away. Such a source is never found again without
+    /// asking the user.
+    #[serde(default)]
+    pub ambiguous: bool,
 }
 
 impl OverlaySource {
@@ -154,7 +159,7 @@ impl OverlaySource {
     /// its ids, so after a source was lost the same id can name a window of
     /// another application. Where both descriptions carry a stable key, the
     /// keys must agree. Telling two windows of one application apart is the
-    /// matching of Phase 8.
+    /// work of [`crate::engine::Engine::recover`].
     pub fn may_be(&self, source: &SourceInfo) -> bool {
         if source.target() != self.target {
             // Another source altogether: the user is choosing it now.
@@ -174,12 +179,14 @@ impl From<&SourceInfo> for OverlaySource {
                 label: monitor.name.as_str().into(),
                 app_name: SensitiveText::default(),
                 stable_key: monitor.stable_key.as_str().into(),
+                ambiguous: false,
             },
             SourceInfo::Window(window) => Self {
                 target: source.target(),
                 label: window.title.clone(),
                 app_name: window.app_name.clone(),
                 stable_key: window.app_key.clone(),
+                ambiguous: false,
             },
         }
     }

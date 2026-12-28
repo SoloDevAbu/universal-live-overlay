@@ -1,6 +1,8 @@
 //! The engine: every overlay that exists, the capture sessions they share,
 //! and the only code that drives a [`CaptureBackend`].
 
+mod recovery;
+
 use std::collections::BTreeMap;
 
 use crate::controls::OverlayControl;
@@ -16,6 +18,7 @@ use crate::engine::overlay::{
     ConfigError, CreateOverlay, EngineSettings, FRAME_MAX_SIDE, FRAME_MIN_SIDE, OverlayConfig,
     OverlayId, OverlayInfo, OverlayPatch,
 };
+use crate::engine::runtime::recovery::Recovery;
 use crate::engine::sessions::SessionManager;
 use crate::engine::source::{SourceInfo, SourceList};
 use crate::geometry::{Rect, Size};
@@ -51,6 +54,21 @@ struct Entry<S> {
     /// The window refused the last switch of privacy mode: it is not in the
     /// state the mode asks for. Tried again with the next call.
     privacy_unapplied: bool,
+    /// What the engine keeps for getting a lost source back.
+    recovery: Recovery,
+}
+
+impl<S> Entry<S> {
+    /// What the window is told to show as things are now.
+    fn spec(&self, privacy_mode: bool) -> SurfaceSpec {
+        let mut spec = self
+            .config
+            .surface_spec(self.lifecycle.is_frozen(), privacy_mode);
+        // A window without any picture yet would be an invisible thing in
+        // the way of the mouse.
+        spec.visible &= !self.recovery.waiting;
+        spec
+    }
 }
 
 /// Owns the overlays of the running app.
@@ -71,6 +89,11 @@ pub struct Engine<B: CaptureBackend> {
     /// While on, overlays marked sensitive are off the screen. Not saved:
     /// the app starts with it off.
     privacy_mode: bool,
+    /// The monitors changed since [`Engine::recover`] last looked at them.
+    desktop_changed: bool,
+    /// Counts the reasons to look for lost sources, see
+    /// [`Engine::recovery_wanted`].
+    reasons_to_look: u64,
 }
 
 impl<B: CaptureBackend> std::fmt::Debug for Engine<B> {
@@ -91,6 +114,8 @@ impl<B: CaptureBackend> Engine<B> {
             created: 0,
             recovering: false,
             privacy_mode: false,
+            desktop_changed: false,
+            reasons_to_look: 0,
         }
     }
 
@@ -184,6 +209,7 @@ impl<B: CaptureBackend> Engine<B> {
                 session: None,
                 lost: None,
                 privacy_unapplied: false,
+                recovery: Recovery::default(),
             },
         );
         if let Err(error) = self.attach(id) {
@@ -238,15 +264,41 @@ impl<B: CaptureBackend> Engine<B> {
         };
         let config = old_config.patched(patch, new_source.as_ref(), source_size)?;
         let frozen = patch.frozen.unwrap_or(old_frozen);
-        let key = self.session_key(&config);
-        // A lost overlay only gets a session when the patch names a target.
-        let switch_session = match old_session {
-            Some(_) => key != self.session_key(&old_config),
-            None => new_target.is_some(),
-        };
+        let info = self.commit(id, config, frozen, new_source.is_some())?;
+        if patch.frame.is_some()
+            && let Some(entry) = self.overlays.get_mut(&id)
+        {
+            // This is where the user wants it now.
+            entry.recovery.home = None;
+        }
+        Ok(info)
+    }
 
-        let spec = config.surface_spec(frozen, self.privacy_mode);
-        let old_spec = old_config.surface_spec(old_frozen, self.privacy_mode);
+    /// Gives an overlay a new configuration. Either all of it takes effect
+    /// or the overlay stays as it was. A lost overlay only gets a session
+    /// when `reconnect` says so.
+    fn commit(
+        &mut self,
+        id: OverlayId,
+        config: OverlayConfig,
+        frozen: bool,
+        reconnect: bool,
+    ) -> Result<OverlayInfo, EngineError> {
+        let key = self.session_key(&config);
+        let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
+        let old_session = entry.session;
+        let switch_session = match old_session {
+            Some(_) => key != self.session_key(&entry.config),
+            None => reconnect,
+        };
+        let waiting = entry.recovery.waiting && !switch_session;
+        // There is no picture yet that could be kept.
+        let frozen = frozen && !entry.recovery.waiting;
+        let thawed = entry.lifecycle.is_frozen() && !frozen;
+
+        let mut spec = config.surface_spec(frozen, self.privacy_mode);
+        spec.visible &= !waiting;
+        let old_spec = entry.spec(self.privacy_mode);
         let changed = if switch_session {
             let demand = (spec.visible && !frozen).then_some(config.refresh_rate);
             self.move_to_session(id, old_session, key, demand, &spec, &old_spec)
@@ -273,27 +325,15 @@ impl<B: CaptureBackend> Engine<B> {
         if switch_session {
             self.fit_crop_to_source(id);
         }
+        if thawed && session.is_none() {
+            // It was left alone while its last picture was being kept.
+            self.look_soon();
+        }
         let sessions = [old_session, session.filter(|new| Some(*new) != old_session)];
         for session in sessions.into_iter().flatten() {
             self.retune(session);
         }
         self.overlay(id)
-    }
-
-    /// Tries to capture the source of a lost overlay again. Does nothing for
-    /// an overlay that has its source. Fails with
-    /// [`BackendError::SourceNotFound`] when the source is gone, or when the
-    /// system has given its id to a window of another application.
-    pub fn reconnect_overlay(&mut self, id: OverlayId) -> Result<OverlayInfo, EngineError> {
-        let entry = self.overlays.get(&id).ok_or(EngineError::NotFound(id))?;
-        if entry.session.is_some() {
-            return self.overlay(id);
-        }
-        let again = OverlayPatch {
-            target: Some(entry.config.source.target),
-            ..Default::default()
-        };
-        self.update_overlay(id, &again)
     }
 
     /// Closes an overlay. Its capture session stops when no other overlay
@@ -349,15 +389,16 @@ impl<B: CaptureBackend> Engine<B> {
                     return false;
                 };
                 let changed = entry.config.frame != frame;
+                if changed {
+                    entry.recovery.home = None;
+                }
                 entry.config.frame = frame;
                 // The window is already there, so this changes nothing on
                 // screen. It is sent all the same: a description that was
                 // on its way while the user let go still had the old frame
                 // and took the window back there, and a frame outside the
                 // limits must not stay either.
-                let spec = entry
-                    .config
-                    .surface_spec(entry.lifecycle.is_frozen(), privacy_mode);
+                let spec = entry.spec(privacy_mode);
                 if let Err(error) = entry.surface.apply(&spec) {
                     tracing::warn!(%error, overlay = overlay.0, "could not confirm an overlay's place");
                 }
@@ -389,6 +430,13 @@ impl<B: CaptureBackend> Engine<B> {
                 }
                 done
             }
+            BackendEvent::DesktopChanged => {
+                // Looked at in `recover`, once the system has settled: it
+                // reports several changes for one.
+                self.desktop_changed = true;
+                self.look_soon();
+                false
+            }
         }
     }
 
@@ -417,7 +465,7 @@ impl<B: CaptureBackend> Engine<B> {
             if !entry.config.sensitive || !entry.config.visible {
                 continue;
             }
-            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            let spec = entry.spec(on);
             // A window that does not answer is asked a second time at once.
             let applied = entry
                 .surface
@@ -466,7 +514,7 @@ impl<B: CaptureBackend> Engine<B> {
             if !entry.privacy_unapplied {
                 continue;
             }
-            let spec = entry.config.surface_spec(entry.lifecycle.is_frozen(), on);
+            let spec = entry.spec(on);
             if entry.surface.apply(&spec).is_ok() {
                 entry.privacy_unapplied = false;
                 let _ = entry.lifecycle.set_visible(spec.visible);
@@ -488,21 +536,7 @@ impl<B: CaptureBackend> Engine<B> {
     /// whether any overlay moved.
     pub fn bring_on_screen(&mut self) -> Result<bool, EngineError> {
         self.settle_privacy_mode();
-        let layout = match self.backend.desktop_layout() {
-            Some(layout) => layout,
-            None => {
-                let monitors = self.backend.list_sources()?.monitors;
-                DesktopLayout::from_pixels(monitors.iter().map(|monitor| {
-                    (
-                        monitor.id,
-                        monitor.bounds,
-                        monitor.bounds,
-                        monitor.scale_percent,
-                        monitor.primary,
-                    )
-                }))
-            }
-        };
+        let layout = self.desktop()?;
         let moves: Vec<(OverlayId, Rect)> = self
             .overlays
             .iter()
@@ -527,6 +561,23 @@ impl<B: CaptureBackend> Engine<B> {
         Ok(moved)
     }
 
+    /// Where the monitors are now.
+    fn desktop(&mut self) -> Result<DesktopLayout, BackendError> {
+        if let Some(layout) = self.backend.desktop_layout() {
+            return Ok(layout);
+        }
+        let monitors = self.backend.list_sources()?.monitors;
+        Ok(DesktopLayout::from_pixels(monitors.iter().map(|monitor| {
+            (
+                monitor.id,
+                monitor.bounds,
+                monitor.bounds,
+                monitor.scale_percent,
+                monitor.primary,
+            )
+        })))
+    }
+
     fn session_ended(&mut self, session: SessionId, reason: SessionEndReason) -> bool {
         // An event for a session the engine already stopped is stale.
         let Some(mut shared) = self.sessions.remove(session) else {
@@ -542,6 +593,7 @@ impl<B: CaptureBackend> Engine<B> {
             self.mark_lost(*id, reason);
         }
         self.backend.stop_session(shared.session);
+        self.remember_loss(&users, shared.key.target, reason);
 
         // The source is still there; only the capture died with the device.
         // One round of restarts: when the device is lost again right away,
@@ -759,6 +811,7 @@ impl<B: CaptureBackend> Engine<B> {
     fn mark_restored(&mut self, id: OverlayId) {
         if let Some(entry) = self.overlays.get_mut(&id) {
             entry.lost = None;
+            entry.recovery.connected();
             let _ = entry.lifecycle.source_restored();
         }
     }
@@ -797,9 +850,7 @@ impl<B: CaptureBackend> Engine<B> {
             return;
         };
         entry.config.crop = fitted;
-        let spec = entry
-            .config
-            .surface_spec(entry.lifecycle.is_frozen(), self.privacy_mode);
+        let spec = entry.spec(self.privacy_mode);
         // A backend limits the crop to each frame anyway, so the picture is
         // right even when this fails. Only the record would be behind.
         if let Err(error) = entry.surface.apply(&spec) {
