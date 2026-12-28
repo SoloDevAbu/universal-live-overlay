@@ -24,6 +24,7 @@ auto-launch.workspace = true
 tauri-plugin-single-instance.workspace = true
 tauri-plugin-updater.workspace = true
 open.workspace = true
+dunce.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

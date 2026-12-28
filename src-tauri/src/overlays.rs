@@ -3,6 +3,7 @@
 //! when the overlays changed. No overlay logic lives here; that is
 //! `ulo_core::engine`.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -151,22 +152,47 @@ impl<B: CaptureBackend + 'static> EngineHost<B> {
             let Some(host) = host.upgrade() else {
                 return;
             };
-            let mut engine = host.engine();
-            let changed = match wake {
-                Ok(Wake::Backend(event)) => engine.handle_event(event),
-                Ok(Wake::Look) => false,
-                Err(RecvTimeoutError::Timeout) => {
-                    let changed = engine.recover();
-                    schedule.looked(started.elapsed());
-                    changed
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            if changed {
-                (host.notify)(&engine.overlays());
+            if matches!(wake, Err(RecvTimeoutError::Disconnected)) {
+                return;
             }
-            schedule.update(engine.recovery_wanted(), started.elapsed());
+            // One event that goes wrong must not end the thread: nobody
+            // would hear of a lost source any more.
+            let handled = catch_unwind(AssertUnwindSafe(|| {
+                host.handle(wake, &mut schedule, started);
+            }));
+            if handled.is_err() {
+                tracing::error!("an event of the capture engine could not be handled");
+                // What is left to look for, but not at once again: that may
+                // be what went wrong.
+                let wanted = host.engine().recovery_wanted();
+                schedule.update(wanted, started.elapsed());
+                schedule.looked(started.elapsed());
+            }
         }
+    }
+
+    /// Takes in what woke the engine's thread. A timeout means that a look
+    /// for lost sources is due.
+    fn handle(
+        &self,
+        wake: Result<Wake, RecvTimeoutError>,
+        schedule: &mut RecoverySchedule,
+        started: Instant,
+    ) {
+        let mut engine = self.engine();
+        let changed = match wake {
+            Ok(Wake::Backend(event)) => engine.handle_event(event),
+            Ok(Wake::Look) => false,
+            Err(_) => {
+                let changed = engine.recover();
+                schedule.looked(started.elapsed());
+                changed
+            }
+        };
+        if changed {
+            (self.notify)(&engine.overlays());
+        }
+        schedule.update(engine.recovery_wanted(), started.elapsed());
     }
 
     /// Locks the engine. A panic in one command must not take every overlay
@@ -569,6 +595,38 @@ mod tests {
         // An event that changes nothing is not announced.
         fake.end_session(session, SessionEndReason::SourceClosed);
         assert!(changes.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn an_event_that_goes_wrong_does_not_end_the_thread() {
+        let mut handle = None;
+        let (sender, announced) = channel();
+        let host = EngineHost::start(
+            |events| {
+                let backend = FakeBackend::with_sample_sources(events);
+                handle = Some(backend.handle());
+                backend
+            },
+            &Settings::default(),
+            Box::new(move |overlays| {
+                let _ = sender.send(overlays.len());
+                let lost = |overlay: &OverlayInfo| overlay.state == OverlayState::SourceLost;
+                assert_ne!(overlays.iter().filter(|each| lost(each)).count(), 1);
+            }),
+        )
+        .expect("start host");
+        let fake = handle.expect("backend was created");
+        for target in [WINDOW, CaptureTarget::monitor(1)] {
+            host.create(&CreateOverlay::of(target)).expect("create");
+            announced.recv_timeout(WAIT).expect("creation announced");
+        }
+        let session = fake.session_for(WINDOW).expect("session").id;
+        fake.end_session(session, SessionEndReason::Failed);
+        announced.recv_timeout(WAIT).expect("loss announced");
+        // The overlay still gets its source back by itself.
+        announced.recv_timeout(WAIT).expect("return announced");
+        let live = |overlay: &OverlayInfo| overlay.state == OverlayState::Live;
+        assert!(host.overlays().iter().all(live));
     }
 
     #[test]

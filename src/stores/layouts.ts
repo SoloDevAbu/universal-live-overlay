@@ -32,6 +32,10 @@ interface LayoutsStore {
   layouts: LayoutInfo[];
   /** The list could not be read, so an empty one says nothing. */
   unreadable: boolean;
+  /** The app did not open the last layout, because it ended the last time it did. */
+  leftClosed: boolean;
+  /** The user has read that. */
+  acknowledgeLeftClosed: () => void;
   /** Asks for the list again after that. */
   reload: () => Promise<void>;
   replaceAll: (layouts: LayoutInfo[]) => void;
@@ -82,6 +86,8 @@ export const useLayoutsStore = create<LayoutsStore>()((set, get) => {
   return {
     layouts: [],
     unreadable: false,
+    leftClosed: false,
+    acknowledgeLeftClosed: () => set({ leftClosed: false }),
     replaceAll: (layouts) => set({ layouts, unreadable: false }),
     reload: async () => {
       await attempt("The saved layouts could not be read", async () => {
@@ -108,14 +114,11 @@ export const useLayoutsStore = create<LayoutsStore>()((set, get) => {
           showToast({ tone: "error", title: "The saved layouts could not be read" });
         },
       );
+      // True only once, also when this window is in the background, so it is
+      // kept until the user has seen it.
       wereLayoutsLeftClosed().then(
         (leftClosed) => {
-          if (!leftClosed) return;
-          showToast({
-            title: "Your last layout was left closed",
-            description:
-              "The app ended unexpectedly while opening it the last time. You can open it under Saved layouts.",
-          });
+          if (leftClosed) set({ leftClosed });
         },
         () => {
           // Outside the desktop app there is nobody to ask.

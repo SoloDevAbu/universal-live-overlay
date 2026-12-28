@@ -15,6 +15,7 @@
 //! The network and the installer are behind [`UpdateSource`], so all of this
 //! is tested without either.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -373,20 +374,49 @@ impl UpdateService {
             let Some(service) = service.upgrade() else {
                 return;
             };
-            match wake {
+            if matches!(wake, Err(RecvTimeoutError::Disconnected)) {
+                return;
+            }
+            let handled = catch_unwind(AssertUnwindSafe(|| match wake {
                 // A look can be due when a request arrives; the request comes first.
                 Ok(Wake::Check) => service.look(true),
-                Err(RecvTimeoutError::Timeout) => {
+                Ok(Wake::Download) => service.fetch(),
+                Ok(Wake::Install) => service.put_in_place(),
+                Ok(Wake::Look) => {}
+                Err(_) => {
                     if service.until_next_look() == Some(Duration::ZERO) {
                         service.look(false);
                     }
                 }
-                Ok(Wake::Download) => service.fetch(),
-                Ok(Wake::Install) => service.put_in_place(),
-                Ok(Wake::Look) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+            }));
+            if handled.is_err() {
+                tracing::error!("a step of an update failed unexpectedly");
+                service.give_up_step();
             }
         }
+    }
+
+    /// Ends a step that went wrong in a way nobody expected, as if it had
+    /// failed, so that the user can try again.
+    fn give_up_step(&self) {
+        self.change(|state| {
+            state.running = None;
+            state.failed_at = Some(unix_now());
+            state.status.progress_percent = None;
+            let known = if state.status.update.is_some() {
+                UpdateStage::Available
+            } else {
+                UpdateStage::Idle
+            };
+            let (stage, problem) = match state.status.stage {
+                UpdateStage::Checking => (known, UpdateProblem::BadAnswer),
+                UpdateStage::Downloading => (UpdateStage::Available, UpdateProblem::BadAnswer),
+                UpdateStage::Installing => (UpdateStage::Ready, UpdateProblem::InstallFailed),
+                UpdateStage::Idle | UpdateStage::Available | UpdateStage::Ready => return,
+            };
+            state.status.stage = stage;
+            state.status.problem = Some(problem);
+        });
     }
 
     /// How long until the app looks by itself. `None` when it does not.
@@ -578,6 +608,8 @@ pub mod testing {
         online: Vec<&'static str>,
         /// While set, a request waits until it is cancelled or this is unset.
         held: bool,
+        /// The next step panics.
+        broken: bool,
         /// The request that is waiting because of that.
         waiting: Option<CancelToken>,
     }
@@ -616,6 +648,15 @@ pub mod testing {
             self.0.1.notify_all();
         }
 
+        pub fn break_next(&self) {
+            self.script().broken = true;
+        }
+
+        fn may_panic(&self) {
+            let broken = std::mem::take(&mut self.script().broken);
+            assert!(!broken, "a step that goes wrong");
+        }
+
         pub fn went_online(&self) -> Vec<&'static str> {
             self.script().online.clone()
         }
@@ -631,6 +672,8 @@ pub mod testing {
                 script = waited.unwrap_or_else(PoisonError::into_inner).0;
             }
             script.waiting = None;
+            drop(script);
+            self.may_panic();
         }
 
         /// Whether a request is under way that nobody has cancelled.
@@ -664,6 +707,7 @@ pub mod testing {
         }
 
         fn install(&self, close: Box<dyn Fn() + Send + Sync>) -> Result<(), UpdateProblem> {
+            self.may_panic();
             let (closes, result) = self
                 .script()
                 .installs
@@ -791,6 +835,32 @@ mod tests {
             self.service.download().expect("download");
             self.wait_for(UpdateStage::Ready);
         }
+    }
+
+    #[test]
+    fn after_a_step_that_goes_wrong_the_user_can_try_again() {
+        let rig = Rig::new(FakeUpdates::default());
+        rig.source.break_next();
+        rig.service.check().expect("check");
+        let status = rig.wait_for(UpdateStage::Idle);
+        assert!(status.problem.is_some());
+
+        rig.source.answer_check(version_two());
+        rig.service.check().expect("check again");
+        rig.wait_for(UpdateStage::Available);
+        rig.source.break_next();
+        rig.service.download().expect("download");
+        let status = rig.wait_for(UpdateStage::Available);
+        assert!(status.problem.is_some());
+        assert_eq!(status.progress_percent, None);
+
+        rig.source.answer_download(Ok(()));
+        rig.service.download().expect("download again");
+        rig.wait_for(UpdateStage::Ready);
+        rig.source.break_next();
+        rig.service.install().expect("install");
+        let status = rig.wait_for(UpdateStage::Ready);
+        assert_eq!(status.problem, Some(UpdateProblem::InstallFailed));
     }
 
     #[test]

@@ -19,6 +19,7 @@
 //! The keyboard is not forwarded.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -653,7 +654,15 @@ fn run(shared: &Shared, events: &EventSink, injector: &mut dyn InputInjector) {
             }
             Job::Input(target, input) => (target, input),
         };
-        let refused = injector.inject(&target, input).err();
+        // One input that goes wrong must not end the thread: every later one
+        // would wait in the queue for ever.
+        let injected = catch_unwind(AssertUnwindSafe(|| injector.inject(&target, input)));
+        let refused = injected
+            .unwrap_or_else(|_| {
+                tracing::error!("an input could not be handed over");
+                Err(InputRefusal::Failed)
+            })
+            .err();
         match input.input {
             PointerInput::Move => last_move = Some(Instant::now()),
             // Only what the user did on purpose is worth a message. A
@@ -1114,6 +1123,7 @@ mod tests {
                 let _ = gate.recv();
             }
             let _ = self.got.send(input);
+            assert!(input.at.x != BROKEN, "an input that goes wrong");
             match *self.refuse.lock().expect("lock") {
                 Some(refusal) => Err(refusal),
                 None => Ok(()),
@@ -1127,6 +1137,9 @@ mod tests {
         outcomes: Receiver<BackendEvent>,
         refuse: Arc<Mutex<Option<InputRefusal>>>,
     }
+
+    /// An input at this place makes the injector panic.
+    const BROKEN: i32 = -77;
 
     fn bench(gate: Option<Receiver<()>>) -> Bench {
         let (got_sender, got) = mpsc::channel();
@@ -1173,6 +1186,15 @@ mod tests {
         button: LEFT,
         clicks: 1,
     };
+
+    #[test]
+    fn an_input_that_goes_wrong_does_not_stop_the_ones_after_it() {
+        let mut bench = bench(None);
+        for x in [BROKEN, 5] {
+            bench.forwarder.send(TARGET, input(x, DOWN));
+            assert_eq!(bench.got.recv_timeout(WAIT), Ok(input(x, DOWN)));
+        }
+    }
 
     #[test]
     fn a_slow_source_gets_the_newest_move_and_every_click() {

@@ -28,7 +28,8 @@ needs a line here saying why it is safe to sell with.
 | auto-launch | Launch at sign-in (registry entry on Windows, launch agent on macOS) | MIT |
 | tauri-plugin-single-instance | A second start shows the running app instead | MIT OR Apache-2.0 |
 | tauri-plugin-updater | Asks the update server, checks signatures, runs the installer | MIT OR Apache-2.0 |
-| open | Opens the log folder and the system's privacy settings | MIT |
+| open | Opens the log folder, the license texts and the system's privacy settings | MIT |
+| dunce | Short form of Windows paths, which the system's shell needs | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | serde, serde_json | Serialization | MIT OR Apache-2.0 |
 | thiserror | Error types | MIT OR Apache-2.0 |
 | tracing, tracing-subscriber | Logging, and the log file | MIT |
@@ -50,8 +51,21 @@ needs a line here saying why it is safe to sell with.
 | radix-ui | Accessible, unstyled UI primitives (dialog, select, slider, ...) | MIT |
 | lucide-react | Icons | ISC |
 
-Transitive dependencies are covered by the automated checks. A full third-party notices file
-is generated for the installers in Phase 12.
+Transitive dependencies are covered by the automated checks.
+
+## Third-party notices
+
+Most of these licenses ask that their text comes with the app. `src-tauri/THIRD_PARTY_NOTICES.txt`
+holds the licenses of every crate linked into the app on either system, of every npm package in
+the interface, and of SQLite, the Rust standard library and the WebView2 loader. It is bundled
+with the app and opened from Settings.
+
+`node scripts/third-party-notices.mjs` writes it. Run that after any change to `Cargo.lock` or
+`pnpm-lock.yaml` and commit the result: the Windows leg of CI fails when the file is out of date.
+A package that ships no license text gets the standard text of the license it names. One with a
+license the script has no text for makes it fail.
+
+Audit of 2026-12-28: no known vulnerability, no yanked crate, no license outside the policy.
 
 ## Development-only tools
 

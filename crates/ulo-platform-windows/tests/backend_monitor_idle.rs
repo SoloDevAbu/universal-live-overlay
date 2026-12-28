@@ -121,13 +121,14 @@ fn an_overlay_of_a_still_monitor_does_not_feed_itself() {
     if reports_changed_regions() {
         frames_of_a_still_desktop(&mut rig, "told what changed", alone);
         rig.run_for(Duration::from_millis(500), || {});
+        assert_eq!(rig.stats().echoes_found, 0, "nothing had to be compared");
     }
     // As on Windows 10 and Windows 11 before 24H2, where the frames have to
     // be compared.
     rig.engine.backend().ignore_changed_regions();
     frames_of_a_still_desktop(&mut rig, "comparing frames", alone);
     assert!(
-        rig.stats().frames_ignored > 0,
-        "the overlay's own frames were found"
+        rig.stats().echoes_found > 0,
+        "the overlay's own frames were found by comparing them"
     );
 }

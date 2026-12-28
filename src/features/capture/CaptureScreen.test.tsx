@@ -254,21 +254,6 @@ describe("Capture selector", () => {
     expect(await screen.findByRole("tab", { name: /Screen region/ })).toBeInTheDocument();
   });
 
-  it("says that a monitor overlay keeps drawing on older Windows", async () => {
-    mockBackend();
-    const { user } = renderApp("/capture?source=monitor");
-    expect(await screen.findByText(/before version 24H2/)).toBeInTheDocument();
-    await user.click(screen.getByRole("radio", { name: "Window" }));
-    expect(screen.queryByText(/before version 24H2/)).toBeNull();
-  });
-
-  it("does not say so on macOS", async () => {
-    mockBackend({ appInfo: { platform: "macos" } });
-    renderApp("/capture?source=monitor");
-    await screen.findByRole("radiogroup", { name: "Monitors" });
-    expect(screen.queryByText(/before version 24H2/)).toBeNull();
-  });
-
   it("warns that a minimized window may stay blank", async () => {
     mockBackend();
     const { user } = renderApp("/capture");

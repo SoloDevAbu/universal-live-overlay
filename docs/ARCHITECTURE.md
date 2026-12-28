@@ -45,9 +45,10 @@ costs one swap chain rather than a browser process.
   `input_request_permission`, `sources_list`; `overlay_list`, `overlay_create`, `overlay_update`, `overlay_close`;
   `license_status`, `license_activate`, `license_remove`; `overlay_recovery_candidates`,
   `overlay_reconnect`; `layouts_list`, `layout_save`, `layout_update`, `layout_rename`,
-  `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`;
+  `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`,
+  `layouts_left_closed`;
   `onboarding_needed`, `onboarding_finish`, `permission_settings_open`, `app_restart`,
-  `logs_open`; `update_status`, `update_check`, `update_download`, `update_install`.
+  `logs_open`, `licenses_open`; `update_status`, `update_check`, `update_download`, `update_install`.
   The shortcut and privacy commands are in their phases' sections.
 - Events: `overlays:changed` carries every overlay after any of them changed,
   `layouts:changed` every layout, and `updates:changed` how far an update is.
@@ -171,6 +172,34 @@ file beside it. It hears only the app's own crates, replaces the home directory 
 only the place of a panic and not its message, and stops a message after 20 repeats in ten
 minutes. `nothing_personal_reaches_the_log` in `ipc_tests.rs` runs the commands with marked names
 and searches the log for them; add new commands to it.
+
+A panic unwinds, also in a release build. The threads that serve the user's actions and the
+backend's events catch it, log it and go on, and a lock held by it is taken over. The overlay
+thread on Windows cannot go on without its windows, so it ends the app instead; so does a panic
+inside a call from the system. Nothing of the app outlives its process: windows, captures and
+the webview's processes end with it, which the end-to-end test checks after a forced kill.
+
+## What the window may do
+
+The webview is treated as the part most likely to go wrong. It has no access to files, the
+network or other programs, and no secret.
+
+- **Permissions.** `capabilities/default.json` grants only the calls `src/ipc` makes to Tauri
+  itself: listening to events and reading the window's place, scale and focus. Plugins are used
+  from Rust only. The app's own commands answer to its own pages alone.
+- **Content security policy** (`tauri.conf.json`). Scripts come from the app only, nothing is
+  embedded, submitted or framed, and the only connection is the IPC. Inline styles are allowed,
+  because Radix positions menus and dialogs with them. The end-to-end test runs under this
+  policy and fails when it blocks something.
+- **Navigation.** `stay_on_own_pages` refuses any address that is not the app's own.
+- **Commands** check what they are given (ranges, lengths, ids) and never take a path, an
+  address or a program from the interface: what is opened is decided in Rust.
+- **Input to other programs** (interactive mode) is refused for elevated programs, protected
+  windows and the system's password and permission prompts, on both systems. Input the source
+  has not taken is dropped when the mode ends.
+- **From outside** come license keys (length limited, signature checked before anything is
+  read), update packages (signed, with the version in the signature) and the database (a damaged
+  one is set aside).
 
 ## macOS decisions (Phase 1M)
 
@@ -602,8 +631,18 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   changed part is exactly the rectangle of an overlay that presented within the last 250 ms.
   A smaller change inside an overlay's rectangle is the monitor's own content, such as the
   mouse pointer, and is shown. On the CI runner a 60 FPS overlay of a still desktop fetched 68
-  frames in two seconds before this and 8 after. Older Windows does not say what changed, so
-  there such an overlay keeps drawing at its refresh rate, as if the screen were moving.
+  frames in two seconds before this and 8 after.
+- **Before Windows 11 24H2 the backend looks for itself.** There the capture does not say what
+  changed. After a monitor overlay has presented, a frame of the monitor is compared with a
+  copy of an earlier one by a compute shader (`compare.rs`), which reads back one number and
+  never a pixel. The same picture again is ignored like above. `EchoWatch` in `ulo-core`
+  decides when that is worth it: 50 ms after the overlay started to draw, then at doubling
+  intervals up to half a second while the screen really moves, and with every frame once the
+  overlay is at rest, so that the first change shows at once. The copy exists only while
+  a monitor is captured on such a system. Tests switch the reported regions off with
+  `ignore_changed_regions` to run this way on any Windows.
+- **A window that was just opened** can be refused by the system for a moment. `capture_item`
+  asks up to four times, one composed frame apart, before it says that the source is lost.
 - **After a device loss on a GPU**, a replacement on the software renderer is a stand-in: the
   overlay thread looks for the GPU again after 5 seconds, then at doubling intervals up to 5
   minutes, and moves everything back when it is there.
@@ -743,6 +782,12 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
   cannot be opened at all leaves everything as it was. A shortcut that is taken by now is left
   out and counted. With "restore the last layout" on, the layout with the latest `last_used_at`
   is opened in the background at startup.
+- **A layout that brings the app down is not opened again.** `Fact::OpeningLastLayout` is
+  stored before the layout is opened at startup and taken back ten seconds after it is open, or
+  when the app ends in an orderly way before that (`RunEvent::Exit`, or an update that closes
+  it). An app that hangs and has to be ended does not take it back. A start that still finds it
+  leaves the layout closed, once, and the interface says so until the user has read it
+  (`layouts_left_closed`, `LeftClosedNotice`).
 - **Locks.** The database is never locked while the engine or the shortcuts are asked:
   `LayoutService` reads, lets go, works, and writes.
 

@@ -269,7 +269,7 @@ impl Stage for WindowsStage {
             value,
             may_grow,
         };
-        Ok(vec![
+        let mut gauges = vec![
             gauge(
                 "private memory (MB)",
                 bytes_to_mb(process.private_bytes),
@@ -278,7 +278,12 @@ impl Stage for WindowsStage {
             gauge("handles", handles as f64, 24.0),
             gauge("window objects", f64::from(process.user_objects), 4.0),
             gauge("GDI objects", f64::from(process.gdi_objects), 8.0),
-        ])
+        ];
+        // Only with a real graphics card; the software renderer has none.
+        if let Some(bytes) = stats.video_memory_bytes {
+            gauges.push(gauge("graphics memory (MB)", bytes_to_mb(bytes), 24.0));
+        }
+        Ok(gauges)
     }
 }
 
