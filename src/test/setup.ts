@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { clearMocks } from "@tauri-apps/api/mocks";
 import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach } from "vitest";
+import { useAgentsStore } from "@/stores/agents";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useCaptureStore } from "@/stores/capture";
 import { useLayoutsStore } from "@/stores/layouts";
@@ -27,6 +28,7 @@ Element.prototype.setPointerCapture ??= () => {};
 Element.prototype.releasePointerCapture ??= () => {};
 
 const STORES = [
+  useAgentsStore,
   useAppInfoStore,
   useCaptureStore,
   useLayoutsStore,

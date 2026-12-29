@@ -394,6 +394,21 @@ describe("Capture selector: live preview", () => {
     await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(true));
   });
 
+  it("hides the preview while an agent waits for an answer, which it would cover", async () => {
+    layOutPreviewBox();
+    const backend = mockBackend();
+    const { user } = renderApp("/capture");
+    await user.click(await screen.findByRole("radio", { name: /Project notes/ }));
+    await waitFor(() => expect(backend.overlays()).toHaveLength(1));
+
+    await backend.askForConsent({});
+    await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(false));
+    await screen.findByRole("alertdialog");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(backend.overlays()[0]?.config.visible).toBe(true));
+  });
+
   it("stays away after an emergency until a source is chosen again", async () => {
     const backend = mockBackend();
     layOutPreviewBox();

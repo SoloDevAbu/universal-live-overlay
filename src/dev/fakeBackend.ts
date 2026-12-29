@@ -6,10 +6,13 @@
  */
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import type { ConsentRequest } from "@/ipc/bindings/ConsentRequest";
 import type { Feature } from "@/ipc/bindings/Feature";
 import type { ShortcutInfo } from "@/ipc/bindings/ShortcutInfo";
 import type { Tier } from "@/ipc/bindings/Tier";
 import type {
+  AddedAgent,
+  AgentsStatus,
   AppInfo,
   CaptureStatus,
   CaptureTarget,
@@ -103,6 +106,8 @@ export interface FakeBackendOptions {
   introduced?: boolean;
   /** How far an update is. By default nothing newer is known. */
   updates?: Partial<UpdateStatus>;
+  /** The agents with a key and what they did. None by default. */
+  agents?: Partial<AgentsStatus>;
 }
 
 /** A saved layout with the overlays in it, as they were when it was saved. */
@@ -129,6 +134,11 @@ export interface FakeBackend {
   updates: () => UpdateStatus;
   /** Plays the update service getting on: the status changes, and an event follows. */
   setUpdates: (status: Partial<UpdateStatus>) => Promise<void>;
+  agents: () => AgentsStatus;
+  /** Plays something an agent did or the native side found out, and the event after it. */
+  setAgents: (status: Partial<AgentsStatus>) => Promise<void>;
+  /** Plays an agent that needs the user's permission. */
+  askForConsent: (question: Partial<ConsentRequest>) => Promise<void>;
   setInputPermission: (permission: PermissionState) => void;
   /** Plays what became of the last click on an interactive overlay. */
   reportInput: (overlayId: number, refused: OverlayInfo["inputRefused"]) => Promise<void>;
@@ -151,6 +161,7 @@ const ALL_FEATURES: Feature[] = [
   "performanceControls",
   "snapping",
   "interactiveMode",
+  "agentControl",
 ];
 
 /** What `ulo_core::plan` answers for each tier. */
@@ -191,7 +202,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     platform: "windows",
     arch: "x86_64",
     captureSupported: true,
-    schemaVersion: 6,
+    schemaVersion: 7,
     ...options.appInfo,
   };
   let settings: Settings = { ...DEFAULT_SETTINGS, ...options.settings };
@@ -220,6 +231,16 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     updatedFrom: null,
     ...options.updates,
   };
+  let agents: AgentsStatus = {
+    access: settings.agentControl ? "on" : "off",
+    paused: false,
+    agents: [],
+    question: null,
+    activity: [],
+    ...options.agents,
+  };
+  let nextAgentId = agents.agents.reduce((max, { id }) => Math.max(max, id), 0) + 1;
+  let nextQuestionId = 1;
   const failures = new Map<string, CommandError[]>();
   let shortcuts: Record<string, string | null> = { ...SHORTCUT_DEFAULTS };
   const holds = new Map<string, Promise<void>>();
@@ -243,6 +264,12 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     updates = { ...updates, ...status };
     await emit("updates:changed", updates);
     return updates;
+  }
+
+  async function setAgents(status: Partial<AgentsStatus>): Promise<AgentsStatus> {
+    agents = { ...agents, ...status };
+    await emit("agents:changed", agents);
+    return agents;
   }
 
   /** The next step of an update. How it ends is for the test to play, with `setUpdates`. */
@@ -518,6 +545,14 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           fail("invalidInput", "resolutionScalePercent must be between 25 and 100.");
         }
         settings = { ...settings, ...patch };
+        if (patch.agentControl !== undefined) {
+          await setAgents({
+            access: patch.agentControl ? "on" : "off",
+            paused: false,
+            question: null,
+            agents: agents.agents.map((agent) => ({ ...agent, connected: false })),
+          });
+        }
         if (patch.checkForUpdates === false && updates.stage !== "ready") {
           await setUpdates({ stage: "idle", update: null, progressPercent: null, problem: null });
         }
@@ -525,6 +560,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
       }
       case "settings_reset":
         settings = DEFAULT_SETTINGS;
+        await setAgents({ access: "off", paused: false, question: null });
         return settings;
       case "capture_status":
         return { capabilities, permission, inputPermission } satisfies CaptureStatus;
@@ -744,6 +780,44 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
         return advance("downloading", true);
       case "update_install":
         return advance("installing", false);
+      case "agents_status":
+        return agents;
+      case "agent_add": {
+        requireFeature("agentControl", "Control by AI agents is part of Pro.");
+        const name = String(args.name).trim();
+        if (agents.agents.some((agent) => agent.name.toLowerCase() === name.toLowerCase())) {
+          fail("invalidInput", "Another agent already has this name.");
+        }
+        const id = nextAgentId++;
+        const agent: AgentsStatus["agents"][number] = {
+          id,
+          name,
+          createdAt: clock++,
+          lastSeenAt: null,
+          connected: false,
+          mayReadTitles: false,
+        };
+        const status = await setAgents({ agents: [...agents.agents, agent] });
+        return {
+          status,
+          id,
+          key: `ulo_${id}_SAMPLE0KEY0SAMPLE0KEY0SAMPLE0KEY0SAMPLE0KEY`,
+          program:
+            appInfo.platform === "macos"
+              ? "/Applications/Universal Live Overlay.app/Contents/MacOS/universal-live-overlay"
+              : "C:\\Program Files\\Universal Live Overlay\\universal-live-overlay.exe",
+        } satisfies AddedAgent;
+      }
+      case "agent_remove":
+        return setAgents({ agents: agents.agents.filter(({ id }) => id !== args.id) });
+      case "agent_consent_answer":
+        if (agents.question?.id !== args.id) {
+          fail("invalidInput", "This question is no longer open.");
+        }
+        await setAgents({ question: null });
+        return undefined;
+      case "agents_resume":
+        return setAgents({ paused: false });
       // The window calls the capture preview makes to find its place on screen.
       case "plugin:window|inner_position":
         return { x: windowGeometry.x, y: windowGeometry.y };
@@ -789,6 +863,25 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
     updates: () => updates,
     setUpdates: async (status) => {
       await setUpdates(status);
+    },
+    agents: () => agents,
+    setAgents: async (status) => {
+      await setAgents(status);
+    },
+    askForConsent: async (question) => {
+      await setAgents({
+        question: {
+          id: nextQuestionId++,
+          agent: "Claude Code",
+          deed: "changeOverlay",
+          subject: "Tutorial video",
+          newName: null,
+          appName: null,
+          reasons: ["clickThrough"],
+          timeoutSeconds: 50,
+          ...question,
+        },
+      });
     },
     setInputPermission: (next) => {
       inputPermission = next;

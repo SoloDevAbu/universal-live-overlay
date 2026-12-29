@@ -392,7 +392,9 @@ impl<B: CaptureBackend> Engine<B> {
             }
             changed = self.follow_desktop();
         }
-        changed |= self.find_lost_sources();
+        if !self.sources_held {
+            changed |= self.find_lost_sources();
+        }
         // Without any overlay found, it can also have been the last attempt
         // for one, or the first after a change. And a failed attempt can
         // find that a running capture has died, which takes the source from
@@ -404,8 +406,18 @@ impl<B: CaptureBackend> Engine<B> {
     /// changes with every new reason to look, which is when looking at once
     /// is worthwhile.
     pub fn recovery_wanted(&self) -> Option<u64> {
-        let wanted = self.desktop_changed || self.overlays.values().any(Entry::wants_source);
+        let waiting = || self.overlays.values().any(Entry::wants_source);
+        let wanted = self.desktop_changed || (!self.sources_held && waiting());
         wanted.then_some(self.reasons_to_look)
+    }
+
+    /// While `hold` is on, [`Engine::recover`] connects no lost overlay: it
+    /// would come up on top of whatever must not be covered now. What the
+    /// user asks for still happens at once.
+    pub fn hold_sources(&mut self, hold: bool) {
+        if std::mem::replace(&mut self.sources_held, hold) && !hold {
+            self.look_soon();
+        }
     }
 
     pub(super) fn look_soon(&mut self) {

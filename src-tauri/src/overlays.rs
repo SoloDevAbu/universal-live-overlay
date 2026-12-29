@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ulo_core::Settings;
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     BackendError, BackendEvent, CaptureBackend, CaptureTarget, CreateOverlay, Engine, EngineError,
     EngineSettings, EventSink, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
@@ -16,6 +16,7 @@ use ulo_core::engine::{
 };
 use ulo_core::ipc::{CaptureStatus, CommandError, ErrorCode};
 use ulo_core::plan::Capabilities;
+use ulo_core::{Rect, Settings};
 
 use crate::licensing::needs_pro;
 
@@ -52,6 +53,10 @@ pub trait OverlayService: Send + Sync {
     /// Moves every overlay that is on no monitor any more back onto one.
     /// Returns whether any had to be moved.
     fn bring_on_screen(&self) -> Result<bool, CommandError>;
+    /// The monitors, and what of them is free for overlays.
+    fn desktop(&self) -> Result<DesktopLayout, CommandError>;
+    /// Where [`create`](Self::create) puts an overlay now.
+    fn frame_for_new(&self, request: &CreateOverlay) -> Result<Rect, CommandError>;
     /// Emergency recovery: turns click-through and interactive mode off for
     /// every overlay and hides it, in one step that nothing else can interleave with. An
     /// overlay that cannot be brought into that state is closed, so that
@@ -72,6 +77,9 @@ pub trait OverlayService: Send + Sync {
         configs: Vec<OverlayConfig>,
         replace: bool,
     ) -> Result<Vec<Option<OverlayInfo>>, CommandError>;
+    /// While `hold` is on, no overlay that lost its source comes back by
+    /// itself. See [`Engine::hold_sources`].
+    fn hold_sources(&self, hold: bool);
     /// The sources the user can pick for an overlay that lost its own, the
     /// likeliest first.
     fn recovery_candidates(&self, id: OverlayId) -> Result<Vec<SourceCandidate>, CommandError>;
@@ -382,8 +390,20 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
         Ok(engine.privacy_mode())
     }
 
+    fn hold_sources(&self, hold: bool) {
+        self.batch(|engine| engine.hold_sources(hold));
+    }
+
     fn bring_on_screen(&self) -> Result<bool, CommandError> {
         self.change(Engine::bring_on_screen)
+    }
+
+    fn desktop(&self) -> Result<DesktopLayout, CommandError> {
+        self.engine().desktop_layout().map_err(engine_error)
+    }
+
+    fn frame_for_new(&self, request: &CreateOverlay) -> Result<Rect, CommandError> {
+        self.engine().frame_for_new(request).map_err(engine_error)
     }
 
     fn emergency(&self) -> Vec<OverlayId> {

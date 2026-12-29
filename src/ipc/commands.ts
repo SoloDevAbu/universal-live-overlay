@@ -7,6 +7,8 @@
  * capture and rendering pipeline.
  */
 import { invoke } from "@tauri-apps/api/core";
+import type { AddedAgent } from "./bindings/AddedAgent";
+import type { AgentsStatus } from "./bindings/AgentsStatus";
 import type { AppInfo } from "./bindings/AppInfo";
 import type { CaptureStatus } from "./bindings/CaptureStatus";
 import type { CaptureTarget } from "./bindings/CaptureTarget";
@@ -32,6 +34,8 @@ import type { SystemPermission } from "./bindings/SystemPermission";
 import type { UpdateStatus } from "./bindings/UpdateStatus";
 
 export type {
+  AddedAgent,
+  AgentsStatus,
   AppInfo,
   CaptureStatus,
   CommandError,
@@ -413,4 +417,31 @@ export function downloadUpdate(): Promise<UpdateStatus> {
 /** Closes every overlay, installs the downloaded version and starts it. */
 export function installUpdate(): Promise<UpdateStatus> {
   return invoke<UpdateStatus>("update_install");
+}
+
+// AI agents.
+
+/** Who may come in, what they did and the open question. Later changes arrive as "agents:changed". */
+export function getAgentsStatus(): Promise<AgentsStatus> {
+  return invoke<AgentsStatus>("agents_status");
+}
+
+/** Lets another agent in. Its key is in the answer and never again. */
+export function addAgent(name: string): Promise<AddedAgent> {
+  return invoke<AddedAgent>("agent_add", { name });
+}
+
+/** Takes an agent's key away and ends its connections. */
+export function removeAgent(id: number): Promise<AgentsStatus> {
+  return invoke<AgentsStatus>("agent_remove", { id });
+}
+
+/** The user's answer to the question with this id. Rejects when it is no longer open. */
+export function answerAgent(id: number, allow: boolean): Promise<void> {
+  return invoke<void>("agent_consent_answer", { id, allow });
+}
+
+/** Lets the agents go on after emergency recovery has stopped them. */
+export function resumeAgents(): Promise<AgentsStatus> {
+  return invoke<AgentsStatus>("agents_resume");
 }

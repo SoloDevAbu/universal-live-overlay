@@ -6,13 +6,14 @@ use rusqlite_migration::{M, Migrations};
 
 /// Append new migrations at the end. Never edit, reorder or remove one that
 /// has shipped: its position is the schema version stored in user databases.
-const MIGRATION_SQL: [&str; 6] = [
+const MIGRATION_SQL: [&str; 7] = [
     include_str!("../migrations/0001_settings.sql"),
     include_str!("../migrations/0002_layouts.sql"),
     include_str!("../migrations/0003_overlays.sql"),
     include_str!("../migrations/0004_shortcuts.sql"),
     include_str!("../migrations/0005_license.sql"),
     include_str!("../migrations/0006_facts.sql"),
+    include_str!("../migrations/0007_agents.sql"),
 ];
 
 /// Schema version of a fully migrated database.
@@ -50,6 +51,7 @@ mod tests {
         0xa020_17a3_185e_f14f,
         0x882d_8e6d_5960_c067,
         0x3962_7065_ed67_f9d8,
+        0x5ee6_f7b5_c1e5_e828,
     ];
 
     #[test]
@@ -94,6 +96,7 @@ mod tests {
         assert_eq!(
             tables,
             [
+                "agents",
                 "facts",
                 "layout_items",
                 "layouts",
@@ -108,7 +111,7 @@ mod tests {
     /// Data written by the app at each schema version: `(version, statements)`.
     /// A database at version N holds the rows of every entry up to N.
     /// When a migration adds a table or column, add an entry with rows for it.
-    const SEED: [(u32, &str); 6] = [
+    const SEED: [(u32, &str); 7] = [
         (
             1,
             "INSERT INTO settings (key, value, updated_at) VALUES ('appearance', '\"dark\"', 111);",
@@ -138,6 +141,11 @@ mod tests {
             6,
             "INSERT INTO facts (key, value) VALUES ('introductionDone', '1');",
         ),
+        (
+            7,
+            "INSERT INTO agents (id, name, verifier, created_at, last_seen_at)
+                 VALUES (4, 'Helper', zeroblob(32), 777, 778);",
+        ),
     ];
 
     /// Reads every seeded row back, as text, from a fully migrated database.
@@ -155,6 +163,8 @@ mod tests {
                  FROM (SELECT * FROM shortcuts ORDER BY action)",
             "SELECT group_concat(id || ':' || license_key || ':' || activated_at, ';') FROM license",
             "SELECT group_concat(key || '=' || value, ';') FROM facts",
+            "SELECT group_concat(id || ':' || name || ':' || length(verifier) || ':' || created_at
+                 || ':' || last_seen_at, ';') FROM agents",
         ]
         .iter()
         .map(|sql| {
@@ -165,7 +175,7 @@ mod tests {
         .collect()
     }
 
-    const EXPECTED_DUMP: [(u32, &str); 7] = [
+    const EXPECTED_DUMP: [(u32, &str); 8] = [
         (1, "appearance=\"dark\"@111"),
         (2, "7:Work:3:222:223:224"),
         (2, "7:0:{\"source\":\"a\"};7:1:{\"source\":\"b\"}"),
@@ -173,6 +183,7 @@ mod tests {
         (4, "emergency=off@445;toggleAll=Ctrl+H@444"),
         (5, "1:KEY-1:555"),
         (6, "introductionDone=1"),
+        (7, "4:Helper:32:777:778"),
     ];
 
     #[test]
@@ -258,6 +269,10 @@ mod tests {
                 .facts()
                 .set(crate::Fact::UpdatingFrom, "1.0.0")
                 .expect("set fact");
+            storage
+                .agents()
+                .add("Added after the upgrade", &[7; 32])
+                .expect("add agent");
         }
     }
 }

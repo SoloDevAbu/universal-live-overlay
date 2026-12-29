@@ -1,9 +1,11 @@
 import { type ReactNode, useEffect } from "react";
 import { Toaster, TooltipProvider } from "@/components/ui";
+import { ConsentDialog } from "@/features/agents/ConsentDialog";
 import { closeLeftoverPreview } from "@/features/capture/useNativePreview";
 import { listOverlays, type OverlayInfo } from "@/ipc/commands";
 import { onIpcEvent } from "@/ipc/events";
 import { applyTheme } from "@/lib/theme";
+import { useAgentsStore } from "@/stores/agents";
 import { useAppInfoStore } from "@/stores/appInfo";
 import { useLayoutsStore } from "@/stores/layouts";
 import { useLicenseStore } from "@/stores/license";
@@ -33,6 +35,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     void useOnboardingStore.getState().load();
     closeLeftoverPreview();
     const stopFollowingLayouts = useLayoutsStore.getState().follow();
+    const stopFollowingAgents = useAgentsStore.getState().follow();
     const stopFollowingUpdates = useUpdatesStore.getState().follow();
 
     // The event only reports changes, so overlays that exist before this
@@ -59,6 +62,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       current = false;
       stopListening();
       stopFollowingLayouts();
+      stopFollowingAgents();
       stopFollowingUpdates();
     };
   }, []);
@@ -66,6 +70,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <TooltipProvider>
       {children}
+      <ConsentDialog />
       <Toaster />
     </TooltipProvider>
   );

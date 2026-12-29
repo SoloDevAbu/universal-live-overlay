@@ -41,6 +41,29 @@ They work in every app. On a Mac, Ctrl is Control, Alt is Option and Backspace i
 
 You can change them under **Keyboard shortcuts** (Pro; the emergency shortcut always).
 
+## AI agents (Pro)
+
+An AI agent on your computer, such as Claude Code, can set up overlays for you: "put the build output
+in the bottom right corner, half transparent".
+
+1. Open **AI agents** and switch on **Let AI agents control the app**.
+2. Choose **Add an agent**, give it a name, and follow the steps shown. For Claude Code that is one
+   command to paste into a terminal. The command holds the agent's key, so do not share it.
+   If you added one before, run `claude mcp remove --scope user universal-live-overlay` first.
+3. Start the agent again and ask it.
+
+The agent can create overlays, move them and change their look at once. The app asks **you** first
+when it wants to let clicks through an overlay, close, rename or replace overlays you opened, show
+something you marked as sensitive, cover most of a screen, replace or delete a layout, or read the titles of
+your windows. If you do not answer within 50 seconds, it does not happen. An agent never gets a
+picture of your screen from the app, and cannot change your settings, shortcuts or license.
+
+The emergency shortcut also stops every agent, until you let them go on under **AI agents**. The same
+screen shows what agents did. **Remove** takes an agent's key away.
+
+These rules cover what an agent does through this app. If you let an agent control your mouse and
+keyboard with another tool, it can do whatever you can do, also press **Allow** here.
+
 ## The app keeps running
 
 Closing the window leaves the app in the tray (the menu bar on a Mac), so your overlays stay. Click
@@ -52,7 +75,7 @@ that closing the window ends it.
 The free version has one overlay at a time, of a window or a region, with opacity, click-through,
 freeze and the standard shortcuts. Pro has as many overlays as your computer can handle, whole
 monitors, interactive mode, saved layouts, rounded corners, borders and shadows, magnification,
-snapping, your own shortcuts and more performance settings.
+snapping, your own shortcuts, control by AI agents and more performance settings.
 
 Enter your license key under **License**. It is checked on your computer, without the internet. One
 purchase is for 2 of your devices.
@@ -73,6 +96,10 @@ purchase is for 2 of your devices.
 - **A shortcut does nothing.** Another program may use it. **Keyboard shortcuts** says so.
 - **A click in interactive mode does nothing.** Some apps accept clicks only while they are in
   front. Click in the app itself.
+- **An AI agent says the app is not running.** Start the app, and check that **AI agents** is switched
+  on. If you moved the app to another folder, remove the agent and add it again.
+- **On a Mac you do not see an agent's question.** macOS hides it while another app fills the screen.
+  Leave full screen and ask the agent again.
 - **Ask for help** with the log file: **Settings, Help, Log file**. It holds no window titles and
   nothing from your screen.
 
@@ -80,7 +107,8 @@ purchase is for 2 of your devices.
 
 The app has no account, no telemetry and no server. It goes online only to look for updates, which
 you can switch off under **Settings, Updates**. A layout stores which windows it had and where, never
-what was in them.
+what was in them. AI agents reach the app only from this computer, and learn window titles only if you
+allow it. What an agent learns can go to the company behind it.
 
 Overlays marked **Sensitive** disappear while **Privacy mode** is on. On Windows they are also left
 out of screen sharing and recordings where the other app respects that; from macOS 15 on that is not

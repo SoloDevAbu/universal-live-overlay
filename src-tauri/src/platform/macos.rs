@@ -33,3 +33,28 @@ pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::ac
 pub fn layout_virtual_key(_scan_code: u32) -> Option<u32> {
     None
 }
+
+/// The window becomes the first of the app, which stays in the background.
+pub fn raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    super::tauri_raise(window);
+}
+
+pub fn lower<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    how: super::Leave,
+    _place: Place,
+) {
+    super::tauri_lower(window, how);
+}
+
+pub fn hide<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let _ = window.hide();
+}
+
+/// The system does not tell what is around a window.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Place {}
+
+pub fn place<R: tauri::Runtime>(_window: &tauri::WebviewWindow<R>) -> Place {
+    Place {}
+}

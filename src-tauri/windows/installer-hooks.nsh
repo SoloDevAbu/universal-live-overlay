@@ -15,8 +15,44 @@
 !define MUI_CUSTOMFUNCTION_GUIINIT RememberSignIn
 Var OpensAtSignIn
 
+; Tauri ends the running app, and with it the helpers of AI agents, which are the
+; same program. Windows can keep the file of a program that has ended for another
+; moment, and the installer would stop with an error about it. So this does what
+; Tauri does, and then waits until the file is free. Tauri finds nothing to end
+; after that.
+!macro ULO_END_THE_APP prefix
+  Function ${prefix}EndTheApp
+    Push $0
+    Push $1
+    Push $2
+    Push $3
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    ; 15 seconds.
+    ${For} $1 1 75
+      ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+        ${ExitFor}
+      ${EndIf}
+      ClearErrors
+      FileOpen $0 "$INSTDIR\${MAINBINARYNAME}.exe" a
+      ${IfNot} ${Errors}
+        FileClose $0
+        ${ExitFor}
+      ${EndIf}
+      Sleep 200
+    ${Next}
+    ClearErrors
+    Pop $3
+    Pop $2
+    Pop $1
+    Pop $0
+  FunctionEnd
+!macroend
+
 ; Tauri places this among the pages, where its names are known already.
 !macro NSIS_HOOK_PREFINISHPAGE
+  !insertmacro ULO_END_THE_APP ""
+  !insertmacro ULO_END_THE_APP "un."
+
   Function RememberSignIn
     Push $0
     Push $1
@@ -57,6 +93,11 @@ Var OpensAtSignIn
     MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} needs Windows 10 version 22H2 or later. Update Windows and run this installer again." /SD IDOK
     Abort
   ${EndIf}
+  Call EndTheApp
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  Call un.EndTheApp
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

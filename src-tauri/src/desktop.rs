@@ -18,8 +18,10 @@ use ulo_core::ipc::NAVIGATE_EVENT;
 use ulo_core::shortcuts::{Accelerator, Key, NamedKey, SHORTCUT_RECORDED_EVENT, ShortcutAction};
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::agents::AgentService;
 use crate::layouts::LayoutService;
 use crate::overlays::OverlayService;
+use crate::platform::{self, Leave, Place};
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
 use crate::startup::{AUTOSTART_ARGUMENT, AutoLaunch, AutoLaunchFailed};
 use crate::state::AppState;
@@ -369,6 +371,75 @@ impl<R: Runtime> Shell for DesktopShell<R> {
         // so it is not taken for a second start of a running app.
         self.0.request_restart();
     }
+
+    fn stop_agents(&self) {
+        if let Some(agents) = self.0.try_state::<Arc<AgentService>>() {
+            agents.pause();
+        }
+    }
+}
+
+/// Shows the main window over everything else while an agent waits for the
+/// user's answer, and puts it back where it was afterwards.
+#[derive(Debug, Default)]
+pub struct Attention {
+    /// What was done to the window for the question that is open.
+    changed: Mutex<Option<(Leave, Place)>>,
+}
+
+impl Attention {
+    /// For [`crate::agents::AgentHooks::attention`]. Not for the main thread.
+    pub fn hook<R: Runtime>(app: AppHandle<R>) -> impl Fn(bool) + Send + Sync {
+        app.manage(Self::default());
+        move |wanted| {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                app.state::<Self>().set(&window, wanted);
+            }
+        }
+    }
+
+    /// The user has opened or closed the window during a question. It stays
+    /// that way.
+    fn overrule<R: Runtime>(app: &AppHandle<R>, now: Leave) {
+        if let Some(attention) = app.try_state::<Self>()
+            && let Some(before) = attention.changed().as_mut()
+        {
+            *before = (now, Place::default());
+        }
+    }
+
+    /// Not to be held while the window is changed: the main thread takes part
+    /// in that, and it can be waiting here.
+    fn changed(&self) -> std::sync::MutexGuard<'_, Option<(Leave, Place)>> {
+        self.changed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Each step is tried even when one before it failed. Not called twice at
+    /// the same time: there is only one question.
+    fn set<R: Runtime>(&self, window: &tauri::WebviewWindow<R>, wanted: bool) {
+        if wanted {
+            let hidden = !window.is_visible().unwrap_or(true);
+            let before = match window.is_minimized().unwrap_or(false) {
+                // On macOS a window in the Dock does not count as visible.
+                true if !hidden || cfg!(target_os = "macos") => Leave::Minimized,
+                _ if hidden => Leave::Hidden,
+                _ => Leave::Open,
+            };
+            let place = platform::place(window);
+            self.changed().get_or_insert((before, place));
+            // Above the overlays, too. It does not take the keyboard: what
+            // the user is typing elsewhere must not answer the question.
+            platform::raise(window);
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+            return;
+        }
+        let before = self.changed().take();
+        let Some((before, place)) = before else {
+            return;
+        };
+        let _ = window.request_user_attention(None);
+        platform::lower(window, before, place);
+    }
 }
 
 /// The actions thread ends the app only after the engine closed everything.
@@ -384,6 +455,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>, path: Option<&str>) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
+    Attention::overrule(app, Leave::Open);
     // Each step is tried even when one before it failed.
     let _ = window.unminimize();
     let _ = window.show();
@@ -562,7 +634,8 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     // The window is kept in both cases: the overlays have to be closed
     // before the process ends, which `quit` does.
     api.prevent_close();
-    let _ = window.hide();
+    Attention::overrule(app, Leave::Hidden);
+    platform::hide(window);
     if !stays_in_tray(app) {
         quit(app);
     }
@@ -602,6 +675,9 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         RunEvent::Exit => {
             if let Some(layouts) = app.try_state::<Arc<LayoutService>>() {
                 layouts.last_layout_is_fine();
+            }
+            if let Some(agents) = app.try_state::<Arc<AgentService>>() {
+                agents.close();
             }
         }
         _ => {}

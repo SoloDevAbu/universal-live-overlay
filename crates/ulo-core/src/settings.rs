@@ -114,6 +114,9 @@ define_settings! {
     /// Allow the app to go online to look for a new version. Nothing else in
     /// the app uses the network.
     check_for_updates: bool = true,
+    /// Let AI agents that run on this computer and have a key work with the
+    /// app, see [`crate::agent`].
+    agent_control: bool = false,
 }
 
 fn check_range(field: &'static str, value: u8, (min, max): (u8, u8)) -> Result<(), SettingsError> {

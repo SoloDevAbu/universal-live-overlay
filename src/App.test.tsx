@@ -17,6 +17,7 @@ const HEADINGS = [
   "Overlays",
   "Saved layouts",
   "Keyboard shortcuts",
+  "AI agents",
   "Settings",
 ];
 
@@ -25,7 +26,7 @@ afterEach(() => {
 });
 
 describe("navigation", () => {
-  it("offers the six screens in the main navigation", () => {
+  it("offers the seven screens in the main navigation", () => {
     mockAppInfo();
     renderApp();
 
@@ -95,7 +96,7 @@ describe("navigation", () => {
     }
     expect(screen.getByRole("link", { name: "Settings" })).toHaveAttribute(
       "aria-keyshortcuts",
-      "Control+6",
+      "Control+7",
     );
   });
 

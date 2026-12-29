@@ -3,10 +3,12 @@
  * memory, with a few overlays and layouts already there. Loaded only in
  * development, by opening the app with "?demo" (see main.tsx), so none of it
  * is part of a release build. Add "&platform=macos", "&permission=denied",
- * "&tier=free", "&storage=recoveredFromCorruption", "&introduction" or
- * "&update=available" (or another stage) to see those states.
+ * "&tier=free", "&storage=recoveredFromCorruption", "&introduction",
+ * "&update=available" (or another stage), "&agents" or "&consent" to see
+ * those states.
  */
 import { invoke } from "@tauri-apps/api/core";
+import type { AgentActivity } from "@/ipc/bindings/AgentActivity";
 import type { AppInfo, PermissionState, StorageStatus, UpdateStatus } from "@/ipc/commands";
 import { INTRODUCED_HINT_KEY } from "@/stores/onboarding";
 import { installFakeBackend, SAMPLE_SOURCES } from "./fakeBackend";
@@ -35,6 +37,7 @@ export function loadDemoData(): void {
     appInfo: { platform, arch: platform === "macos" ? "aarch64" : "x86_64" },
     permission,
     tier,
+    settings: { agentControl: params.has("agents") || params.has("consent") },
     capture: { canExcludeFromCapture: platform !== "macos" },
     storage: { health, persistent: !health.startsWith("temporary") },
     sources: empty ? { monitors: SAMPLE_SOURCES.monitors, windows: [] } : SAMPLE_SOURCES,
@@ -73,6 +76,39 @@ export function loadDemoData(): void {
     await invoke("layout_save", { name: "Trading desk", overlays: [1, 2, 3, 4] });
     await invoke("layout_save", { name: "Design review", overlays: [3] });
     await backend.loseSource(4);
+    if (params.has("agents")) {
+      const now = Math.floor(Date.now() / 1000);
+      const did = (
+        id: number,
+        deed: AgentActivity["deed"],
+        subject: string | null,
+        outcome: AgentActivity["outcome"],
+      ) => ({ id, at: now - 600 + id * 60, agent: "Claude Code", deed, subject, outcome });
+      await invoke("agent_add", { name: "Claude Code" });
+      await invoke("agent_add", { name: "Build helper" });
+      await backend.setAgents({
+        paused: params.get("agents") === "paused",
+        agents: backend.agents().agents.map((agent, index) => ({
+          ...agent,
+          connected: index === 0,
+          lastSeenAt: index === 0 ? now : null,
+          mayReadTitles: index === 0,
+        })),
+        activity: [
+          did(5, "deleteLayout", "Trading desk", "refused"),
+          did(4, "changeOverlay", "Tutorial video", "allowed"),
+          did(3, "createOverlay", null, "blocked"),
+          did(2, "createOverlay", "Build output", "done"),
+          did(1, "readTitles", null, "allowed"),
+        ],
+      });
+    }
+    if (params.has("consent")) {
+      await backend.askForConsent({
+        appName: "Browser",
+        reasons: ["clickThrough", "visibleInCaptures"],
+      });
+    }
     backend.calls.length = 0;
   })().catch(() => {
     // With the permission refused there are simply no overlays.

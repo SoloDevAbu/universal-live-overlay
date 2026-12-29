@@ -32,6 +32,30 @@ function fullBackend(options: Parameters<typeof mockBackend>[0] = {}) {
   return mockBackend({
     overlays: [makeOverlayInfo("Video", 1), lost],
     layouts: [makeSavedLayout({ id: 1, name: "Coding" })],
+    agents: {
+      access: "on",
+      paused: true,
+      agents: [
+        {
+          id: 1,
+          name: "Claude Code",
+          createdAt: 1_797_758_200,
+          lastSeenAt: 1_797_758_300,
+          connected: true,
+          mayReadTitles: true,
+        },
+      ],
+      activity: [
+        {
+          id: 1,
+          at: 1_797_758_300,
+          agent: "Claude Code",
+          deed: "createOverlay",
+          subject: "Video",
+          outcome: "done",
+        },
+      ],
+    },
     ...options,
   });
 }
@@ -43,6 +67,7 @@ describe("every screen has names, roles and headings in order", () => {
     ["/overlays", "Overlays"],
     ["/layouts", "Saved layouts"],
     ["/shortcuts", "Keyboard shortcuts"],
+    ["/agents", "AI agents"],
     ["/settings", "Settings"],
     ["/license", "License"],
   ])("%s", async (path, name) => {
@@ -108,6 +133,8 @@ describe("dialogs and menus", () => {
     ["/settings", "Reset settings"],
     ["/shortcuts", "Change shortcut for New capture"],
     ["/shortcuts", "Reset to defaults"],
+    ["/agents", "Add an agent"],
+    ["/agents", "Remove Claude Code"],
     ["/layouts", "Rename Coding"],
     ["/layouts", "Delete Coding"],
     ["/layouts", "Restore Coding"],
@@ -117,6 +144,19 @@ describe("dialogs and menus", () => {
     const { user } = renderApp(path);
     await user.click(await screen.findByRole("button", { name: button }));
     await screen.findByRole("dialog");
+    await expectAccessible();
+  });
+
+  it("a question from an agent, and the steps to connect one", async () => {
+    const backend = fullBackend();
+    const { user } = renderApp("/agents");
+    await user.click(await screen.findByRole("button", { name: "Add an agent" }));
+    await user.type(screen.getByRole("textbox", { name: "Name" }), "Second{Enter}");
+    await screen.findByRole("dialog", { name: "Connect Second" });
+    await expectAccessible();
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await backend.askForConsent({ appName: "Browser", reasons: ["clickThrough", "coverScreen"] });
+    await screen.findByRole("alertdialog");
     await expectAccessible();
   });
 

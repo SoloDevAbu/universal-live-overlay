@@ -2,6 +2,7 @@
 //! core, the platform crates and storage, and holds no domain logic itself.
 
 mod actions;
+mod agents;
 mod commands;
 mod desktop;
 #[cfg(test)]
@@ -19,11 +20,13 @@ mod updates;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tauri::{Emitter, Manager, Runtime};
 use ulo_core::Settings;
+use ulo_core::agent::{AGENTS_CHANGED_EVENT, CONSENT_TIMEOUT, HELPER_ARGUMENT, KEY_VARIABLE};
 use ulo_core::engine::{CaptureBackend, EventSink};
 use ulo_core::ipc::{LAYOUTS_CHANGED_EVENT, OVERLAYS_CHANGED_EVENT, StorageHealth};
 use ulo_core::plan::Feature;
@@ -32,6 +35,7 @@ use ulo_core::update::UPDATES_CHANGED_EVENT;
 use ulo_storage::Fact;
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::agents::{AgentHooks, AgentService};
 use crate::layouts::LayoutService;
 use crate::licensing::Licensing;
 use crate::overlays::{EngineHost, OverlayService};
@@ -52,7 +56,32 @@ fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
-pub fn run() {
+/// Starts the app, or the helper that AI agents start.
+pub fn run() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new(HELPER_ARGUMENT)) {
+        return run_agent_helper();
+    }
+    run_app();
+    ExitCode::SUCCESS
+}
+
+/// Before anything of the app is set up: the helper has no window, does not
+/// touch the database and may run many times next to the app.
+fn run_agent_helper() -> ExitCode {
+    let context = context::<tauri::Wry>();
+    // Where Tauri has the app's data folder.
+    let Some(data_dir) = dirs::data_dir() else {
+        eprintln!("there is no folder for the data of apps");
+        return ExitCode::FAILURE;
+    };
+    ulo_agent::run_helper(
+        data_dir.join(&context.config().identifier),
+        std::env::var(KEY_VARIABLE).ok(),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn run_app() {
     let builder = tauri::Builder::default()
         // First, so a second start ends before it sets anything else up. It
         // brings the running app's window to the front instead.
@@ -95,6 +124,8 @@ pub fn run() {
                 layout_settle_time: layouts::settle_time(),
                 opener: SystemOpener(Box::new(desktop::open_with_system)),
                 restarter: Restarter(Arc::new(move || desktop::restart(&handle_for_restart))),
+                attention: Box::new(desktop::Attention::hook(handle.clone())),
+                consent_timeout: CONSENT_TIMEOUT,
             };
             let started = install_with(app, None, platform::create_backend, services)?;
             let tray = desktop::create_tray(&handle);
@@ -156,6 +187,10 @@ struct Services {
     layout_settle_time: Duration,
     opener: SystemOpener,
     restarter: Restarter,
+    /// See [`AgentHooks::attention`].
+    attention: Box<dyn Fn(bool) + Send + Sync>,
+    /// See [`AgentHooks::consent_timeout`].
+    consent_timeout: Duration,
 }
 
 /// Opens a folder or an address with the program the system has for it, and
@@ -191,6 +226,7 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
         fn key_recorded(&self, _accelerator: &str) {}
         fn exit(&self) {}
         fn restart(&self) {}
+        fn stop_agents(&self) {}
     }
     // Also kept as state under their own types, so a test can steer them.
     let hotkeys = shortcuts::testing::FakeHotkeys::default();
@@ -213,6 +249,8 @@ fn install<R: Runtime, B: CaptureBackend + 'static>(
         layout_settle_time: Duration::ZERO,
         opener: SystemOpener(Box::new(move |what| opened.open(what))),
         restarter: Restarter(Arc::new(move || restarts.restart())),
+        attention: Box::new(|_| {}),
+        consent_timeout: ipc_tests::CONSENT_TIMEOUT,
     };
     install_with(app, database, create_backend, services)
 }
@@ -231,6 +269,7 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
         Some(path) => path,
         None => app.path().app_data_dir()?.join(DATABASE_FILE),
     };
+    let data_dir = database.parent().map(PathBuf::from).unwrap_or_default();
     let state = AppState::open(&database)?;
     // Settings that cannot be read must not keep the app from starting.
     let loaded = state.storage().settings().load();
@@ -357,6 +396,31 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     )?;
     let was_asked_for = restart_asked || updates.follows_an_update();
 
+    let storage_handle = app.handle().clone();
+    let events_handle = app.handle().clone();
+    let queue_handle = app.handle().clone();
+    let agents = AgentService::new(
+        host.clone(),
+        layouts.clone(),
+        licensing,
+        data_dir,
+        AgentHooks {
+            storage: Box::new(move |work| work(&storage_handle.state::<AppState>().storage())),
+            announce: Box::new(move |status| {
+                if let Err(error) = events_handle.emit(AGENTS_CHANGED_EVENT, status) {
+                    tracing::warn!(%error, "could not announce the state of the agents");
+                }
+            }),
+            attention: services.attention,
+            hidden: Box::new(move |overlays| {
+                if let Some(queue) = queue_handle.try_state::<ActionQueue>() {
+                    queue.send(Job::Hidden(overlays.to_vec()));
+                }
+            }),
+            consent_timeout: services.consent_timeout,
+        },
+    );
+
     app.manage(updates);
     app.manage(services.opener);
     app.manage(services.restarter);
@@ -365,6 +429,9 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
     app.manage(shortcuts);
     app.manage(queue);
     app.manage(services.auto_launch);
+    app.manage(agents.clone());
+    // Last, so that an agent finds everything in place.
+    agents.set_wanted(settings.agent_control);
     Ok(Started {
         settings,
         was_asked_for,
@@ -436,6 +503,11 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         commands::update_check,
         commands::update_download,
         commands::update_install,
+        commands::agents_status,
+        commands::agent_add,
+        commands::agent_remove,
+        commands::agent_consent_answer,
+        commands::agents_resume,
     ])
 }
 

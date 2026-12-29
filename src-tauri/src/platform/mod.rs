@@ -5,7 +5,9 @@
 //! Every file provides `create_backend`, which builds that system's
 //! [`ulo_core::engine::CaptureBackend`] on the main thread during app setup,
 //! `pointer`, which overlay frames the mouse pointer is over, and
-//! `layout_virtual_key`, the keyboard layout's answer for global shortcuts.
+//! `layout_virtual_key`, the keyboard layout's answer for global shortcuts,
+//! `raise` and `lower`, which show a window above all others without giving
+//! it the keyboard and take that back, and `hide` for such a window.
 //! Whether capture works is the backend's own answer
 //! ([`ulo_core::engine::BackendCapabilities`]), so the app has one source
 //! for it.
@@ -20,7 +22,41 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
-pub use imp::{create_backend, layout_virtual_key, pointer};
+pub use imp::{Place, create_backend, hide, layout_virtual_key, lower, place, pointer, raise};
+
+#[cfg(windows)]
+pub use imp::Leave;
+
+/// How [`lower`] leaves a window.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    Open,
+    Minimized,
+    Hidden,
+}
+
+/// `raise` where showing a window does not make it the active one.
+#[cfg(not(windows))]
+fn tauri_raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    // Each step is tried even when one before it failed.
+    let _ = window.unminimize();
+    // The user can be on another desktop than the one it was left on.
+    let _ = window.set_visible_on_all_workspaces(true);
+    let _ = window.show();
+    let _ = window.set_always_on_top(true);
+}
+
+#[cfg(not(windows))]
+fn tauri_lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, how: Leave) {
+    let _ = window.set_always_on_top(false);
+    let _ = window.set_visible_on_all_workspaces(false);
+    match how {
+        Leave::Open => {}
+        Leave::Minimized => drop(window.minimize()),
+        Leave::Hidden => drop(window.hide()),
+    }
+}
 
 /// The pointer as Tauri reports it: physical pixels from the top-left corner
 /// of the primary monitor, which on Windows are the engine's desktop pixels.

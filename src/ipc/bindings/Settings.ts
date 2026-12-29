@@ -60,4 +60,9 @@ closeToTray: boolean,
  * Allow the app to go online to look for a new version. Nothing else in
  * the app uses the network.
  */
-checkForUpdates: boolean, };
+checkForUpdates: boolean, 
+/**
+ * Let AI agents that run on this computer and have a key work with the
+ * app, see [`crate::agent`].
+ */
+agentControl: boolean, };

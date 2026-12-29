@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ulo_core::engine::OverlayId;
+use ulo_core::engine::{OverlayConfig, OverlayId};
 use ulo_core::ipc::{CommandError, ErrorCode};
 use ulo_core::layout::{
     LayoutDetails, LayoutInfo, LayoutItemInfo, LayoutRestoreResult, SavedOverlay,
@@ -21,6 +21,14 @@ use crate::shortcuts::{ShortcutService, WithStorage};
 
 /// Called with every layout after any of them changed.
 pub type LayoutNotifier = Box<dyn Fn(&[LayoutInfo]) + Send + Sync>;
+
+/// Who works with a layout. What an agent does with one does not decide which
+/// layout the app opens at its next start: that is the last one of the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    User,
+    Agent,
+}
 
 pub struct LayoutService {
     host: Arc<dyn OverlayService>,
@@ -123,7 +131,7 @@ impl LayoutService {
         }
     }
 
-    fn in_order(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn in_order(&self) -> MutexGuard<'_, ()> {
         self.order.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -214,27 +222,40 @@ impl LayoutService {
     }
 
     /// Saves the named overlays as a new layout.
-    pub fn save(&self, name: &str, overlays: &[OverlayId]) -> Result<LayoutInfo, CommandError> {
+    pub fn save(
+        &self,
+        name: &str,
+        overlays: &[OverlayId],
+        by: By,
+    ) -> Result<LayoutInfo, CommandError> {
         let _in_order = self.in_order();
         let items = self.describe(overlays)?;
         let id = self.stored(|storage| Ok(storage.layouts().create(name, &items)?.id))?;
         // It is what is open right now.
-        self.note_used(id);
+        self.note_used(id, by);
         self.announce(id)
     }
 
     /// Replaces what a layout holds with the named overlays.
-    pub fn update(&self, id: i64, overlays: &[OverlayId]) -> Result<LayoutInfo, CommandError> {
+    pub fn update(
+        &self,
+        id: i64,
+        overlays: &[OverlayId],
+        by: By,
+    ) -> Result<LayoutInfo, CommandError> {
         let _in_order = self.in_order();
         let items = self.describe(overlays)?;
         self.stored(|storage| storage.layouts().replace_items(id, &items))?;
-        self.note_used(id);
+        self.note_used(id, by);
         self.announce(id)
     }
 
     /// Notes that a layout is the one in use. What it follows has happened,
     /// so a failure here must not be reported as a failure of that.
-    fn note_used(&self, id: i64) {
+    fn note_used(&self, id: i64, by: By) {
+        if by == By::Agent {
+            return;
+        }
         let noted = self.stored(|storage| {
             storage.layouts().mark_used(id)?;
             // While a start is being watched, whatever is open by now is
@@ -292,10 +313,31 @@ impl LayoutService {
         }
     }
 
+    /// A layout's name and its overlays as they would be opened.
+    pub fn contents(&self, id: i64) -> Result<(String, Vec<OverlayConfig>), CommandError> {
+        let layout = self.get(id)?;
+        let overlays = layout.items.into_iter().map(|(_, saved)| saved.config);
+        Ok((layout.summary.name, overlays.collect()))
+    }
+
     /// Opens a layout's overlays, in place of the ones that are open unless
     /// `keep_open`.
     pub fn restore(&self, id: i64, keep_open: bool) -> Result<LayoutRestoreResult, CommandError> {
+        self.open(id, keep_open, By::User).map(|(result, _)| result)
+    }
+
+    /// Like [`LayoutService::restore`], and says which overlays it opened.
+    pub fn open(
+        &self,
+        id: i64,
+        keep_open: bool,
+        by: By,
+    ) -> Result<(LayoutRestoreResult, Vec<OverlayId>), CommandError> {
         let _in_order = self.in_order();
+        if by == By::Agent {
+            // If this one ends the app, the last one must not get the blame.
+            self.last_layout_is_fine();
+        }
         let layout = self.get(id)?;
         let (configs, shortcuts): (Vec<_>, Vec<_>) = layout
             .items
@@ -342,16 +384,17 @@ impl LayoutService {
         self.forget_closed_overlays();
 
         // The overlays are open, whatever the database says now.
-        self.note_used(id);
+        self.note_used(id, by);
         // An earlier try at the start went wrong; now a layout opens. While
         // the start is still being watched, the note stays.
-        if !self.opening_last.load(Ordering::Acquire) {
+        if by == By::User && !self.opening_last.load(Ordering::Acquire) {
             self.forget_opening();
         }
         if let Err(error) = self.announce_list() {
             tracing::warn!(code = ?error.code, "could not read the layouts after opening one");
         }
-        Ok(result)
+        let opened = opened.iter().flatten().map(|info| info.id).collect();
+        Ok((result, opened))
     }
 
     fn forget_closed_overlays(&self) {

@@ -1,8 +1,8 @@
 //! Local SQLite persistence.
 //!
 //! The database stores configuration only: settings, saved layouts, the
-//! overlays of the working session, shortcuts, the license key and a few facts
-//! about the app itself. Captured screen content is never written here.
+//! overlays of the working session, shortcuts, the license key, the AI agents
+//! that may use the app and a few facts about the app itself. Captured screen content is never written here.
 //!
 //! Schema changes are made by adding a new numbered file to `migrations/` and
 //! appending it to the list in `migrations.rs`. A migration that has shipped
@@ -10,12 +10,13 @@
 //!
 //! [`Storage`] owns the connection. Each kind of data has its own small
 //! repository, reached through [`Storage::settings`], [`Storage::layouts`],
-//! [`Storage::overlays`], [`Storage::shortcuts`], [`Storage::license`] and
-//! [`Storage::facts`].
+//! [`Storage::overlays`], [`Storage::shortcuts`], [`Storage::license`],
+//! [`Storage::facts`] and [`Storage::agents`].
 //!
 //! Nothing in this crate logs stored values: window titles, layout names and
 //! the license key must stay out of the logs.
 
+mod agents;
 mod facts;
 mod layouts;
 mod license;
@@ -30,7 +31,9 @@ mod test_support;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use ulo_core::agent::{MAX_AGENT_NAME_CHARS, MAX_AGENTS};
 
+pub use agents::{Agents, StoredAgent};
 pub use facts::{Fact, Facts};
 pub use layouts::{Layout, LayoutSummary, Layouts, MAX_LAYOUT_NAME_CHARS};
 pub use license::{License, StoredLicense};
@@ -74,6 +77,12 @@ pub enum StorageError {
     AcceleratorTaken { action: String },
     #[error("a license key must not be empty")]
     InvalidLicenseKey,
+    #[error("an agent's name must have between 1 and {MAX_AGENT_NAME_CHARS} visible characters")]
+    InvalidAgentName,
+    #[error("another agent already has this name")]
+    AgentNameTaken,
+    #[error("there can be no more than {MAX_AGENTS} agents")]
+    TooManyAgents,
 }
 
 impl StorageError {
@@ -106,7 +115,10 @@ impl StorageError {
             | Self::LayoutNameTaken
             | Self::LayoutOrderMismatch
             | Self::InvalidShortcut
-            | Self::InvalidLicenseKey => self.to_string(),
+            | Self::InvalidLicenseKey
+            | Self::InvalidAgentName
+            | Self::AgentNameTaken
+            | Self::TooManyAgents => self.to_string(),
         }
     }
 }
@@ -153,6 +165,11 @@ impl Storage {
     /// What the app remembers about itself.
     pub fn facts(&self) -> Facts<'_> {
         Facts::new(&self.conn)
+    }
+
+    /// The AI agents that may use the app.
+    pub fn agents(&self) -> Agents<'_> {
+        Agents::new(&self.conn)
     }
 }
 

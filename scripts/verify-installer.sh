@@ -86,6 +86,12 @@ ok "it needs only libraries that macOS has"
 [ -s "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt" ] || fail "the licenses of the libraries are there"
 ok "the licenses of the libraries are there"
 
+step "the helper of an AI agent"
+hello='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}'
+answer=$({ echo "$hello"; sleep 3; } | "$binary" mcp) || fail "the helper ends without a problem"
+[[ "$answer" == *'"serverInfo"'* ]] || fail "the helper introduces itself, and not: $answer"
+ok "it answers, and ends with the agent"
+
 step "first start"
 before=$(starts)
 open "$app"

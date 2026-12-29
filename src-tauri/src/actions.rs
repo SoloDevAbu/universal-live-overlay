@@ -34,6 +34,9 @@ pub trait Shell: Send {
     /// Ends the process and starts the app again. Every overlay is already
     /// closed.
     fn restart(&self);
+    /// Keeps AI agents from changing anything until the user lets them go
+    /// on, from this moment.
+    fn stop_agents(&self);
 }
 
 /// Where the mouse pointer was when a shortcut was pressed, as the answer
@@ -100,6 +103,9 @@ pub enum Job {
     /// The shortcut editor starts or stops waiting for keys. While it
     /// waits, a pressed combination goes to the editor and does not run.
     Recording(bool),
+    /// These overlays were hidden together in another way than by a shortcut.
+    /// The one that shows all brings back these, and none the user hid.
+    Hidden(Vec<OverlayId>),
     /// Closes every overlay, then ends the process.
     Quit,
     /// Closes every overlay, then starts the app anew.
@@ -226,6 +232,7 @@ impl Actions {
             Job::Recording(active) => {
                 self.recording_until = active.then(|| Instant::now() + self.recording_limit);
             }
+            Job::Hidden(overlays) => self.remember_hidden(overlays),
             Job::Quit => {
                 self.host.shutdown();
                 self.shell.exit();
@@ -243,6 +250,11 @@ impl Actions {
     fn perform(&mut self, action: ShortcutAction, pointer: Option<Pointer>) {
         match action {
             ShortcutAction::Emergency => {
+                // First, so that none of them shows an overlay again.
+                if std::panic::catch_unwind(AssertUnwindSafe(|| self.shell.stop_agents())).is_err()
+                {
+                    tracing::error!("emergency recovery could not stop the agents");
+                }
                 let were_visible = self.host.emergency();
                 // A second press with everything already hidden must not
                 // forget what the first one hid.
@@ -359,6 +371,7 @@ fn is_on_screen(overlay: &OverlayInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -381,7 +394,8 @@ mod tests {
         Restart,
     }
 
-    struct RecordingShell(Sender<ShellCall>);
+    /// Counts how often the agents were stopped.
+    struct RecordingShell(Sender<ShellCall>, Arc<AtomicUsize>);
 
     impl Shell for RecordingShell {
         fn show_main_window(&self, path: Option<&str>) {
@@ -399,6 +413,10 @@ mod tests {
         fn restart(&self) {
             let _ = self.0.send(ShellCall::Restart);
         }
+
+        fn stop_agents(&self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct Rig {
@@ -408,6 +426,7 @@ mod tests {
         shortcuts: Arc<ShortcutService>,
         hotkeys: FakeHotkeys,
         shell: Receiver<ShellCall>,
+        agents_stopped: Arc<AtomicUsize>,
     }
 
     impl Rig {
@@ -435,10 +454,11 @@ mod tests {
                 Box::new(|_| {}),
             ));
             let (calls, shell) = channel();
+            let agents_stopped = Arc::default();
             let queue = ActionQueue::start_with(
                 host.clone(),
                 shortcuts.clone(),
-                Box::new(RecordingShell(calls)),
+                Box::new(RecordingShell(calls, Arc::clone(&agents_stopped))),
                 recording_limit,
             )
             .expect("start actions");
@@ -449,6 +469,7 @@ mod tests {
                 shortcuts,
                 hotkeys,
                 shell,
+                agents_stopped,
             }
         }
 
@@ -526,6 +547,7 @@ mod tests {
         rig.press("Ctrl+Alt+Shift+Backspace", None);
         rig.assert_nothing_visible_or_click_through();
         assert_eq!(rig.host.overlays().len(), 3, "nothing is closed");
+        assert_eq!(rig.agents_stopped.load(Ordering::SeqCst), 1);
         // Hidden overlays cost nothing: no session is asked for frames.
         for session in rig.fake.sessions() {
             assert_eq!(session.tuning.demand, None);
@@ -911,6 +933,25 @@ mod tests {
     }
 
     #[test]
+    fn what_an_agent_hid_comes_back_without_the_overlays_the_user_hid() {
+        let rig = Rig::new();
+        let shown = rig.overlay(WINDOW, A, true);
+        let hidden = rig.overlay(WINDOW, B, true);
+        rig.host.set_visible(&[hidden], false);
+        rig.host.set_visible(&[shown], false);
+        rig.queue.send(Job::Hidden(vec![shown]));
+        rig.run(ShortcutAction::ToggleAll, None);
+        rig.settle();
+        let visible = |id| {
+            let overlays = rig.host.overlays();
+            let overlay = overlays.iter().find(|overlay| overlay.id == id);
+            overlay.expect("open").config.visible
+        };
+        assert!(visible(shown));
+        assert!(!visible(hidden));
+    }
+
+    #[test]
     fn recording_ends_by_itself() {
         let rig = Rig::with_recording_limit(Duration::from_millis(30));
         rig.overlay(WINDOW, A, true);
@@ -933,6 +974,9 @@ mod tests {
             fn key_recorded(&self, _accelerator: &str) {}
             fn exit(&self) {}
             fn restart(&self) {}
+            fn stop_agents(&self) {
+                panic!("boom");
+            }
         }
         let rig = Rig::new();
         let (calls, shell) = channel();

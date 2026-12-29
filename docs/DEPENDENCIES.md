@@ -44,6 +44,12 @@ needs a line here saying why it is safe to sell with.
 | libc | System calls on macOS | MIT OR Apache-2.0 |
 | ed25519-dalek | Checks the signature of license keys | BSD-3-Clause |
 | data-encoding | The base32 text form of license keys | MIT |
+| rmcp | The Model Context Protocol, which AI agents speak (official Rust SDK) | Apache-2.0 |
+| tokio, tokio-util | Runs the channel to AI agents; already part of Tauri | MIT |
+| interprocess | Named pipes on Windows and Unix sockets on macOS | 0BSD OR Apache-2.0 |
+| hmac, sha2 | Prove that both ends of the channel know the agent's key | MIT OR Apache-2.0 |
+| getrandom | Random numbers from the system for the keys of agents | MIT OR Apache-2.0 |
+| dirs | Finds the app's data folder in the helper of AI agents, as Tauri does | MIT OR Apache-2.0 |
 | react, react-dom | UI | MIT |
 | @tauri-apps/api | Frontend side of IPC | MIT OR Apache-2.0 |
 | react-router | Navigation between screens | MIT |

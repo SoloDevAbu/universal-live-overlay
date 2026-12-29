@@ -5,7 +5,8 @@
 // app cut off from the network and under the content security policy of the
 // released app: the introduction, unlock Pro with a license key, list the
 // sources, preview a monitor, create an overlay, freeze it, remove it, and
-// check that a setting survives a reload. Then the app is killed with an
+// check that a setting survives a reload. An AI agent then works with the app
+// through the real helper and has to ask for what matters. Then the app is killed with an
 // overlay open and has to come back as if nothing had happened, within the
 // time budgets.json gives a start. Screenshots of each stage are written to
 // the output folder.
@@ -45,6 +46,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import process from "node:process";
 import { budgets } from "./check-budgets.mjs";
 import { issueLicenseKey, publicKeyText } from "./license-keys.mjs";
+import { connectAgent } from "./mcp-client.mjs";
 
 const FRONTEND_PORT = 1420;
 const DRIVER_PORT = 4445;
@@ -590,6 +592,126 @@ async function run() {
   powershell(`Stop-Process -Force -Id ${viewers().split(/\s+/).join(",")} -ErrorAction Ignore`);
 }
 
+/** An AI agent lets itself in with its key, works, and asks where it has to. */
+/** Does `action` to the app's window, `$h`, and tells how it is on the screen. */
+function mainWindow(action = "") {
+  const answer = powershell(
+    "Add-Type -Namespace E2E -Name Main -MemberDefinition '" +
+      '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t); ' +
+      '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int how); ' +
+      '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h); ' +
+      '[DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr h); ' +
+      '[DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr h, int i); ' +
+      '[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();' +
+      "'; " +
+      `$h = [E2E.Main]::FindWindow([NullString]::Value, '${config.app.windows[0].title}'); ` +
+      "if ($h -eq [IntPtr]::Zero) { throw 'no window' }; " +
+      `${action}; ` +
+      "@{ minimized = [E2E.Main]::IsIconic($h); maximized = [E2E.Main]::IsZoomed($h); " +
+      "topmost = ([E2E.Main]::GetWindowLong($h, -20) -band 8) -ne 0; " +
+      "active = [E2E.Main]::GetForegroundWindow() -eq $h } | ConvertTo-Json -Compress",
+  );
+  return JSON.parse(answer);
+}
+
+async function agentAtWork() {
+  log("AI agents are switched on, and one gets a key");
+  await click(navLink("AI agents"));
+  await find(heading("AI agents"));
+  const control =
+    "//button[@role='switch'][@aria-labelledby=//*[normalize-space()='Let AI agents control the app']/@id]";
+  await click(control);
+  await find(`${control.slice(0, -1)} and @aria-checked='true']`);
+  await click(button("Add an agent"));
+  await type("//*[@role='dialog']//input", "Test agent");
+  await click(`//*[@role='dialog']${button("Add")}`);
+  await click(`//*[@role='dialog']//button[@role='radio'][${text("Other agents")}]`);
+  const steps = await find("//*[@role='dialog']//pre[starts-with(normalize-space(), '{')]");
+  const setup = JSON.parse(await inSession("GET", `/element/${steps}/text`)).mcpServers[
+    "universal-live-overlay"
+  ];
+  await click(button("Done"));
+
+  log("it starts the helper as the steps say, and opens an overlay without asking");
+  const agent = await connectAgent(setup);
+  const { tools } = await agent.request("tools/list", {});
+  if (!tools.some(({ name }) => name === "create_overlay"))
+    throw new Error("No tools were listed.");
+  const works = async (tool, args) => {
+    const { ok, text: answer } = await agent.callTool(tool, args);
+    if (!ok) throw new Error(`${tool} did not work: ${answer}`);
+    return JSON.parse(answer);
+  };
+  const { monitors, windows } = await works("list_sources");
+  if (windows.some((window) => "title" in window)) throw new Error("Titles were given unasked.");
+  // In the middle of the screen, where the question has to be above it.
+  const { x, y, width, height } = monitors[0].bounds;
+  const frame = {
+    x: Math.round(x + width / 2 - 200),
+    y: Math.round(y + height / 2 - 150),
+    width: 400,
+    height: 300,
+  };
+  const { overlay } = await works("create_overlay", {
+    source: { kind: "monitor", id: monitors[0].id },
+    crop: { x: 0, y: 0, width: 400, height: 300 },
+    frame,
+    name: "Agent overlay",
+  });
+  await find("//ul[@aria-label='What agents did']/li[contains(., 'Agent overlay')]");
+
+  log("it has to ask for the titles of windows, and the user says no");
+  const question = "//*[@role='alertdialog']";
+  const titles = agent.callTool("list_sources", { include_titles: true });
+  await find(`${question}[contains(., 'Test agent wants to read window titles')]`);
+  await windowShot("6-agent-question");
+  await click(`${question}${button("Don't allow")}`);
+  const refused = await titles;
+  if (refused.ok) throw new Error(`Titles were given against the user's will: ${refused.text}`);
+
+  log(
+    "it has to ask to let clicks through, and the user says yes, with the window minimized before",
+  );
+  // Maximized before that, to see that this is not forgotten.
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 3); [void][E2E.Main]::ShowWindow($h, 6)");
+  await waitFor("the window to be minimized", () => mainWindow().minimized);
+  const change = works("update_overlay", { overlay_id: overlay.id, click_through: true });
+  // A failure is reported where it is awaited, which can be after the next steps.
+  change.catch(() => {});
+  await find(`${question}[contains(., 'Agent overlay')]`);
+  await sleep(1500);
+  desktopShot("6-agent-question-desktop");
+  const shown = mainWindow();
+  if (shown.minimized || !shown.topmost || shown.active)
+    throw new Error(`The question is not above everything, or took over: ${JSON.stringify(shown)}`);
+  await click(`${question}${button("Allow")}[not(@disabled)]`);
+  if (!(await change).overlay.click_through) throw new Error("The change was not made.");
+  await waitFor("the window to go back", () => {
+    const { minimized, topmost } = mainWindow();
+    return minimized && !topmost;
+  });
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 9)");
+  await waitFor("the window to be maximized again", () => mainWindow().maximized);
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 9)");
+  await waitFor("the window to have its size again", () => !mainWindow().maximized);
+  await windowShot("6-agent-activity");
+
+  log("it closes its overlay and leaves, and once agents are switched off it cannot come back");
+  await works("close_overlay", { overlay_id: overlay.id });
+  const code = await agent.close();
+  if (code !== 0) throw new Error(`The helper ended with code ${code}.`);
+  await click(control);
+  await find(`${control.slice(0, -1)} and @aria-checked='false']`);
+  const late = await connectAgent(setup);
+  const answer = await late.callTool("get_status");
+  await late.close();
+  if (answer.ok) throw new Error("An agent got in although agents are switched off.");
+  await click("//button[@aria-label='Remove Test agent']");
+  await click(`//*[@role='dialog']${button("Remove")}`);
+  await find(`//*[${text("No agents yet")}]`);
+  await nothingWasBlocked();
+}
+
 /** The interface needs nothing that its content security policy refuses. */
 async function nothingWasBlocked() {
   const blocked = await script(`
@@ -743,6 +865,7 @@ async function main() {
     reconnect = cutOffNetwork();
     await start();
     await run();
+    await agentAtWork();
     await crashAndComeBack(app, start);
     log("passed");
   } catch (error) {

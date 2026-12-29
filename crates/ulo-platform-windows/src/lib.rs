@@ -7,6 +7,7 @@
 //! on that path. [`diagnostics`] can read pixels back, for tests only.
 #![cfg(windows)]
 
+pub mod attention;
 pub mod backend;
 pub mod capture;
 mod compare;

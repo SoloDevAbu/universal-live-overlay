@@ -86,7 +86,7 @@ reason in the pull request.
 
 | Budget | Checked by | Now |
 |---|---|---|
-| `interfaceKB`: the built interface, uncompressed | Frontend job | 602 KB |
+| `interfaceKB`: the built interface, uncompressed | Frontend job | 625 KB |
 | `installerMB`: what the user downloads | `node scripts/check-budgets.mjs installer <file>` | 3.7 MB on Windows |
 | `startSeconds`: from the start of the program to a usable Home screen, debug build on a hosted machine | End-to-end test | see its log |
 
@@ -98,7 +98,10 @@ step through the introduction, unlock Pro with a license key made for the run
 (the debug build reads the public half from `ULO_LICENSE_PUBLIC_KEY`), list the sources,
 preview a monitor, create an overlay, freeze and hide it, save it in a layout, remove it and
 restore the layout, check that a setting survives a reload, and that the update check says it cannot reach its
-server. Then it kills the app with an overlay open and checks that all its processes are gone,
+server. An AI agent (`scripts/mcp-client.mjs`) then works through the real helper: it opens an
+overlay, is refused window titles, is allowed click-through while the window was minimized (the
+question comes above everything without becoming the active window), and is locked out at the end.
+Then it kills the app with an overlay open and checks that all its processes are gone,
 that the next start is within budget and brings the saved layout back, and that a kill while the
 layout is being opened leaves it closed the time after. It runs as steps of
 the Windows desktop leg, so the app is not compiled a second time, and costs about a minute.
