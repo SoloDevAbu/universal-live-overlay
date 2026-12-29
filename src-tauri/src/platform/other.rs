@@ -29,3 +29,15 @@ pub fn pointer<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<crate::ac
 pub fn layout_virtual_key(_scan_code: u32) -> Option<u32> {
     None
 }
+
+pub fn raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    super::tauri_raise(window);
+}
+
+pub fn lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: super::WindowBefore) {
+    super::tauri_lower(window, before);
+}
+
+pub fn hide<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let _ = window.hide();
+}

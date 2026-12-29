@@ -401,6 +401,68 @@ fn what_needs_consent_happens_only_after_a_yes() {
 }
 
 #[test]
+fn overlays_do_not_cover_the_screen_without_consent() {
+    let app = TestApp::start_with_agents("agents-cover");
+    let users = app.ok("overlay_create", create_window(102))["id"].clone();
+    let mut agent = Agent::add(&app, "Helper");
+    let covers = json!(["coverScreen"]);
+    let far = json!({ "x": 90000, "y": 0, "width": 1900, "height": 1000 });
+    // An overlay without a place gets a small one.
+    let own = agent.overlay();
+    assert!(app.overlays()[1]["config"]["frame"]["width"].as_u64() < Some(960));
+    // Neither a place out of sight nor an overlay of the user is a way
+    // around the question.
+    let request = json!({ "source": { "kind": "window", "id": 101 }, "frame": far });
+    agent
+        .asked(&app, "create_overlay", request, covers.clone(), false)
+        .expect_err("no");
+    let request = json!({ "overlay_id": users, "frame": far });
+    agent
+        .asked(&app, "update_overlay", request, covers.clone(), false)
+        .expect_err("no");
+    for overlay in [&own, &users] {
+        let frame = json!({ "x": 0, "y": 0, "width": 900, "height": 700 });
+        agent.done(
+            "update_overlay",
+            json!({ "overlay_id": overlay, "frame": frame }),
+        );
+    }
+    let frame = json!({ "x": 900, "y": 0, "width": 900, "height": 700 });
+    let request = json!({ "overlay_id": own, "frame": frame });
+    agent
+        .asked(&app, "update_overlay", request, covers, false)
+        .expect_err("together with the one of the user");
+}
+
+#[test]
+fn a_source_that_is_gone_is_not_asked_about() {
+    let app = TestApp::start_with_agents("agents-gone-source");
+    let mut agent = Agent::add(&app, "Helper");
+    let request = json!({ "source": { "kind": "window", "id": 9999 }, "click_through": true });
+    agent.call("create_overlay", request).expect_err("gone");
+    assert_eq!(app.agents()["question"], Value::Null);
+}
+
+#[test]
+fn a_name_made_to_mislead_is_refused_and_not_shown() {
+    let app = TestApp::start_with_agents("agents-names");
+    let mut agent = Agent::add(&app, "Helper");
+    for name in ["Close\u{202e}\nme", &"x".repeat(5000)] {
+        let request = json!({ "source": { "kind": "window", "id": 101 }, "name": name });
+        let blocked = agent.call("create_overlay", request).expect_err("blocked");
+        assert!(blocked.contains("80 characters"), "{blocked}");
+        let status = app.agents();
+        let shown = status["activity"][0]["subject"].as_str().expect("subject");
+        assert!(ulo_core::agent::is_plain_text(shown), "{shown:?}");
+        assert!(shown.chars().count() <= 80);
+    }
+    let own = agent.overlay();
+    let layout = json!({ "name": "Twice", "overlay_ids": [own, own] });
+    let blocked = agent.call("save_layout", layout).expect_err("blocked");
+    assert!(blocked.contains("each of them once"), "{blocked}");
+}
+
+#[test]
 fn a_yes_does_not_cover_what_has_changed_since() {
     let app = TestApp::start_with_agents("agents-changed");
     let mut agent = Agent::add(&app, "Helper");
@@ -479,7 +541,7 @@ fn private_things_stay_with_the_user() {
             &app,
             "update_overlay",
             json!({ "overlay_id": users, "private": false }),
-            json!(["noLongerPrivate"]),
+            json!(["noLongerPrivate", "visibleInCaptures"]),
             false,
         )
         .expect_err("no");

@@ -207,7 +207,10 @@ describe("the AI agents screen", () => {
     expect(written[0]).toMatch(
       /^claude mcp add --env ULO_AGENT_KEY=ulo_1_\w+ --scope user universal-live-overlay "C:\\Program Files\\.*\.exe" mcp$/,
     );
+    const again = "claude mcp remove --scope user universal-live-overlay";
+    expect(within(dialog).getByText(again)).toBeInTheDocument();
     await user.click(within(dialog).getByRole("radio", { name: "Other agents" }));
+    expect(within(dialog).queryByText(again)).toBeNull();
     await user.click(within(dialog).getByRole("button", { name: "Copy" }));
     expect(JSON.parse(written[1] ?? "")).toMatchObject({
       mcpServers: { "universal-live-overlay": { args: ["mcp"] } },

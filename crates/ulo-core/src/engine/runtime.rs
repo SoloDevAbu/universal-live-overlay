@@ -262,6 +262,31 @@ impl<B: CaptureBackend> Engine<B> {
         }
     }
 
+    /// Where [`create_overlay`](Self::create_overlay) puts an overlay now.
+    pub fn frame_for_new(&mut self, request: &CreateOverlay) -> Result<Rect, EngineError> {
+        let source = self.backend.source_info(request.target)?;
+        Ok(self.config_for_new(request, &source)?.frame)
+    }
+
+    fn config_for_new(
+        &mut self,
+        request: &CreateOverlay,
+        source: &SourceInfo,
+    ) -> Result<OverlayConfig, ConfigError> {
+        // Only a default position needs to know the monitors.
+        let monitors = match (source, request.frame) {
+            (_, Some(_)) => Vec::new(),
+            (SourceInfo::Monitor(monitor), None) => vec![monitor.clone()],
+            // Without the list the overlay is placed by its source alone.
+            (SourceInfo::Window(_), None) => self
+                .backend
+                .list_sources()
+                .map(|sources| sources.monitors)
+                .unwrap_or_default(),
+        };
+        OverlayConfig::for_new(request, source, &self.settings, self.created, &monitors)
+    }
+
     /// Creates an overlay and starts showing its source. When anything fails
     /// nothing is left behind: no window, and no session that was started
     /// only for this overlay.
@@ -272,19 +297,7 @@ impl<B: CaptureBackend> Engine<B> {
             self.plan.check_overlay_count(existing.count())?;
         }
         let source = self.backend.source_info(request.target)?;
-        // Only a default position needs to know the monitors.
-        let monitors = match (&source, request.frame) {
-            (_, Some(_)) => Vec::new(),
-            (SourceInfo::Monitor(monitor), None) => vec![monitor.clone()],
-            // Without the list the overlay is placed by its source alone.
-            (SourceInfo::Window(_), None) => self
-                .backend
-                .list_sources()
-                .map(|sources| sources.monitors)
-                .unwrap_or_default(),
-        };
-        let config =
-            OverlayConfig::for_new(request, &source, &self.settings, self.created, &monitors)?;
+        let config = self.config_for_new(request, &source)?;
         if preview {
             let earlier = self.overlays.iter().find(|(_, entry)| entry.preview);
             if let Some(id) = earlier.map(|(id, _)| *id) {
@@ -798,6 +811,11 @@ impl<B: CaptureBackend> Engine<B> {
             }
         }
         Ok(moved)
+    }
+
+    /// The monitors as [`bring_on_screen`](Self::bring_on_screen) sees them.
+    pub fn desktop_layout(&mut self) -> Result<DesktopLayout, EngineError> {
+        Ok(self.read_desktop()?)
     }
 
     /// Notes the monitors that the overlays are placed on. While there are

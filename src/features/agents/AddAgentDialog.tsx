@@ -7,7 +7,7 @@ import { describeError } from "@/lib/errors";
 import { AGENT_NAME_MAX_LENGTH, useAgentsStore } from "@/stores/agents";
 import { useSettingsStore } from "@/stores/settings";
 import { showToast } from "@/stores/toasts";
-import { claudeCodeCommand, jsonConfiguration } from "./setup";
+import { CLAUDE_CODE_REMOVE, claudeCodeCommand, jsonConfiguration } from "./setup";
 
 const SETUPS = [
   { value: "claudeCode", label: "Claude Code" },
@@ -162,6 +162,14 @@ function Setup({ agent }: { agent: AddedAgent }) {
         {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
         {copied ? "Copied" : "Copy"}
       </Button>
+      {setup === "claudeCode" ? (
+        <p className="mt-3 text-muted text-xs">
+          If it says that the name already exists, run this first:{" "}
+          <code data-selectable="" className="font-mono">
+            {CLAUDE_CODE_REMOVE}
+          </code>
+        </p>
+      ) : null}
       {on ? null : (
         <p className="mt-3 text-muted text-xs">
           AI agents are switched off. Switch them on, or this agent cannot connect.

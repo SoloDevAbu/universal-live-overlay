@@ -876,15 +876,22 @@ nothing moves over the question, and no second agent can ask at the same time. A
 request is judged again as things are then: if it would now do more than the user agreed to, it
 does not happen.
 
+**Covering the screen.** `judge` knows the monitors and counts overlays where they end up: a place out
+of sight counts where the overlay comes back to, and a new overlay without a place gets one before
+the request is judged. Overlays the user put somewhere count only once an agent has moved or shown
+them. When the monitors are not known, the user is asked.
+
 **The question** is a dialog in the app's window, over whatever the window shows. The window comes
-to the front of everything without taking the keyboard, and goes back after the answer. The focus
+to the front of everything without taking the keyboard, and goes back after the answer. On Windows
+that is done natively (`ulo_platform_windows::attention`), because Tauri activates a window with
+every change to it. The focus
 starts on "Don't allow", "Allow" cannot be pressed for the first moment, and after 50 seconds
 without an answer it is a no. It shows the agent's name as the user wrote it, the name of the
 overlay or layout, the app it shows and what a yes means. Names with characters that cannot be seen
 or that turn the text around are refused, because they could make it read differently.
 
 **Limits.** 60 calls at once and 5 a second after that; 16 overlays and 50 layouts, whoever made
-them; 20 agents; 8 connections. After three refusals in a row an agent cannot ask for two minutes.
+them; names of 80 characters; 20 agents; 8 connections; 32 calls of one agent that wait. After three refusals in a row an agent cannot ask for two minutes.
 
 **What agents see.** Never a picture. Titles of windows and the names of the user's overlays can
 hold private things, so they are left out until the user has allowed it for this connection. What

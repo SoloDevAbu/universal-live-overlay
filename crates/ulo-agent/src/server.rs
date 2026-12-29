@@ -28,6 +28,7 @@ use crate::wire::{
 const MAX_CONNECTIONS: usize = 8;
 /// Most calls of one helper that wait for their turn.
 const MAX_WAITING: usize = 32;
+const TOO_MANY: &str = "Too many calls at once. Wait for some answers first.";
 /// How long a helper may take to prove that it has a key, and to take what
 /// it is sent.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -329,7 +330,9 @@ impl Calls {
                     None => return Ok(()),
                     Some(FromHelper::Call { id, tool, arguments }) => {
                         if self.waiting.len() >= MAX_WAITING {
-                            return Err(protocol_error());
+                            let reply = Reply::failed(TOO_MANY);
+                            timeout(PATIENCE, send(write, &FromApp::Reply { id, reply })).await??;
+                            continue;
                         }
                         self.waiting.push_back(Call {
                             id,

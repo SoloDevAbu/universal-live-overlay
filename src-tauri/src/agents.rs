@@ -24,17 +24,18 @@ use serde_json::{Value, json};
 use ulo_agent::key::{Secret, Verifier};
 use ulo_agent::tools::{self, ToolCall};
 use ulo_agent::{Agents, Cancel, CancellationToken, Reply, Server};
+use ulo_core::RefreshRate;
 use ulo_core::agent::{
     AddedAgent, AgentAccess, AgentAction, AgentActivity, AgentDeed, AgentInfo, AgentLimits,
     AgentOutcome, AgentsStatus, BlockReason, ConsentReason, ConsentRequest, MAX_AGENT_NAME_CHARS,
-    MAX_AGENTS, Situation, Verdict, judge,
+    MAX_AGENTS, Situation, Verdict, judge, plain_name,
 };
+use ulo_core::desktop::DesktopLayout;
 use ulo_core::engine::{
     CaptureTarget, OverlayId, OverlayInfo, OverlayPatch, PermissionState, SourceList,
 };
 use ulo_core::ipc::{CommandError, ErrorCode};
 use ulo_core::plan::Feature;
-use ulo_core::{Rect, RefreshRate};
 use ulo_storage::{Storage, StorageError, StoredAgent};
 
 use crate::layouts::LayoutService;
@@ -97,6 +98,8 @@ struct State {
     next_activity: u32,
     /// Overlays agents opened, with the name an agent gave them, if one did.
     made: HashMap<OverlayId, Option<String>>,
+    /// Overlays of the user that an agent has moved or shown.
+    placed: HashSet<OverlayId>,
 }
 
 pub struct AgentService {
@@ -142,6 +145,20 @@ type Refused = String;
 struct About {
     subject: Option<String>,
     app_name: Option<String>,
+}
+
+impl About {
+    /// Of names only what the user can be shown.
+    fn new(subject: Option<String>, app_name: Option<String>) -> Self {
+        let shown = |name: Option<String>| {
+            name.map(|name| plain_name(&name))
+                .filter(|name| !name.trim().is_empty())
+        };
+        Self {
+            subject: shown(subject),
+            app_name: shown(app_name),
+        }
+    }
 }
 
 fn storage_error(error: StorageError) -> CommandError {
@@ -237,6 +254,7 @@ impl AgentService {
                 activity: VecDeque::new(),
                 next_activity: 1,
                 made: HashMap::new(),
+                placed: HashSet::new(),
             }),
             changed: Condvar::new(),
             announcing: Mutex::new(()),
@@ -254,7 +272,13 @@ impl AgentService {
     pub fn refresh(self: &Arc<Self>) {
         let mut server = lock(&self.server);
         let open = self.is_allowed();
-        if open == server.is_some() {
+        let settled = if open {
+            server.is_some()
+        } else {
+            // Also after it could not be opened.
+            server.is_none() && lock(&self.state).access == AgentAccess::Off
+        };
+        if settled {
             return;
         }
         let access = if open {
@@ -298,14 +322,22 @@ impl AgentService {
     }
 
     /// Part of emergency recovery: from now on no agent changes anything.
-    pub fn pause(&self) {
+    /// Waits for nothing that can take long, such as the database: the
+    /// overlays are not hidden yet.
+    pub fn pause(self: &Arc<Self>) {
         // Not while nobody can come in: there would be nothing to resume.
         if lock(&self.state).access != AgentAccess::On {
             return;
         }
         self.paused.store(true, Ordering::SeqCst);
         self.wake();
-        self.announce();
+        let service = Arc::clone(self);
+        let announced = std::thread::Builder::new()
+            .name("agents-paused".into())
+            .spawn(move || service.announce());
+        if announced.is_err() {
+            tracing::error!("could not tell the window that the agents are paused");
+        }
     }
 
     pub fn resume(&self) -> Result<AgentsStatus, CommandError> {
@@ -542,13 +574,19 @@ impl AgentService {
             }
             ToolCall::CreateOverlay(request) => self.change(
                 caller,
-                || Ok(AgentAction::Create(request.clone())),
-                || About {
-                    subject: request.name.clone(),
-                    app_name: self.app_name(request.target),
+                || {
+                    let mut request = request.clone();
+                    // Where it goes is part of what is judged.
+                    let frame = self.host.frame_for_new(&request).map_err(text)?;
+                    request.frame = Some(frame);
+                    Ok(AgentAction::Create(request))
                 },
-                |_| {
-                    let info = self.host.create(&request).map_err(text)?;
+                || About::new(request.name.clone(), self.app_name(request.target)),
+                |action| {
+                    let AgentAction::Create(request) = action else {
+                        return Err(CHANGED.into());
+                    };
+                    let info = self.host.create(request).map_err(text)?;
                     let mut state = lock(&self.state);
                     state.made.insert(info.id, request.name.clone());
                     drop(state);
@@ -572,11 +610,16 @@ impl AgentService {
                             return Err(CHANGED.into());
                         };
                         let info = self.host.update(overlay, patch).map_err(text)?;
+                        let mut state = lock(&self.state);
                         if let (Some(name), Some(known)) =
-                            (&patch.name, lock(&self.state).made.get_mut(&overlay))
+                            (&patch.name, state.made.get_mut(&overlay))
                         {
                             *known = Some(name.clone());
                         }
+                        if patch.frame.is_some() || patch.visible == Some(true) {
+                            state.placed.insert(overlay);
+                        }
+                        drop(state);
                         Ok(json!({ "overlay": self.describe(&info, false) }))
                     },
                 )
@@ -616,7 +659,17 @@ impl AgentService {
                 || Ok(AgentAction::BringOnScreen),
                 About::default,
                 |_| {
+                    let before = self.user_overlays();
                     let moved = self.host.bring_on_screen().map_err(text)?;
+                    let was = |now: &OverlayInfo| {
+                        let before = before.iter().find(|info| info.id == now.id);
+                        before.map(|info| info.config.frame)
+                    };
+                    let elsewhere = self.user_overlays().into_iter();
+                    let elsewhere = elsewhere.filter(|now| was(now) != Some(now.config.frame));
+                    let mut state = lock(&self.state);
+                    state.placed.extend(elsewhere.map(|info| info.id));
+                    drop(state);
                     Ok(json!({ "moved_any": moved }))
                 },
             ),
@@ -661,11 +714,13 @@ impl AgentService {
             ),
             ToolCall::SaveLayout { name, overlays } => self.change(
                 caller,
-                || Ok(AgentAction::SaveLayout { name: name.clone() }),
-                || About {
-                    subject: Some(name.clone()),
-                    app_name: None,
+                || {
+                    Ok(AgentAction::SaveLayout {
+                        name: name.clone(),
+                        overlays: overlays.clone(),
+                    })
                 },
+                || About::new(Some(name.clone()), None),
                 |_| {
                     let layout = self.layouts.save(&name, &overlays).map_err(text)?;
                     Ok(json!({ "layout_id": layout.id }))
@@ -673,7 +728,10 @@ impl AgentService {
             ),
             ToolCall::ReplaceLayout { layout, overlays } => self.change(
                 caller,
-                || self.existing_layout(layout, AgentAction::ReplaceLayout),
+                || {
+                    let overlays = overlays.clone();
+                    self.existing_layout(layout, AgentAction::ReplaceLayout { overlays })
+                },
                 || self.about_layout(layout),
                 |_| {
                     let layout = self.layouts.update(layout, &overlays).map_err(text)?;
@@ -812,29 +870,21 @@ impl AgentService {
             AgentAction::SaveLayout { .. } => self.layouts.list().map_or(0, |list| list.len()),
             _ => 0,
         };
-        let where_it_is = match action {
-            AgentAction::Create(request) => request.frame.is_some(),
-            AgentAction::Update { patch, .. } => {
-                patch.frame.is_some() || patch.visible == Some(true)
-            }
-            AgentAction::OpenLayout { .. } => true,
-            _ => false,
-        };
-        let monitors: Vec<Rect> = if where_it_is {
-            self.host.sources().map_or_else(
-                |_| Vec::new(),
-                |sources| sources.monitors.iter().map(|m| m.bounds).collect(),
-            )
-        } else {
-            Vec::new()
+        let desktop = match action {
+            AgentAction::Create(_)
+            | AgentAction::Update { .. }
+            | AgentAction::OpenLayout { .. }
+            | AgentAction::BringOnScreen => self.host.desktop().unwrap_or_default(),
+            _ => DesktopLayout::default(),
         };
         let privacy_mode = self.host.privacy_mode();
         let mut state = lock(&self.state);
         // Ids are never used again, so nothing but memory is lost with them.
-        state
-            .made
-            .retain(|id, _| overlays.iter().any(|info| info.id == *id));
+        let is_open = |id: &OverlayId| overlays.iter().any(|info| info.id == *id);
+        state.made.retain(|id, _| is_open(id));
+        state.placed.retain(is_open);
         let made_by_agents: HashSet<OverlayId> = state.made.keys().copied().collect();
+        let placed_by_agents = made_by_agents.union(&state.placed).copied().collect();
         let connection = state.connections.get(&caller.connection);
         let may_read_titles = connection.is_some_and(|c| c.may_read_titles);
         drop(state);
@@ -843,7 +893,8 @@ impl AgentService {
             &Situation {
                 overlays: &overlays,
                 made_by_agents: &made_by_agents,
-                monitors: &monitors,
+                placed_by_agents: &placed_by_agents,
+                desktop: &desktop,
                 privacy_mode,
                 layouts,
                 may_read_titles,
@@ -993,17 +1044,11 @@ impl AgentService {
             Some(target) => self.app_name(target),
             None => Some(info.config.source.app_name.reveal().to_owned()),
         };
-        About {
-            subject: Some(info.config.name),
-            app_name: app_name.filter(|name| !name.is_empty()),
-        }
+        About::new(Some(info.config.name), app_name)
     }
 
     fn about_layout(&self, id: i64) -> About {
-        About {
-            subject: self.layouts.contents(id).ok().map(|(name, _)| name),
-            app_name: None,
-        }
+        About::new(self.layouts.contents(id).ok().map(|(name, _)| name), None)
     }
 
     fn describe_app(&self) -> Result<Value, Refused> {

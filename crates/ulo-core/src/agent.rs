@@ -21,7 +21,10 @@ use std::time::Duration;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::engine::{CreateOverlay, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch};
+use crate::desktop::DesktopLayout;
+use crate::engine::{
+    CreateOverlay, NAME_MAX_CHARS, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
+};
 use crate::geometry::Rect;
 
 /// Most overlays that may be open after an agent has opened one, whoever
@@ -67,6 +70,7 @@ pub enum AgentAction {
     BringOnScreen,
     SaveLayout {
         name: String,
+        overlays: Vec<OverlayId>,
     },
     OpenLayout {
         /// The overlays the layout holds.
@@ -74,7 +78,10 @@ pub enum AgentAction {
         /// Leave what is open as it is.
         keep_open: bool,
     },
-    ReplaceLayout,
+    ReplaceLayout {
+        /// What it holds afterwards.
+        overlays: Vec<OverlayId>,
+    },
     DeleteLayout,
 }
 
@@ -84,8 +91,10 @@ pub struct Situation<'a> {
     pub overlays: &'a [OverlayInfo],
     /// Overlays that an agent opened, and not the user.
     pub made_by_agents: &'a HashSet<OverlayId>,
+    /// These, and the ones of the user that an agent has moved or shown.
+    pub placed_by_agents: &'a HashSet<OverlayId>,
     /// Where the monitors are. Empty when that is not known.
-    pub monitors: &'a [Rect],
+    pub desktop: &'a DesktopLayout,
     pub privacy_mode: bool,
     /// How many layouts there are.
     pub layouts: usize,
@@ -140,7 +149,13 @@ pub enum BlockReason {
     TooManyOverlays,
     #[error("There can be no more than {MAX_LAYOUTS} layouts while an agent saves them.")]
     TooManyLayouts,
-    #[error("The name has characters that cannot be seen. Use plain text.")]
+    #[error(
+        "A layout an agent saves can hold no more than {MAX_OVERLAYS} overlays, each of them once."
+    )]
+    TooManyInLayout,
+    #[error(
+        "The name is too long or has characters that cannot be seen. Use up to {NAME_MAX_CHARS} characters of plain text."
+    )]
     UnusableName,
     #[error("Agents cannot change this.")]
     NotForAgents,
@@ -163,19 +178,30 @@ pub enum Verdict {
     Block(BlockReason),
 }
 
-/// Whether a name an agent chose can be shown as it is: characters that
-/// cannot be seen or that turn the text around could make a question to the
-/// user read like another one.
+/// Whether a name an agent chose can be shown as it is.
 pub fn is_plain_text(text: &str) -> bool {
-    !text.chars().any(|c| {
-        c.is_control()
-            || matches!(c,
+    text.chars().all(is_plain)
+}
+
+/// What can be shown of a name in a question or a list: the name of a window
+/// can hold anything, and an agent can try to.
+pub fn plain_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| is_plain(*c))
+        .take(NAME_MAX_CHARS)
+        .collect()
+}
+
+/// Characters that cannot be seen or that turn the text around could make a
+/// question to the user read like another one.
+fn is_plain(c: char) -> bool {
+    !(c.is_control()
+        || matches!(c,
                 '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
                 | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-    })
+                | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'))
 }
 
 /// The rules for agents.
@@ -209,31 +235,43 @@ fn reasons(action: &AgentAction, now: &Situation<'_>) -> Result<Vec<ConsentReaso
         AgentAction::PrivacyMode { on } => {
             when(!on && now.privacy_mode, ConsentReason::PrivacyModeOff)
         }
-        // Both only take overlays away from where they are in the way or
-        // cannot be reached.
-        AgentAction::HideAll | AgentAction::BringOnScreen => Vec::new(),
-        AgentAction::SaveLayout { name } => {
+        AgentAction::HideAll => Vec::new(),
+        AgentAction::BringOnScreen => for_bringing_back(now),
+        AgentAction::SaveLayout { name, overlays } => {
             if now.layouts >= MAX_LAYOUTS {
                 return Err(BlockReason::TooManyLayouts);
             }
             check_name(name)?;
+            check_saved(overlays)?;
             Vec::new()
         }
         AgentAction::OpenLayout {
             overlays,
             keep_open,
         } => for_layout(overlays, *keep_open, now)?,
-        AgentAction::ReplaceLayout => vec![ConsentReason::ReplaceLayout],
+        AgentAction::ReplaceLayout { overlays } => {
+            check_saved(overlays)?;
+            vec![ConsentReason::ReplaceLayout]
+        }
         AgentAction::DeleteLayout => vec![ConsentReason::DeleteLayout],
     })
 }
 
 fn check_name(name: &str) -> Result<(), BlockReason> {
-    if is_plain_text(name) {
+    if is_plain_text(name) && name.trim().chars().count() <= NAME_MAX_CHARS {
         Ok(())
     } else {
         Err(BlockReason::UnusableName)
     }
+}
+
+/// The app may open a layout by itself, so the limit holds when it is saved.
+fn check_saved(overlays: &[OverlayId]) -> Result<(), BlockReason> {
+    let different: HashSet<&OverlayId> = overlays.iter().collect();
+    if overlays.len() > MAX_OVERLAYS || different.len() < overlays.len() {
+        return Err(BlockReason::TooManyInLayout);
+    }
+    Ok(())
 }
 
 /// The overlay an agent means. The capture screen's preview is not one.
@@ -285,10 +323,9 @@ fn for_new(
     if *exclude_from_capture == Some(false) {
         reasons.push(ConsentReason::VisibleInCaptures);
     }
-    // Without a frame it gets a small one next to its source.
-    if let (Some(frame), true) = (frame, visible.unwrap_or(true))
-        && covers_more(&agent_frames(now, None), *frame, None, now.monitors)
-    {
+    // Nobody knows where it goes without a frame. The app always gives one.
+    let covers = |frame| covers_more(&placed_frames(now, None), frame, None, now.desktop);
+    if visible.unwrap_or(true) && frame.is_none_or(covers) {
         reasons.push(ConsentReason::CoverScreen);
     }
     Ok(reasons)
@@ -311,10 +348,10 @@ fn for_change(
         show_cursor: _,
         exclude_from_capture,
         visible,
-        frozen: _,
+        frozen,
         interactive,
         style: _,
-        view: _,
+        view,
         aspect_locked,
         snap,
         show_controls,
@@ -337,25 +374,38 @@ fn for_change(
         *click_through == Some(true) && !config.click_through,
         ConsentReason::ClickThrough,
     );
+    // A yes was for the window the overlay showed then.
     when(
-        *interactive == Some(true) && !overlay.interactive,
+        *interactive == Some(true) && (!overlay.interactive || target.is_some()),
         ConsentReason::Interactive,
     );
     when(
         *sensitive == Some(false) && config.sensitive,
         ConsentReason::NoLongerPrivate,
     );
+    // Both keep an overlay out of captures.
+    let still_excluded = exclude_from_capture.unwrap_or(config.exclude_from_capture);
     when(
-        *exclude_from_capture == Some(false) && config.exclude_from_capture,
+        (*exclude_from_capture == Some(false) && config.exclude_from_capture)
+            || (*sensitive == Some(false) && config.sensitive && !still_excluded),
         ConsentReason::VisibleInCaptures,
     );
     let private = config.sensitive;
+    let shown = visible.unwrap_or(config.visible);
+    let comes_into_sight =
+        frame.is_some_and(|to| !is_in_sight(config.frame, now) && is_in_sight(to, now));
     when(
-        *visible == Some(true) && !config.visible && private,
+        private && shown && (!config.visible || comes_into_sight),
         ConsentReason::ShowPrivate,
     );
+    // Zoom and fit decide which part can be seen as much as the crop does,
+    // and a frozen picture is another one than the live one.
     when(
-        private && (target.is_some() || crop.is_some_and(|crop| crop != config.crop)),
+        private
+            && (target.is_some()
+                || crop.is_some_and(|crop| crop != config.crop)
+                || view.is_some_and(|view| view != config.view)
+                || (*frozen == Some(false) && overlay.frozen)),
         ConsentReason::ChangePrivate,
     );
     when(
@@ -363,11 +413,10 @@ fn for_change(
         ConsentReason::ChangeSource,
     );
     if frame.is_some() || *visible == Some(true) {
-        let shown = visible.unwrap_or(config.visible);
         let was = config.visible.then_some(config.frame);
-        let others = agent_frames(now, Some(overlay.id));
+        let others = placed_frames(now, Some(overlay.id));
         when(
-            shown && covers_more(&others, frame.unwrap_or(config.frame), was, now.monitors),
+            shown && covers_more(&others, frame.unwrap_or(config.frame), was, now.desktop),
             ConsentReason::CoverScreen,
         );
     }
@@ -397,7 +446,7 @@ fn for_layout(
     if layout.iter().any(|config| config.click_through) {
         reasons.push(ConsentReason::ClickThrough);
     }
-    let before = agent_frames(now, None);
+    let before = placed_frames(now, None);
     let mut after = if keep_open {
         before.clone()
     } else {
@@ -407,12 +456,41 @@ fn for_layout(
         layout
             .iter()
             .filter(|config| config.visible)
-            .map(|config| config.frame),
+            // Where opening it puts them.
+            .map(|config| now.desktop.keep_reachable(config.frame)),
     );
-    if grows_past_half(&before, &after, now.monitors) {
+    if grows_past_half(&before, &after, now.desktop) {
         reasons.push(ConsentReason::CoverScreen);
     }
     Ok(reasons)
+}
+
+/// Overlays that are on no monitor come back at their full size.
+fn for_bringing_back(now: &Situation<'_>) -> Vec<ConsentReason> {
+    let mut reasons = Vec::new();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for info in user_overlays(now).filter(|info| info.config.visible) {
+        let from = info.config.frame;
+        let to = now.desktop.keep_reachable(from);
+        if to != from && info.config.sensitive {
+            reasons.push(ConsentReason::ShowPrivate);
+        }
+        if to != from || now.placed_by_agents.contains(&info.id) {
+            before.push(from);
+            after.push(to);
+        }
+    }
+    let unknown = now.desktop.displays().is_empty() && user_overlays(now).next().is_some();
+    if unknown || grows_past_half(&before, &after, now.desktop) {
+        reasons.push(ConsentReason::CoverScreen);
+    }
+    reasons
+}
+
+fn is_in_sight(frame: Rect, now: &Situation<'_>) -> bool {
+    let mut displays = now.desktop.displays().iter();
+    displays.any(|display| frame.intersection(display.pixels).is_some())
 }
 
 /// Every overlay but the capture screen's preview.
@@ -421,32 +499,37 @@ fn user_overlays<'a>(now: &Situation<'a>) -> impl Iterator<Item = &'a OverlayInf
 }
 
 /// Where agents have put overlays that can be seen, `except` left out. Many
-/// small overlays can cover a screen as well as a large one.
-fn agent_frames(now: &Situation<'_>, except: Option<OverlayId>) -> Vec<Rect> {
+/// small overlays can cover a screen as well as a large one. One that is out
+/// of reach counts where it comes back.
+fn placed_frames(now: &Situation<'_>, except: Option<OverlayId>) -> Vec<Rect> {
     now.overlays
         .iter()
-        .filter(|info| now.made_by_agents.contains(&info.id) && Some(info.id) != except)
+        .filter(|info| now.placed_by_agents.contains(&info.id) && Some(info.id) != except)
         .filter(|info| info.config.visible)
-        .map(|info| info.config.frame)
+        .map(|info| now.desktop.keep_reachable(info.config.frame))
         .collect()
 }
 
 /// Whether an overlay at `frame` next to `others` covers more than half of a
 /// monitor, and more of it than at `was`, where it was visible before.
-fn covers_more(others: &[Rect], frame: Rect, was: Option<Rect>, monitors: &[Rect]) -> bool {
-    let with = |own: Option<Rect>| others.iter().copied().chain(own).collect::<Vec<_>>();
-    grows_past_half(&with(was), &with(Some(frame)), monitors)
+fn covers_more(others: &[Rect], frame: Rect, was: Option<Rect>, desktop: &DesktopLayout) -> bool {
+    let with = |own: Option<Rect>| {
+        let own = own.map(|frame| desktop.keep_reachable(frame));
+        others.iter().copied().chain(own).collect::<Vec<_>>()
+    };
+    grows_past_half(&with(was), &with(Some(frame)), desktop)
 }
 
-fn grows_past_half(before: &[Rect], after: &[Rect], monitors: &[Rect]) -> bool {
-    if monitors.is_empty() {
+fn grows_past_half(before: &[Rect], after: &[Rect], desktop: &DesktopLayout) -> bool {
+    if desktop.displays().is_empty() {
         // Nobody can tell, so the user can.
         return before != after;
     }
-    monitors.iter().any(|monitor| {
-        let covered = covered_area(after, *monitor);
+    desktop.displays().iter().any(|display| {
+        let monitor = display.pixels;
+        let covered = covered_area(after, monitor);
         let half = u64::from(monitor.width) * u64::from(monitor.height) / 2;
-        covered > half && covered > covered_area(before, *monitor)
+        covered > half && covered > covered_area(before, monitor)
     })
 }
 
@@ -604,7 +687,7 @@ impl From<&AgentAction> for AgentDeed {
             AgentAction::BringOnScreen => Self::BringOnScreen,
             AgentAction::SaveLayout { .. } => Self::SaveLayout,
             AgentAction::OpenLayout { .. } => Self::OpenLayout,
-            AgentAction::ReplaceLayout => Self::ReplaceLayout,
+            AgentAction::ReplaceLayout { .. } => Self::ReplaceLayout,
             AgentAction::DeleteLayout => Self::DeleteLayout,
         }
     }
@@ -753,7 +836,8 @@ mod tests {
     struct World {
         overlays: Vec<OverlayInfo>,
         made: HashSet<OverlayId>,
-        monitors: Vec<Rect>,
+        moved: HashSet<OverlayId>,
+        desktop: DesktopLayout,
         privacy_mode: bool,
         layouts: usize,
         may_read_titles: bool,
@@ -764,7 +848,8 @@ mod tests {
             Self {
                 overlays: vec![overlay(USERS), overlay(AGENTS)],
                 made: HashSet::from([AGENTS]),
-                monitors: vec![MONITOR],
+                moved: HashSet::new(),
+                desktop: DesktopLayout::from_pixels([(1, MONITOR, MONITOR, 100, true)]),
                 privacy_mode: false,
                 layouts: 0,
                 may_read_titles: false,
@@ -784,7 +869,8 @@ mod tests {
                 &Situation {
                     overlays: &self.overlays,
                     made_by_agents: &self.made,
-                    monitors: &self.monitors,
+                    placed_by_agents: &self.made.union(&self.moved).copied().collect(),
+                    desktop: &self.desktop,
                     privacy_mode: self.privacy_mode,
                     layouts: self.layouts,
                     may_read_titles: self.may_read_titles,
@@ -805,6 +891,7 @@ mod tests {
 
     fn create(change: impl FnOnce(&mut CreateOverlay)) -> AgentAction {
         let mut request = CreateOverlay::of(CaptureTarget::window(5));
+        request.frame = Some(Rect::new(48, 48, 200, 100));
         change(&mut request);
         AgentAction::Create(request)
     }
@@ -848,6 +935,7 @@ mod tests {
             AgentAction::PrivacyMode { on: false },
             AgentAction::SaveLayout {
                 name: "Work".into(),
+                overlays: vec![USERS, AGENTS],
             },
             AgentAction::OpenLayout {
                 overlays: vec![overlay(USERS).config],
@@ -993,7 +1081,9 @@ mod tests {
         own.overlays.remove(0);
         assert_eq!(own.judge(&open), Verdict::Allow);
         assert_eq!(
-            world.judge(&AgentAction::ReplaceLayout),
+            world.judge(&AgentAction::ReplaceLayout {
+                overlays: vec![USERS]
+            }),
             ask(ConsentReason::ReplaceLayout)
         );
         assert_eq!(
@@ -1038,7 +1128,7 @@ mod tests {
         );
         // Nobody knows how large the monitors are.
         let mut blind = World::new();
-        blind.monitors.clear();
+        blind.desktop = DesktopLayout::default();
         assert_eq!(
             blind.update(USERS, to(Rect::new(9, 9, 40, 40))),
             ask(ConsentReason::CoverScreen)
@@ -1074,6 +1164,137 @@ mod tests {
             }),
             ask(ConsentReason::CoverScreen)
         );
+    }
+
+    #[test]
+    fn overlays_the_agent_has_moved_count_as_its_own() {
+        let mut world = World::new();
+        world.made.clear();
+        world.moved.insert(AGENTS);
+        world.overlays[1].config.frame = Rect::new(0, 0, 1000, 500);
+        assert_eq!(
+            world.update(
+                USERS,
+                patch(|p| p.frame = Some(Rect::new(0, 500, 1000, 500)))
+            ),
+            ask(ConsentReason::CoverScreen)
+        );
+    }
+
+    #[test]
+    fn a_place_off_the_screen_counts_where_it_comes_back() {
+        let far = Rect::new(9000, 0, 1000, 900);
+        let mut world = World::new();
+        assert_eq!(
+            world.judge(&create(|request| request.frame = Some(far))),
+            ask(ConsentReason::CoverScreen)
+        );
+        let mut saved = overlay(USERS).config;
+        saved.frame = far;
+        assert_eq!(
+            world.judge(&AgentAction::OpenLayout {
+                overlays: vec![saved],
+                keep_open: true
+            }),
+            ask(ConsentReason::CoverScreen)
+        );
+        // Whoever put it there.
+        for id in 0..2 {
+            world = World::new();
+            world.overlays[id].config.frame = far;
+            assert_eq!(
+                world.judge(&AgentAction::BringOnScreen),
+                ask(ConsentReason::CoverScreen)
+            );
+        }
+        // It cannot be seen before or after.
+        world.overlays[1].config.visible = false;
+        assert_eq!(world.judge(&AgentAction::BringOnScreen), Verdict::Allow);
+        // A small one that is lost can always be brought back.
+        world.overlays[1] = overlay(AGENTS);
+        world.overlays[1].config.frame = Rect::new(9000, 0, 300, 200);
+        assert_eq!(world.judge(&AgentAction::BringOnScreen), Verdict::Allow);
+        // Not a private one: nobody could see it there.
+        world.overlays[1].config.sensitive = true;
+        assert_eq!(
+            world.judge(&AgentAction::BringOnScreen),
+            ask(ConsentReason::ShowPrivate)
+        );
+        assert_eq!(
+            world.update(AGENTS, patch(|p| p.frame = Some(Rect::new(0, 0, 300, 200)))),
+            ask(ConsentReason::ShowPrivate)
+        );
+    }
+
+    #[test]
+    fn a_yes_to_interactive_mode_is_for_one_window() {
+        let world = World::with(|info| info.interactive = true);
+        let other = |p: &mut OverlayPatch| p.target = Some(CaptureTarget::window(6));
+        assert_eq!(world.update(AGENTS, patch(other)), Verdict::Allow);
+        assert_eq!(
+            world.update(
+                AGENTS,
+                patch(|p| {
+                    other(p);
+                    p.interactive = Some(true);
+                })
+            ),
+            ask(ConsentReason::Interactive)
+        );
+    }
+
+    #[test]
+    fn no_other_way_shows_more_of_a_private_overlay() {
+        let world = World::with(|info| {
+            info.config.sensitive = true;
+            info.config.view.zoom_percent = 400;
+            info.frozen = true;
+        });
+        for change in [
+            patch(|p| p.view = Some(ViewSpec::default())),
+            patch(|p| p.frozen = Some(false)),
+        ] {
+            assert_eq!(
+                world.update(AGENTS, change),
+                ask(ConsentReason::ChangePrivate)
+            );
+        }
+        // It was kept out of captures because it was private.
+        assert_eq!(
+            world.update(AGENTS, patch(|p| p.sensitive = Some(false))),
+            Verdict::Ask(vec![
+                ConsentReason::NoLongerPrivate,
+                ConsentReason::VisibleInCaptures
+            ])
+        );
+        assert_eq!(
+            world.update(
+                AGENTS,
+                patch(|p| {
+                    p.sensitive = Some(false);
+                    p.exclude_from_capture = Some(true);
+                })
+            ),
+            ask(ConsentReason::NoLongerPrivate)
+        );
+    }
+
+    #[test]
+    fn a_layout_holds_each_overlay_once_and_not_too_many() {
+        let world = World::new();
+        let too_many: Vec<OverlayId> = (0..=MAX_OVERLAYS as u32).map(OverlayId).collect();
+        for overlays in [vec![USERS, USERS], too_many] {
+            let refused = Verdict::Block(BlockReason::TooManyInLayout);
+            let save = AgentAction::SaveLayout {
+                name: "Work".into(),
+                overlays: overlays.clone(),
+            };
+            assert_eq!(world.judge(&save), refused);
+            assert_eq!(
+                world.judge(&AgentAction::ReplaceLayout { overlays }),
+                refused
+            );
+        }
     }
 
     #[test]
@@ -1152,7 +1373,10 @@ mod tests {
         );
         world.layouts = MAX_LAYOUTS;
         assert_eq!(
-            world.judge(&AgentAction::SaveLayout { name: "One".into() }),
+            world.judge(&AgentAction::SaveLayout {
+                name: "One".into(),
+                overlays: vec![USERS]
+            }),
             Verdict::Block(BlockReason::TooManyLayouts)
         );
     }
@@ -1160,7 +1384,15 @@ mod tests {
     #[test]
     fn a_name_cannot_hide_or_turn_around_what_it_says() {
         let world = World::new();
-        for name in ["a\nb", "a\u{202e}b", "a\u{200b}b", "\u{2066}a", "\u{e0041}"] {
+        let too_long = "x".repeat(NAME_MAX_CHARS + 1);
+        for name in [
+            too_long.as_str(),
+            "a\nb",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "\u{2066}a",
+            "\u{e0041}",
+        ] {
             let refused = Verdict::Block(BlockReason::UnusableName);
             assert_eq!(
                 world.judge(&create(|r| r.name = Some(name.into()))),
@@ -1171,11 +1403,18 @@ mod tests {
                 refused
             );
             assert_eq!(
-                world.judge(&AgentAction::SaveLayout { name: name.into() }),
+                world.judge(&AgentAction::SaveLayout {
+                    name: name.into(),
+                    overlays: vec![USERS]
+                }),
                 refused
             );
         }
-        assert!(is_plain_text("Überwachung 監視 📈 (2)"));
+        let good = "Überwachung 監視 📈 (2)";
+        assert!(is_plain_text(good));
+        assert_eq!(plain_name(good), good);
+        assert_eq!(plain_name("a\n\u{202e}b"), "ab");
+        assert_eq!(plain_name(&too_long).len(), NAME_MAX_CHARS);
     }
 
     #[test]

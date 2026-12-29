@@ -49,6 +49,7 @@ in the bottom right corner, half transparent".
 1. Open **AI agents** and switch on **Let AI agents control the app**.
 2. Choose **Add an agent**, give it a name, and follow the steps shown. For Claude Code that is one
    command to paste into a terminal. The command holds the agent's key, so do not share it.
+   If you added one before, run `claude mcp remove --scope user universal-live-overlay` first.
 3. Start the agent again and ask it.
 
 The agent can create overlays, move them and change their look at once. The app asks **you** first

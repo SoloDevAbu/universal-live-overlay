@@ -336,6 +336,36 @@ async fn a_call_nobody_waits_for_any_more_is_given_up() {
 }
 
 #[tokio::test]
+async fn too_many_calls_at_once_are_refused_and_end_nothing() {
+    let world = World::new();
+    let _server = world.start();
+    let mut agent = world.agent(Some(&world.key)).await;
+    agent.start(100, "delete_layout", json!({})).await;
+    let app = world.app.clone();
+    tokio::task::spawn_blocking(move || app.wait_for("waiting"))
+        .await
+        .expect("waiting");
+    for id in 0..33 {
+        agent.start(200 + id, "get_status", json!({})).await;
+    }
+    let refused = agent.receive().await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("at once"), "{refused}");
+    agent
+        .send(json!({ "method": "notifications/cancelled", "params": { "requestId": 100 } }))
+        .await;
+    // All the others are answered.
+    let mut done = 0;
+    while done < 32 {
+        let answer = agent.receive().await;
+        if answer["id"] != 100 {
+            assert!(answer["result"]["isError"] != true, "{answer}");
+            done += 1;
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_agent_that_goes_away_leaves_no_question_open() {
     let world = World::new();
     let _server = world.start();

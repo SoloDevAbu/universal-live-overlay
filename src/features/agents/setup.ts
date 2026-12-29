@@ -22,6 +22,9 @@ export function claudeCodeCommand({ key, program }: AddedAgent): string {
   return `claude mcp add --env ${KEY_VARIABLE}=${key} --scope user ${SERVER} ${quoted(program)} ${HELPER_ARGUMENT}`;
 }
 
+/** Claude Code refuses a name it already has, with the key of an agent that was removed. */
+export const CLAUDE_CODE_REMOVE = `claude mcp remove --scope user ${SERVER}`;
+
 /** The form most other agents take. */
 export function jsonConfiguration({ key, program }: AddedAgent): string {
   return JSON.stringify(

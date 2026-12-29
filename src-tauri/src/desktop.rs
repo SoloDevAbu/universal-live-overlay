@@ -21,6 +21,7 @@ use crate::actions::{ActionQueue, Job, Shell};
 use crate::agents::AgentService;
 use crate::layouts::LayoutService;
 use crate::overlays::OverlayService;
+use crate::platform::{self, WindowBefore};
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
 use crate::startup::{AUTOSTART_ARGUMENT, AutoLaunch, AutoLaunchFailed};
 use crate::state::AppState;
@@ -386,13 +387,6 @@ pub struct Attention {
     changed: Mutex<Option<WindowBefore>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum WindowBefore {
-    Shown,
-    Minimized,
-    Hidden,
-}
-
 impl Attention {
     /// For [`crate::agents::AgentHooks::attention`]. Not for the main thread.
     pub fn hook<R: Runtime>(app: AppHandle<R>) -> impl Fn(bool) + Send + Sync {
@@ -416,11 +410,9 @@ impl Attention {
                 WindowBefore::Shown
             };
             changed.get_or_insert(before);
-            let _ = window.unminimize();
-            let _ = window.show();
             // Above the overlays, too. It does not take the keyboard: what
             // the user is typing elsewhere must not answer the question.
-            let _ = window.set_always_on_top(true);
+            platform::raise(window);
             let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
             return;
         }
@@ -428,12 +420,7 @@ impl Attention {
             return;
         };
         let _ = window.request_user_attention(None);
-        let _ = window.set_always_on_top(false);
-        match before {
-            WindowBefore::Shown => {}
-            WindowBefore::Minimized => drop(window.minimize()),
-            WindowBefore::Hidden => drop(window.hide()),
-        }
+        platform::lower(window, before);
     }
 }
 
@@ -628,7 +615,7 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     // The window is kept in both cases: the overlays have to be closed
     // before the process ends, which `quit` does.
     api.prevent_close();
-    let _ = window.hide();
+    platform::hide(window);
     if !stays_in_tray(app) {
         quit(app);
     }

@@ -99,7 +99,9 @@ step through the introduction, unlock Pro with a license key made for the run
 preview a monitor, create an overlay, freeze and hide it, save it in a layout, remove it and
 restore the layout, check that a setting survives a reload, and that the update check says it cannot reach its
 server. An AI agent (`scripts/mcp-client.mjs`) then works through the real helper: it opens an
-overlay, is refused window titles, is allowed click-through, and is locked out at the end. Then it kills the app with an overlay open and checks that all its processes are gone,
+overlay, is refused window titles, is allowed click-through while the window was minimized (the
+question comes above everything without becoming the active window), and is locked out at the end.
+Then it kills the app with an overlay open and checks that all its processes are gone,
 that the next start is within budget and brings the saved layout back, and that a kill while the
 layout is being opened leaves it closed the time after. It runs as steps of
 the Windows desktop leg, so the app is not compiled a second time, and costs about a minute.

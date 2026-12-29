@@ -593,6 +593,26 @@ async function run() {
 }
 
 /** An AI agent lets itself in with its key, works, and asks where it has to. */
+/** Does `action` to the app's window, `$h`, and tells how it is on the screen. */
+function mainWindow(action = "") {
+  const answer = powershell(
+    "Add-Type -Namespace E2E -Name Main -MemberDefinition '" +
+      '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t); ' +
+      '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int how); ' +
+      '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h); ' +
+      '[DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr h, int i); ' +
+      '[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();' +
+      "'; " +
+      `$h = [E2E.Main]::FindWindow([NullString]::Value, '${config.app.windows[0].title}'); ` +
+      "if ($h -eq [IntPtr]::Zero) { throw 'no window' }; " +
+      `${action}; ` +
+      "@{ minimized = [E2E.Main]::IsIconic($h); " +
+      "topmost = ([E2E.Main]::GetWindowLong($h, -20) -band 8) -ne 0; " +
+      "active = [E2E.Main]::GetForegroundWindow() -eq $h } | ConvertTo-Json -Compress",
+  );
+  return JSON.parse(answer);
+}
+
 async function agentAtWork() {
   log("AI agents are switched on, and one gets a key");
   await click(navLink("AI agents"));
@@ -648,15 +668,28 @@ async function agentAtWork() {
   const refused = await titles;
   if (refused.ok) throw new Error(`Titles were given against the user's will: ${refused.text}`);
 
-  log("it has to ask to let clicks through, and the user says yes");
+  log(
+    "it has to ask to let clicks through, and the user says yes, with the window minimized before",
+  );
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 6)");
+  await waitFor("the window to be minimized", () => mainWindow().minimized);
   const change = works("update_overlay", { overlay_id: overlay.id, click_through: true });
   // A failure is reported where it is awaited, which can be after the next steps.
   change.catch(() => {});
   await find(`${question}[contains(., 'Agent overlay')]`);
   await sleep(1500);
   desktopShot("6-agent-question-desktop");
+  const shown = mainWindow();
+  if (shown.minimized || !shown.topmost || shown.active)
+    throw new Error(`The question is not above everything, or took over: ${JSON.stringify(shown)}`);
   await click(`${question}${button("Allow")}[not(@disabled)]`);
   if (!(await change).overlay.click_through) throw new Error("The change was not made.");
+  await waitFor("the window to go back", () => {
+    const { minimized, topmost } = mainWindow();
+    return minimized && !topmost;
+  });
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 9)");
+  await waitFor("the window to be open again", () => !mainWindow().minimized);
   await windowShot("6-agent-activity");
 
   log("it closes its overlay and leaves, and once agents are switched off it cannot come back");
