@@ -62,13 +62,17 @@ const ASKING: &str = "The user is being asked about something else that an agent
     Try again in a minute.";
 const CANCELLED: &str = "The call was cancelled.";
 
+type Notify<T> = Box<dyn Fn(&T) + Send + Sync>;
+
 /// What the agents need from the rest of the app.
 pub struct AgentHooks {
     pub storage: WithStorage,
     /// Tells the frontend.
-    pub announce: Box<dyn Fn(&AgentsStatus) + Send + Sync>,
+    pub announce: Notify<AgentsStatus>,
     /// A question to the user is open (`true`), or no longer.
     pub attention: Box<dyn Fn(bool) + Send + Sync>,
+    /// These overlays have been hidden together.
+    pub hidden: Notify<[OverlayId]>,
     /// How long it stays open.
     pub consent_timeout: Duration,
 }
@@ -639,9 +643,11 @@ impl AgentService {
                 || Ok(AgentAction::HideAll),
                 About::default,
                 |_| {
-                    let ids: Vec<OverlayId> =
-                        self.user_overlays().iter().map(|info| info.id).collect();
+                    let shown = self.user_overlays();
+                    let shown = shown.iter().filter(|info| info.config.visible);
+                    let ids: Vec<OverlayId> = shown.map(|info| info.id).collect();
                     self.host.set_visible(&ids, false);
+                    (self.hooks.hidden)(&ids);
                     Ok(json!({ "hidden": ids.len() }))
                 },
             ),
@@ -886,6 +892,14 @@ impl AgentService {
             | AgentAction::BringOnScreen => self.host.desktop().unwrap_or_default(),
             _ => DesktopLayout::default(),
         };
+        let sources = match action {
+            AgentAction::Create(_) | AgentAction::Update { .. } | AgentAction::BringOnScreen
+                if Situation::needs_sources(&overlays) =>
+            {
+                self.host.sources().unwrap_or_default()
+            }
+            _ => SourceList::default(),
+        };
         let privacy_mode = self.host.privacy_mode();
         let mut state = lock(&self.state);
         // Ids are never used again, so nothing but memory is lost with them.
@@ -904,6 +918,7 @@ impl AgentService {
                 made_by_agents: &made_by_agents,
                 placed_by_agents: &placed_by_agents,
                 desktop: &desktop,
+                sources: &sources,
                 privacy_mode,
                 layouts,
                 may_read_titles,

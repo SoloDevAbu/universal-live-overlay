@@ -600,13 +600,14 @@ function mainWindow(action = "") {
       '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t); ' +
       '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int how); ' +
       '[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h); ' +
+      '[DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr h); ' +
       '[DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr h, int i); ' +
       '[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();' +
       "'; " +
       `$h = [E2E.Main]::FindWindow([NullString]::Value, '${config.app.windows[0].title}'); ` +
       "if ($h -eq [IntPtr]::Zero) { throw 'no window' }; " +
       `${action}; ` +
-      "@{ minimized = [E2E.Main]::IsIconic($h); " +
+      "@{ minimized = [E2E.Main]::IsIconic($h); maximized = [E2E.Main]::IsZoomed($h); " +
       "topmost = ([E2E.Main]::GetWindowLong($h, -20) -band 8) -ne 0; " +
       "active = [E2E.Main]::GetForegroundWindow() -eq $h } | ConvertTo-Json -Compress",
   );
@@ -671,7 +672,8 @@ async function agentAtWork() {
   log(
     "it has to ask to let clicks through, and the user says yes, with the window minimized before",
   );
-  mainWindow("[void][E2E.Main]::ShowWindow($h, 6)");
+  // Maximized before that, to see that this is not forgotten.
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 3); [void][E2E.Main]::ShowWindow($h, 6)");
   await waitFor("the window to be minimized", () => mainWindow().minimized);
   const change = works("update_overlay", { overlay_id: overlay.id, click_through: true });
   // A failure is reported where it is awaited, which can be after the next steps.
@@ -689,7 +691,9 @@ async function agentAtWork() {
     return minimized && !topmost;
   });
   mainWindow("[void][E2E.Main]::ShowWindow($h, 9)");
-  await waitFor("the window to be open again", () => !mainWindow().minimized);
+  await waitFor("the window to be maximized again", () => mainWindow().maximized);
+  mainWindow("[void][E2E.Main]::ShowWindow($h, 9)");
+  await waitFor("the window to have its size again", () => !mainWindow().maximized);
   await windowShot("6-agent-activity");
 
   log("it closes its overlay and leaves, and once agents are switched off it cannot come back");

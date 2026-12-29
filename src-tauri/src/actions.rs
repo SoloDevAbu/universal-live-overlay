@@ -103,6 +103,9 @@ pub enum Job {
     /// The shortcut editor starts or stops waiting for keys. While it
     /// waits, a pressed combination goes to the editor and does not run.
     Recording(bool),
+    /// These overlays were hidden together in another way than by a shortcut.
+    /// The one that shows all brings back these, and none the user hid.
+    Hidden(Vec<OverlayId>),
     /// Closes every overlay, then ends the process.
     Quit,
     /// Closes every overlay, then starts the app anew.
@@ -229,6 +232,7 @@ impl Actions {
             Job::Recording(active) => {
                 self.recording_until = active.then(|| Instant::now() + self.recording_limit);
             }
+            Job::Hidden(overlays) => self.remember_hidden(overlays),
             Job::Quit => {
                 self.host.shutdown();
                 self.shell.exit();
@@ -926,6 +930,25 @@ mod tests {
         rig.queue.send(Job::Recording(false));
         rig.press("Ctrl+Alt+Shift+H", None);
         assert_eq!(rig.visible(), [overlay], "the shortcuts work again");
+    }
+
+    #[test]
+    fn what_an_agent_hid_comes_back_without_the_overlays_the_user_hid() {
+        let rig = Rig::new();
+        let shown = rig.overlay(WINDOW, A, true);
+        let hidden = rig.overlay(WINDOW, B, true);
+        rig.host.set_visible(&[hidden], false);
+        rig.host.set_visible(&[shown], false);
+        rig.queue.send(Job::Hidden(vec![shown]));
+        rig.run(ShortcutAction::ToggleAll, None);
+        rig.settle();
+        let visible = |id| {
+            let overlays = rig.host.overlays();
+            let overlay = overlays.iter().find(|overlay| overlay.id == id);
+            overlay.expect("open").config.visible
+        };
+        assert!(visible(shown));
+        assert!(!visible(hidden));
     }
 
     #[test]

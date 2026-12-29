@@ -21,7 +21,7 @@ use crate::actions::{ActionQueue, Job, Shell};
 use crate::agents::AgentService;
 use crate::layouts::LayoutService;
 use crate::overlays::OverlayService;
-use crate::platform::{self, WindowBefore};
+use crate::platform::{self, Leave, Place};
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
 use crate::startup::{AUTOSTART_ARGUMENT, AutoLaunch, AutoLaunchFailed};
 use crate::state::AppState;
@@ -384,7 +384,7 @@ impl<R: Runtime> Shell for DesktopShell<R> {
 #[derive(Debug, Default)]
 pub struct Attention {
     /// What was done to the window for the question that is open.
-    changed: Mutex<Option<WindowBefore>>,
+    changed: Mutex<Option<(Leave, Place)>>,
 }
 
 impl Attention {
@@ -400,17 +400,17 @@ impl Attention {
 
     /// The user has opened or closed the window during a question. It stays
     /// that way.
-    fn overrule<R: Runtime>(app: &AppHandle<R>, now: WindowBefore) {
+    fn overrule<R: Runtime>(app: &AppHandle<R>, now: Leave) {
         if let Some(attention) = app.try_state::<Self>()
             && let Some(before) = attention.changed().as_mut()
         {
-            *before = now;
+            *before = (now, Place::default());
         }
     }
 
     /// Not to be held while the window is changed: the main thread takes part
     /// in that, and it can be waiting here.
-    fn changed(&self) -> std::sync::MutexGuard<'_, Option<WindowBefore>> {
+    fn changed(&self) -> std::sync::MutexGuard<'_, Option<(Leave, Place)>> {
         self.changed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -419,15 +419,14 @@ impl Attention {
     fn set<R: Runtime>(&self, window: &tauri::WebviewWindow<R>, wanted: bool) {
         if wanted {
             let before = if !window.is_visible().unwrap_or(true) {
-                WindowBefore::Hidden
+                Leave::Hidden
             } else if window.is_minimized().unwrap_or(false) {
-                WindowBefore::Minimized
+                Leave::Minimized
             } else {
-                WindowBefore::Shown {
-                    behind: platform::window_in_front(window),
-                }
+                Leave::Open
             };
-            self.changed().get_or_insert(before);
+            let place = platform::place(window);
+            self.changed().get_or_insert((before, place));
             // Above the overlays, too. It does not take the keyboard: what
             // the user is typing elsewhere must not answer the question.
             platform::raise(window);
@@ -435,11 +434,11 @@ impl Attention {
             return;
         }
         let before = self.changed().take();
-        let Some(before) = before else {
+        let Some((before, place)) = before else {
             return;
         };
         let _ = window.request_user_attention(None);
-        platform::lower(window, before);
+        platform::lower(window, before, place);
     }
 }
 
@@ -456,7 +455,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>, path: Option<&str>) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
-    Attention::overrule(app, WindowBefore::Shown { behind: None });
+    Attention::overrule(app, Leave::Open);
     // Each step is tried even when one before it failed.
     let _ = window.unminimize();
     let _ = window.show();
@@ -635,7 +634,7 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     // The window is kept in both cases: the overlays have to be closed
     // before the process ends, which `quit` does.
     api.prevent_close();
-    Attention::overrule(app, WindowBefore::Hidden);
+    Attention::overrule(app, Leave::Hidden);
     platform::hide(window);
     if !stays_in_tray(app) {
         quit(app);

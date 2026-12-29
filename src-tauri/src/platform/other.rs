@@ -34,15 +34,22 @@ pub fn raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     super::tauri_raise(window);
 }
 
-pub fn lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: super::WindowBefore) {
-    super::tauri_lower(window, before);
+pub fn lower<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    how: super::Leave,
+    _place: Place,
+) {
+    super::tauri_lower(window, how);
 }
 
 pub fn hide<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let _ = window.hide();
 }
 
-/// The system does not tell.
-pub fn window_in_front<R: tauri::Runtime>(_window: &tauri::WebviewWindow<R>) -> Option<isize> {
-    None
+/// The system does not tell what is around a window.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Place {}
+
+pub fn place<R: tauri::Runtime>(_window: &tauri::WebviewWindow<R>) -> Place {
+    Place {}
 }

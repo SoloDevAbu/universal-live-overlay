@@ -4,8 +4,7 @@
 
 use ulo_core::engine::EventSink;
 use ulo_platform_windows::WindowsBackend;
-
-use super::WindowBefore;
+pub use ulo_platform_windows::attention::{Leave, Place};
 
 pub type Backend = WindowsBackend;
 
@@ -35,23 +34,17 @@ pub fn raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     }
 }
 
-pub fn lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: WindowBefore) {
-    use ulo_platform_windows::attention::{self, Leave};
-    let Ok(handle) = window.hwnd() else {
-        return;
-    };
-    let how = match before {
-        WindowBefore::Shown { behind } => Leave::Shown(behind),
-        WindowBefore::Minimized => Leave::Minimized,
-        WindowBefore::Hidden => Leave::Hidden,
-    };
-    attention::lower(handle.0 as isize, how);
+pub fn lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, how: Leave, place: Place) {
+    if let Ok(handle) = window.hwnd() {
+        ulo_platform_windows::attention::lower(handle.0 as isize, how, place);
+    }
 }
 
-/// The window the user has in front of this one.
-pub fn window_in_front<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Option<isize> {
-    let handle = window.hwnd().ok()?;
-    ulo_platform_windows::attention::window_in_front(handle.0 as isize)
+pub fn place<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Place {
+    window.hwnd().map_or_else(
+        |_| Place::default(),
+        |handle| ulo_platform_windows::attention::place(handle.0 as isize),
+    )
 }
 
 /// Hides the window even if it was shown by [`raise`], which Tauri does not

@@ -334,6 +334,10 @@ impl LayoutService {
         by: By,
     ) -> Result<(LayoutRestoreResult, Vec<OverlayId>), CommandError> {
         let _in_order = self.in_order();
+        if by == By::Agent {
+            // If this one ends the app, the last one must not get the blame.
+            self.last_layout_is_fine();
+        }
         let layout = self.get(id)?;
         let (configs, shortcuts): (Vec<_>, Vec<_>) = layout
             .items
@@ -383,7 +387,7 @@ impl LayoutService {
         self.note_used(id, by);
         // An earlier try at the start went wrong; now a layout opens. While
         // the start is still being watched, the note stays.
-        if !self.opening_last.load(Ordering::Acquire) {
+        if by == By::User && !self.opening_last.load(Ordering::Acquire) {
             self.forget_opening();
         }
         if let Err(error) = self.announce_list() {

@@ -3,34 +3,59 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsWindowVisible, SET_WINDOW_POS_FLAGS, SW_HIDE, SW_MINIMIZE, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WS_EX_TOPMOST,
+    GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowPlacement, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNA,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    WS_EX_TOPMOST,
 };
 
-/// Where the window goes back to.
+/// What is left behind when the window goes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leave {
-    /// Open, behind this window if there is one.
-    Shown(Option<isize>),
+    Open,
     Minimized,
     Hidden,
 }
 
-/// The nearest window in front of this one, those that are always on top
-/// left out.
-pub fn window_in_front(window: isize) -> Option<isize> {
+/// What [`raise`] changes about a window and what is around it. The default
+/// leaves things as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Place {
+    /// The nearest window in front of it, those always on top left out.
+    in_front: Option<isize>,
+    /// The window the user was working in.
+    active: Option<isize>,
+    /// It is minimized, and was maximized before that.
+    back_to_maximized: bool,
+}
+
+/// To be asked before [`raise`].
+pub fn place(window: isize) -> Place {
+    // SAFETY: all calls in this file only take a window handle and answer an
+    // invalid one with an error.
+    let active = unsafe { GetForegroundWindow() };
+    Place {
+        in_front: in_front_of(window),
+        active: (!active.is_invalid()).then_some(active.0 as isize),
+        back_to_maximized: placement(handle(window)).is_some_and(|placement| {
+            placement.showCmd == SW_SHOWMINIMIZED.0.cast_unsigned()
+                && placement.flags.contains(WPF_RESTORETOMAXIMIZED)
+        }),
+    }
+}
+
+fn in_front_of(window: isize) -> Option<isize> {
     let mut next = handle(window);
     // Windows can change their order meanwhile, so it is not walked for ever.
     for _ in 0..10_000 {
-        // SAFETY: only takes a window handle and answers an invalid one with
-        // an error, like all calls in this file.
+        // SAFETY: see `place`.
         next = unsafe { GetWindow(next, GW_HWNDPREV) }.ok()?;
         if next.is_invalid() {
             return None;
         }
-        // SAFETY: as above.
+        // SAFETY: see `place`.
         let (visible, style) =
             unsafe { (IsWindowVisible(next), GetWindowLongPtrW(next, GWL_EXSTYLE)) };
         let topmost = style & (WS_EX_TOPMOST.0 as isize) != 0;
@@ -41,43 +66,70 @@ pub fn window_in_front(window: isize) -> Option<isize> {
     None
 }
 
+fn placement(window: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: see `place`; the structure says how large it is.
+    unsafe { GetWindowPlacement(window, &raw mut placement) }.ok()?;
+    Some(placement)
+}
+
 /// Shows the window, also from hidden or minimized, above all others.
 pub fn raise(window: isize) {
     let window = handle(window);
-    // SAFETY: as above.
+    // SAFETY: see `place`.
     unsafe {
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        // The first one would also take a maximized window back to its
+        // normal size.
+        let how = if IsIconic(window).as_bool() {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_SHOWNA
+        };
+        let _ = ShowWindow(window, how);
         let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, IN_PLACE);
     }
 }
 
 /// Takes [`raise`] back. If the user has clicked into the window, the
 /// program they came from gets the keyboard again.
-pub fn lower(window: isize, how: Leave) {
+pub fn lower(window: isize, how: Leave, place: Place) {
     let handle = handle(window);
-    // SAFETY: as above.
+    // SAFETY: see `place`.
     unsafe {
-        let active = GetForegroundWindow() == handle;
+        if let Some(active) = place.active
+            && active != window
+            && GetForegroundWindow() == handle
+        {
+            let _ = SetForegroundWindow(self::handle(active));
+        }
         let _ = SetWindowPos(handle, Some(HWND_NOTOPMOST), 0, 0, 0, 0, IN_PLACE);
         match how {
-            Leave::Shown(None) => {}
-            Leave::Shown(Some(front)) => {
-                let front = self::handle(front);
-                let _ = SetWindowPos(handle, Some(front), 0, 0, 0, 0, IN_PLACE);
-                if active {
-                    let _ = SetForegroundWindow(front);
+            Leave::Open => {
+                if let Some(front) = place.in_front {
+                    let front = Some(self::handle(front));
+                    let _ = SetWindowPos(handle, front, 0, 0, 0, 0, IN_PLACE);
                 }
             }
-            // The first one also makes the next window the active one.
-            Leave::Minimized if active => drop(ShowWindow(handle, SW_MINIMIZE)),
-            Leave::Minimized => drop(ShowWindow(handle, SW_SHOWMINNOACTIVE)),
+            Leave::Minimized => {
+                let _ = ShowWindow(handle, SW_SHOWMINNOACTIVE);
+                if place.back_to_maximized
+                    && let Some(mut placement) = placement(handle)
+                {
+                    placement.showCmd = SW_SHOWMINNOACTIVE.0.cast_unsigned();
+                    placement.flags |= WPF_RESTORETOMAXIMIZED;
+                    let _ = SetWindowPlacement(handle, &raw const placement);
+                }
+            }
             Leave::Hidden => hide(window),
         }
     }
 }
 
 pub fn hide(window: isize) {
-    // SAFETY: as above.
+    // SAFETY: see `place`.
     unsafe {
         let _ = ShowWindow(handle(window), SW_HIDE);
     }

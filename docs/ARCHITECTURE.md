@@ -883,7 +883,9 @@ them. When the monitors are not known, the user is asked. An overlay that large 
 when it becomes less transparent, comes in front or takes clicks again.
 
 **What is sensitive** is the source, not only the overlay: showing the same window or monitor in
-another overlay asks, too. A monitor that has such a window on it cannot be recognized.
+another overlay asks, too. While a sensitive overlay waits for its source, every window of the same
+app could be it. A sensitive overlay also asks before it gets clearer: larger, less transparent, in
+front, or further on the screen. That a monitor has such a window on it cannot be recognized.
 
 **The next start.** Layouts an agent saves, replaces or opens do not count as last used, so the app
 goes on opening the user's own at its start.

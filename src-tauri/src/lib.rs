@@ -398,6 +398,7 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
 
     let storage_handle = app.handle().clone();
     let events_handle = app.handle().clone();
+    let queue_handle = app.handle().clone();
     let agents = AgentService::new(
         host.clone(),
         layouts.clone(),
@@ -411,6 +412,11 @@ fn install_with<R: Runtime, B: CaptureBackend + 'static>(
                 }
             }),
             attention: services.attention,
+            hidden: Box::new(move |overlays| {
+                if let Some(queue) = queue_handle.try_state::<ActionQueue>() {
+                    queue.send(Job::Hidden(overlays.to_vec()));
+                }
+            }),
             consent_timeout: services.consent_timeout,
         },
     );

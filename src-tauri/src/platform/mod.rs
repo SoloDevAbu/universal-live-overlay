@@ -22,15 +22,16 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
-pub use imp::{create_backend, hide, layout_virtual_key, lower, pointer, raise, window_in_front};
+pub use imp::{Place, create_backend, hide, layout_virtual_key, lower, place, pointer, raise};
 
-/// How a window was before [`raise`], and where [`lower`] puts it.
+#[cfg(windows)]
+pub use imp::Leave;
+
+/// How [`lower`] leaves a window.
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WindowBefore {
-    Shown {
-        /// The window that was in front of it, where the system tells.
-        behind: Option<isize>,
-    },
+pub enum Leave {
+    Open,
     Minimized,
     Hidden,
 }
@@ -47,13 +48,13 @@ fn tauri_raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
 }
 
 #[cfg(not(windows))]
-fn tauri_lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: WindowBefore) {
+fn tauri_lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, how: Leave) {
     let _ = window.set_always_on_top(false);
     let _ = window.set_visible_on_all_workspaces(false);
-    match before {
-        WindowBefore::Shown { .. } => {}
-        WindowBefore::Minimized => drop(window.minimize()),
-        WindowBefore::Hidden => drop(window.hide()),
+    match how {
+        Leave::Open => {}
+        Leave::Minimized => drop(window.minimize()),
+        Leave::Hidden => drop(window.hide()),
     }
 }
 

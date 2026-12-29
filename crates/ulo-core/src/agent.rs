@@ -23,8 +23,8 @@ use ts_rs::TS;
 
 use crate::desktop::DesktopLayout;
 use crate::engine::{
-    CreateOverlay, NAME_MAX_CHARS, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
-    OverlaySource,
+    CaptureTarget, CreateOverlay, NAME_MAX_CHARS, OverlayConfig, OverlayId, OverlayInfo,
+    OverlayPatch, SensitiveText, SourceInfo, SourceList,
 };
 use crate::geometry::Rect;
 
@@ -96,11 +96,22 @@ pub struct Situation<'a> {
     pub placed_by_agents: &'a HashSet<OverlayId>,
     /// Where the monitors are. Empty when that is not known.
     pub desktop: &'a DesktopLayout,
+    /// What can be captured. Only needed while [`Situation::needs_sources`].
+    pub sources: &'a SourceList,
     pub privacy_mode: bool,
     /// How many layouts there are.
     pub layouts: usize,
     /// The user has let this agent read titles.
     pub may_read_titles: bool,
+}
+
+impl Situation<'_> {
+    /// Whether the rules have to look a source up: a private overlay waits
+    /// for its own.
+    pub fn needs_sources(overlays: &[OverlayInfo]) -> bool {
+        let mut overlays = overlays.iter();
+        overlays.any(|info| info.config.sensitive && info.lost_reason.is_some())
+    }
 }
 
 /// Why the user is asked. In the order in which the question names them.
@@ -328,7 +339,7 @@ fn for_new(
     if *exclude_from_capture == Some(false) {
         reasons.push(ConsentReason::VisibleInCaptures);
     }
-    if is_private(now, |source| source.target == *target) {
+    if is_private(*target, now) {
         reasons.push(ConsentReason::ShowPrivate);
     }
     // Nobody knows where it goes without a frame. The app always gives one.
@@ -400,13 +411,17 @@ fn for_change(
     );
     let private = config.sensitive;
     let shown = visible.unwrap_or(config.visible);
-    let comes_into_sight =
-        frame.is_some_and(|to| !is_in_sight(config.frame, now) && is_in_sight(to, now));
+    let more_opaque = opacity_percent.is_some_and(|percent| percent > config.opacity_percent);
+    let to_the_front = *always_on_top == Some(true) && !config.always_on_top;
+    // More of it can be seen, or it can be seen better.
+    let appears = shown
+        && (!config.visible
+            || more_opaque
+            || to_the_front
+            || frame.is_some_and(|to| shows_more(config.frame, to, now.desktop)));
     let shows = target.unwrap_or(config.source.target);
-    let appears = shown && (!config.visible || comes_into_sight);
     when(
-        private && appears
-            || (target.is_some() || appears) && is_private(now, |source| source.target == shows),
+        private && appears || (target.is_some() || appears) && is_private(shows, now),
         ConsentReason::ShowPrivate,
     );
     // Zoom and fit decide which part can be seen as much as the crop does,
@@ -430,9 +445,8 @@ fn for_change(
     );
     // Large and faint, behind everything or let through by the mouse, an
     // overlay was not in the way.
-    let more_in_the_way = opacity_percent.is_some_and(|percent| percent > config.opacity_percent)
-        || (*always_on_top == Some(true) && !config.always_on_top)
-        || (*click_through == Some(false) && config.click_through);
+    let more_in_the_way =
+        more_opaque || to_the_front || (*click_through == Some(false) && config.click_through);
     if frame.is_some() || *visible == Some(true) || more_in_the_way {
         let was = (config.visible && !more_in_the_way).then_some(config.frame);
         let others = placed_frames(now, Some(overlay.id));
@@ -462,11 +476,14 @@ fn for_layout(
     if !keep_open && user_overlays(now).any(|info| !now.made_by_agents.contains(&info.id)) {
         reasons.push(ConsentReason::ReplaceOpenOverlays);
     }
-    // Ids of windows and monitors mean nothing in a layout.
+    // Ids of windows and monitors mean nothing in a layout, and titles may
+    // have changed since either was opened.
     let shows_private = |config: &OverlayConfig| {
-        let (key, label) = (&config.source.stable_key, &config.source.label);
-        is_private(now, |source| {
-            source.stable_key == *key && source.label == *label
+        user_overlays(now).any(|info| {
+            let source = &info.config.source;
+            info.config.sensitive
+                && source.target.is_monitor() == config.source.target.is_monitor()
+                && same_app(&source.stable_key, &config.source.stable_key)
         })
     };
     if layout
@@ -505,7 +522,8 @@ fn for_bringing_back(now: &Situation<'_>) -> Vec<ConsentReason> {
     for info in user_overlays(now).filter(|info| info.config.visible) {
         let from = info.config.frame;
         let to = now.desktop.keep_reachable(from);
-        if to != from && info.config.sensitive {
+        let shows_private = info.config.sensitive || is_private(info.config.source.target, now);
+        if to != from && shows_private {
             reasons.push(ConsentReason::ShowPrivate);
         }
         if to != from || now.placed_by_agents.contains(&info.id) {
@@ -520,14 +538,46 @@ fn for_bringing_back(now: &Situation<'_>) -> Vec<ConsentReason> {
     reasons
 }
 
-/// Whether the user has marked an overlay of such a source as private.
-fn is_private(now: &Situation<'_>, is_it: impl Fn(&OverlaySource) -> bool) -> bool {
-    user_overlays(now).any(|info| info.config.sensitive && is_it(&info.config.source))
+/// Whether the user has marked an overlay of this source as private. One
+/// that waits for its source says no more than which app it belongs to, and
+/// then every source of that app could be the one.
+fn is_private(target: CaptureTarget, now: &Situation<'_>) -> bool {
+    let private = user_overlays(now).filter(|info| info.config.sensitive);
+    for info in private {
+        let source = &info.config.source;
+        if source.target == target {
+            return true;
+        }
+        if info.lost_reason.is_some() && source.target.is_monitor() == target.is_monitor() {
+            let key = match now.sources.find(target) {
+                Some(SourceInfo::Window(window)) => window.app_key,
+                Some(SourceInfo::Monitor(monitor)) => monitor.stable_key.into(),
+                None => return true,
+            };
+            if same_app(&key, &source.stable_key) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn is_in_sight(frame: Rect, now: &Situation<'_>) -> bool {
-    let mut displays = now.desktop.displays().iter();
-    displays.any(|display| frame.intersection(display.pixels).is_some())
+/// Nobody can tell when one of them is not known.
+fn same_app(one: &SensitiveText, other: &SensitiveText) -> bool {
+    one == other || one.reveal().is_empty() || other.reveal().is_empty()
+}
+
+/// Whether more of an overlay is on the monitors at `to` than at `from`: a
+/// larger part of it, or the same part larger.
+fn shows_more(from: Rect, to: Rect, desktop: &DesktopLayout) -> bool {
+    let seen = |frame: Rect| -> u128 {
+        let displays = desktop.displays().iter();
+        let areas = displays.map(|display| covered_area(&[frame], display.pixels));
+        areas.map(u128::from).sum()
+    };
+    let size = |frame: Rect| u128::from(frame.width) * u128::from(frame.height);
+    let (before, after) = (seen(from), seen(to));
+    after > before || after * size(from) > before * size(to)
 }
 
 /// Every overlay but the capture screen's preview.
@@ -819,7 +869,9 @@ pub const KEY_VARIABLE: &str = "ULO_AGENT_KEY";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{CaptureTarget, OverlaySource, OverlayState, OverlayStyle, SensitiveText};
+    use crate::engine::{
+        OverlaySource, OverlayState, OverlayStyle, SensitiveText, SessionEndReason,
+    };
     use crate::refresh::RefreshRate;
     use crate::view::ViewSpec;
 
@@ -875,6 +927,7 @@ mod tests {
         made: HashSet<OverlayId>,
         moved: HashSet<OverlayId>,
         desktop: DesktopLayout,
+        sources: SourceList,
         privacy_mode: bool,
         layouts: usize,
         may_read_titles: bool,
@@ -887,6 +940,7 @@ mod tests {
                 made: HashSet::from([AGENTS]),
                 moved: HashSet::new(),
                 desktop: DesktopLayout::from_pixels([(1, MONITOR, MONITOR, 100, true)]),
+                sources: SourceList::default(),
                 privacy_mode: false,
                 layouts: 0,
                 may_read_titles: false,
@@ -908,6 +962,7 @@ mod tests {
                     made_by_agents: &self.made,
                     placed_by_agents: &self.made.union(&self.moved).copied().collect(),
                     desktop: &self.desktop,
+                    sources: &self.sources,
                     privacy_mode: self.privacy_mode,
                     layouts: self.layouts,
                     may_read_titles: self.may_read_titles,
@@ -1367,6 +1422,83 @@ mod tests {
                 keep_open: true
             }),
             ask(ConsentReason::OpenPrivate)
+        );
+    }
+
+    #[test]
+    fn nothing_private_gets_clearer_without_consent() {
+        let tucked = Rect::new(995, 0, 300, 200);
+        for change in [
+            patch(|p| p.opacity_percent = Some(100)),
+            patch(|p| p.always_on_top = Some(true)),
+            patch(|p| p.frame = Some(Rect::new(100, 0, 300, 200))),
+            // As much as could be seen before, and all of it.
+            patch(|p| p.frame = Some(Rect::new(0, 0, 30, 20))),
+        ] {
+            let mut world = World::with(|info| {
+                info.config.frame = tucked;
+                info.config.opacity_percent = 10;
+                info.config.always_on_top = false;
+            });
+            assert_eq!(world.update(AGENTS, change.clone()), Verdict::Allow);
+            // Another one shows the same and is hidden.
+            world.overlays[1].config.source = world.overlays[0].config.source.clone();
+            world.overlays[0].config.sensitive = true;
+            world.overlays[0].config.visible = false;
+            assert_eq!(
+                world.update(AGENTS, change.clone()),
+                ask(ConsentReason::ShowPrivate)
+            );
+            world.overlays[0].config.visible = true;
+            assert_eq!(world.update(USERS, change), ask(ConsentReason::ShowPrivate));
+        }
+        // Less of it is fine.
+        let world = World::with(|info| info.config.sensitive = true);
+        assert_eq!(
+            world.update(USERS, patch(|p| p.frame = Some(tucked))),
+            Verdict::Allow
+        );
+        // Bringing back what shows the same as a private one.
+        let mut world = World::with(|info| info.config.source.target = CaptureTarget::window(9));
+        world.overlays[0].config.sensitive = true;
+        world.overlays[1].config.frame = Rect::new(9000, 0, 300, 200);
+        assert_eq!(
+            world.judge(&AgentAction::BringOnScreen),
+            ask(ConsentReason::ShowPrivate)
+        );
+    }
+
+    #[test]
+    fn a_private_overlay_that_waits_stands_for_its_whole_app() {
+        let mut world = World::new();
+        world.sources = crate::engine::fake::sample_sources();
+        assert!(!Situation::needs_sources(&world.overlays));
+        let private = &mut world.overlays[0];
+        private.config.sensitive = true;
+        private.lost_reason = Some(SessionEndReason::NotRestored);
+        private.config.source.target = CaptureTarget::window(0);
+        private.config.source.stable_key = "sample.editor".into();
+        assert!(Situation::needs_sources(&world.overlays));
+        for (window, verdict) in [
+            (101, Verdict::Allow),
+            (102, ask(ConsentReason::ShowPrivate)),
+            // Nobody knows.
+            (999, ask(ConsentReason::ShowPrivate)),
+        ] {
+            let target = CaptureTarget::window(window);
+            assert_eq!(
+                world.judge(&create(|request| request.target = target)),
+                verdict
+            );
+            assert_eq!(
+                world.update(AGENTS, patch(|p| p.target = Some(target))),
+                verdict
+            );
+        }
+        let monitor = CaptureTarget::monitor(1);
+        assert_eq!(
+            world.judge(&create(|request| request.target = monitor)),
+            Verdict::Allow
         );
     }
 
