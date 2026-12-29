@@ -885,8 +885,9 @@ when it becomes less transparent, comes in front or takes clicks again.
 **What is sensitive** is the source, not only the overlay: showing the same window or monitor in
 another overlay asks, too. While a sensitive overlay waits for its source, every window of the same
 app could be it. A sensitive overlay also asks before it gets clearer: larger, less transparent, in
-front, further on the screen or on another monitor. An overlay that is interactive asks before it
-changes place or look, because a click of the user could otherwise hit what they do not see. That a monitor has such a window on it cannot be recognized.
+front, further on the screen or on another monitor, and before it is closed, because the note goes
+with it. An overlay that is interactive or lets clicks through asks before it changes place or look:
+a click of the user could otherwise hit what they do not see. That a monitor has such a window on it cannot be recognized.
 
 **The next start.** Layouts an agent saves, replaces or opens do not count as last used, so the app
 goes on opening the user's own at its start.

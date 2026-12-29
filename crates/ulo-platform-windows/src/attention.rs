@@ -2,6 +2,10 @@
 //! one, so that the keyboard stays with the program the user is typing in.
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDPREV, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
     GetWindowPlacement, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible,
@@ -10,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
     WS_EX_TOPMOST,
 };
+use windows::core::GUID;
 
 /// What is left behind when the window goes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +32,8 @@ pub struct Place {
     in_front: Option<isize>,
     /// The window the user was working in.
     active: Option<isize>,
+    /// The virtual desktop it is on, if that is not the one in use.
+    desktop: Option<GUID>,
     /// It is minimized, and was maximized before that.
     back_to_maximized: bool,
 }
@@ -38,6 +45,7 @@ pub fn place(window: isize) -> Place {
     let active = unsafe { GetForegroundWindow() };
     Place {
         in_front: in_front_of(window),
+        desktop: other_desktop(handle(window)),
         active: (!active.is_invalid()).then_some(active.0 as isize),
         back_to_maximized: placement(handle(window)).is_some_and(|placement| {
             placement.showCmd == SW_SHOWMINIMIZED.0.cast_unsigned()
@@ -83,6 +91,11 @@ fn placement(window: HWND) -> Option<WINDOWPLACEMENT> {
 /// Shows the window, also from hidden or minimized, above all others.
 pub fn raise(window: isize) {
     let window = handle(window);
+    if other_desktop(window).is_some() {
+        // A window that was hidden is shown on the desktop in use.
+        // SAFETY: see `place`.
+        let _ = unsafe { ShowWindow(window, SW_HIDE) };
+    }
     // SAFETY: see `place`.
     unsafe {
         // The first one would also take a maximized window back to its
@@ -135,6 +148,44 @@ pub fn lower(window: isize, how: Leave, place: Place) {
             }
             Leave::Hidden => hide(window),
         }
+    }
+    if let Some(desktop) = place.desktop {
+        // Without it the window stays on the desktop in use.
+        let _ = with_desktops(|desktops| {
+            // SAFETY: the pointer is valid for the call, which only reads it.
+            unsafe { desktops.MoveWindowToDesktop(handle, &raw const desktop) }.ok()
+        });
+    }
+}
+
+/// The virtual desktop of a window that is not on the one in use.
+fn other_desktop(window: HWND) -> Option<GUID> {
+    with_desktops(|desktops| {
+        // SAFETY: see `place`.
+        unsafe {
+            let here = desktops.IsWindowOnCurrentVirtualDesktop(window).ok()?;
+            if here.as_bool() {
+                return None;
+            }
+            desktops.GetWindowDesktopId(window).ok()
+        }
+    })
+    // A hidden window is on none.
+    .filter(|desktop| *desktop != GUID::zeroed())
+}
+
+fn with_desktops<T>(work: impl FnOnce(&IVirtualDesktopManager) -> Option<T>) -> Option<T> {
+    // SAFETY: every successful start of COM on this thread is ended below,
+    // after the last use of what was created. Where the thread has started it
+    // in another way that one serves as well.
+    unsafe {
+        let started = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let desktops = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL);
+        let result = desktops.ok().and_then(|desktops| work(&desktops));
+        if started {
+            CoUninitialize();
+        }
+        result
     }
 }
 

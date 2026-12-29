@@ -49,6 +49,8 @@ export const REASON_TEXT: Record<ConsentReason, string> = {
   changeSource: "An overlay you opened shows something else.",
   rename: "An overlay you opened gets another name.",
   closeOverlay: "An overlay you opened is closed.",
+  closePrivate:
+    "An overlay marked as sensitive is closed. What it showed no longer counts as sensitive.",
   coverScreen: "Overlays cover more than half of a screen.",
   privacyModeOff: "Overlays marked as sensitive come back on your screen.",
   replaceOpenOverlays: "The overlays you have open are closed.",

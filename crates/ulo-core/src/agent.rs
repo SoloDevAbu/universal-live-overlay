@@ -140,6 +140,9 @@ pub enum ConsentReason {
     Rename,
     /// An overlay the user opened is closed.
     CloseOverlay,
+    /// A private overlay is closed, whoever opened it. With it goes the note
+    /// that what it shows is private.
+    ClosePrivate,
     /// More than half of a monitor is covered.
     CoverScreen,
     /// Private overlays come back on the screen.
@@ -220,7 +223,7 @@ fn is_plain(c: char) -> bool {
                 | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'))
+                | '\u{fe00}'..='\u{fe0f}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'))
 }
 
 /// The rules for agents.
@@ -245,11 +248,12 @@ fn reasons(action: &AgentAction, now: &Situation<'_>) -> Result<Vec<ConsentReaso
         AgentAction::Create(request) => for_new(request, now)?,
         AgentAction::Update { overlay, patch } => for_change(find(*overlay, now)?, patch, now)?,
         AgentAction::Close { overlay } => {
-            find(*overlay, now)?;
-            when(
-                !now.made_by_agents.contains(overlay),
-                ConsentReason::CloseOverlay,
-            )
+            let private = find(*overlay, now)?.config.sensitive;
+            let mut reasons = when(private, ConsentReason::ClosePrivate);
+            if !now.made_by_agents.contains(overlay) {
+                reasons.push(ConsentReason::CloseOverlay);
+            }
+            reasons
         }
         AgentAction::PrivacyMode { on } => {
             when(!on && now.privacy_mode, ConsentReason::PrivacyModeOff)
@@ -393,10 +397,6 @@ fn for_change(
         }
     };
     when(
-        *click_through == Some(true) && !config.click_through,
-        ConsentReason::ClickThrough,
-    );
-    when(
         *sensitive == Some(false) && config.sensitive,
         ConsentReason::NoLongerPrivate,
     );
@@ -429,17 +429,25 @@ fn for_change(
     when(private && shows_other_part, ConsentReason::ChangePrivate);
     // A yes was for the window the overlay showed then, where it was and as
     // it looked. Otherwise a click of the user could hit what they do not see.
-    let still_interactive = overlay.interactive && interactive.is_none() && target.is_none();
+    let still_interactive = overlay.interactive
+        && interactive.is_none()
+        && target.is_none_or(|target| target == config.source.target);
     let another_place = shows_other_part
         || frame.is_some_and(|to| to != config.frame)
-        || opacity_percent.is_some_and(|percent| percent != config.opacity_percent)
         || (shown && !config.visible)
         || to_the_front
         || (*click_through == Some(false) && config.click_through);
+    let fades = opacity_percent.is_some_and(|percent| percent != config.opacity_percent);
     when(
-        *interactive == Some(true) && (!overlay.interactive || another_place)
-            || still_interactive && another_place,
+        *interactive == Some(true) && (!overlay.interactive || another_place || fades)
+            || still_interactive && (another_place || fades),
         ConsentReason::Interactive,
+    );
+    // The same goes for what lies under one that lets clicks through.
+    when(
+        click_through.unwrap_or(config.click_through)
+            && (!config.click_through || another_place || more_opaque),
+        ConsentReason::ClickThrough,
     );
     let shows = target.unwrap_or(config.source.target);
     when(
@@ -491,6 +499,9 @@ fn for_layout(
     let mut reasons = Vec::new();
     if !keep_open && user_overlays(now).any(|info| !now.made_by_agents.contains(&info.id)) {
         reasons.push(ConsentReason::ReplaceOpenOverlays);
+    }
+    if !keep_open && user_overlays(now).any(|info| info.config.sensitive) {
+        reasons.push(ConsentReason::ClosePrivate);
     }
     // Ids of windows and monitors mean nothing in a layout, and titles may
     // have changed since either was opened.
@@ -544,6 +555,9 @@ fn for_bringing_back(now: &Situation<'_>) -> Vec<ConsentReason> {
         }
         if to != from && info.interactive {
             reasons.push(ConsentReason::Interactive);
+        }
+        if to != from && info.config.click_through {
+            reasons.push(ConsentReason::ClickThrough);
         }
         if to != from || now.placed_by_agents.contains(&info.id) {
             before.push(from);
@@ -1375,9 +1389,22 @@ mod tests {
                 ask(ConsentReason::Interactive)
             );
             // Not when it ends with the change.
-            let mut ended = change;
+            let mut ended = change.clone();
             ended.interactive = Some(false);
             assert_eq!(world.update(USERS, ended), Verdict::Allow);
+            // Naming the window it shows does not end it.
+            let mut same = change.clone();
+            same.target = Some(world.overlays[1].config.source.target);
+            assert_eq!(world.update(AGENTS, same), ask(ConsentReason::Interactive));
+            // Clicks that go through it hit something else, too.
+            let through = World::with(|info| info.config.click_through = true);
+            let expected = if change.opacity_percent.is_some() {
+                // The fainter it is, the better they see that.
+                Verdict::Allow
+            } else {
+                ask(ConsentReason::ClickThrough)
+            };
+            assert_eq!(through.update(AGENTS, change), expected);
         }
         assert_eq!(
             world.update(USERS, patch(|p| p.show_cursor = Some(false))),
@@ -1389,6 +1416,23 @@ mod tests {
             world.judge(&AgentAction::BringOnScreen),
             ask(ConsentReason::Interactive)
         );
+    }
+
+    #[test]
+    fn closing_does_not_wipe_out_that_something_is_private() {
+        let mut world = World::new();
+        let close = |overlay| AgentAction::Close { overlay };
+        assert_eq!(world.judge(&close(AGENTS)), Verdict::Allow);
+        world.overlays.remove(0);
+        let replace = AgentAction::OpenLayout {
+            overlays: Vec::new(),
+            keep_open: false,
+        };
+        assert_eq!(world.judge(&replace), Verdict::Allow);
+        world.overlays[0].config.sensitive = true;
+        for action in [close(AGENTS), replace] {
+            assert_eq!(world.judge(&action), ask(ConsentReason::ClosePrivate));
+        }
     }
 
     #[test]
@@ -1633,10 +1677,10 @@ mod tests {
             patch(|p| p.always_on_top = Some(true)),
         ] {
             for id in [USERS, AGENTS] {
-                assert_eq!(
+                assert!(matches!(
                     world.update(id, change.clone()),
-                    ask(ConsentReason::CoverScreen)
-                );
+                    Verdict::Ask(reasons) if reasons.contains(&ConsentReason::CoverScreen)
+                ));
             }
             // A small one may.
             assert_eq!(World::new().update(USERS, change), Verdict::Allow);
@@ -1764,7 +1808,13 @@ mod tests {
         assert!(is_plain_text(good));
         assert_eq!(plain_name(good), good);
         assert_eq!(plain_name("a\n\u{202e}b\u{3000}c"), "a b c");
-        for blank in ["Notes\u{3000}Shows", "\u{2800}", "a\u{a0}b", "a\u{2003}b"] {
+        for blank in [
+            "Notes\u{3000}Shows",
+            "\u{2800}",
+            "Work\u{fe0f}",
+            "a\u{a0}b",
+            "a\u{2003}b",
+        ] {
             assert!(!is_plain_text(blank), "{blank:?}");
         }
         assert_eq!(plain_name(&too_long).len(), NAME_MAX_CHARS);

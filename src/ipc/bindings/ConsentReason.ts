@@ -3,4 +3,4 @@
 /**
  * Why the user is asked. In the order in which the question names them.
  */
-export type ConsentReason = "clickThrough" | "interactive" | "noLongerPrivate" | "visibleInCaptures" | "showPrivate" | "changePrivate" | "changeSource" | "rename" | "closeOverlay" | "coverScreen" | "privacyModeOff" | "replaceOpenOverlays" | "openPrivate" | "replaceLayout" | "deleteLayout" | "readTitles";
+export type ConsentReason = "clickThrough" | "interactive" | "noLongerPrivate" | "visibleInCaptures" | "showPrivate" | "changePrivate" | "changeSource" | "rename" | "closeOverlay" | "closePrivate" | "coverScreen" | "privacyModeOff" | "replaceOpenOverlays" | "openPrivate" | "replaceLayout" | "deleteLayout" | "readTitles";
