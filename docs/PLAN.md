@@ -301,7 +301,7 @@ rules, whatever an agent tries:
 | Without asking | Only with the user's yes | Never |
 |---|---|---|
 | Look at the overlays, layouts and apps | Click-through and interactive mode | See a picture of the screen |
-| Create overlays, change place, size and look | Close or re-point overlays the user opened | Click or type |
+| Create overlays, change place, size and look | Close, rename or re-point overlays the user opened | Click or type |
 | Hide overlays, close those an agent created | Anything that reveals a sensitive overlay | Settings, shortcuts, license, updates |
 | Switch privacy mode on | Cover more than half of a screen | Undo emergency recovery |
 | Save new layouts, open saved ones | Replace or delete a layout | Answer the question to the user |

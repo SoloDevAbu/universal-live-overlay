@@ -879,7 +879,14 @@ does not happen.
 **Covering the screen.** `judge` knows the monitors and counts overlays where they end up: a place out
 of sight counts where the overlay comes back to, and a new overlay without a place gets one before
 the request is judged. Overlays the user put somewhere count only once an agent has moved or shown
-them. When the monitors are not known, the user is asked.
+them. When the monitors are not known, the user is asked. An overlay that large is also asked about
+when it becomes less transparent, comes in front or takes clicks again.
+
+**What is sensitive** is the source, not only the overlay: showing the same window or monitor in
+another overlay asks, too. A monitor that has such a window on it cannot be recognized.
+
+**The next start.** Layouts an agent saves, replaces or opens do not count as last used, so the app
+goes on opening the user's own at its start.
 
 **The question** is a dialog in the app's window, over whatever the window shows. The window comes
 to the front of everything without taking the keyboard, and goes back after the answer. On Windows

@@ -1,8 +1,10 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import type { ConsentRequest } from "@/ipc/bindings/ConsentRequest";
 import type { CommandError, ShortcutInfo } from "@/ipc/commands";
+import { useAgentsStore } from "@/stores/agents";
 import { useOverlaysStore } from "@/stores/overlays";
 import { defaultBindings, overlayActionId, useShortcutsStore } from "@/stores/shortcuts";
 import { APP_INFO, makeOverlayInfo, mockBackend, renderApp } from "@/test/render";
@@ -184,9 +186,31 @@ describe("Keyboard shortcuts", () => {
     fireEvent.focus(window);
     await waitFor(() => expect(recording()).toHaveLength(3));
 
+    // Nor may the editor hold it back under the question of an agent.
+    const asked = (question: ConsentRequest | null) =>
+      act(() =>
+        useAgentsStore.setState({
+          status: { access: "on", paused: false, agents: [], question, activity: [] },
+        }),
+      );
+    asked({
+      id: 1,
+      agent: "Helper",
+      deed: "closeOverlay",
+      subject: null,
+      appName: null,
+      reasons: ["closeOverlay"],
+      timeoutSeconds: 50,
+    });
+    await waitFor(() => expect(recording().at(-1)).toEqual({ active: false }));
+    asked(null);
+    await waitFor(() => expect(recording().at(-1)).toEqual({ active: true }));
+
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() =>
       expect(recording()).toEqual([
+        { active: true },
+        { active: false },
         { active: true },
         { active: false },
         { active: true },

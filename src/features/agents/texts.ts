@@ -44,14 +44,15 @@ export const REASON_TEXT: Record<ConsentReason, string> = {
   noLongerPrivate:
     "The overlay is no longer marked as sensitive, so privacy mode does not hide it.",
   visibleInCaptures: "The overlay can be seen in recordings and shared screens.",
-  showPrivate: "An overlay marked as sensitive appears on your screen.",
+  showPrivate: "Something you marked as sensitive appears on your screen.",
   changePrivate: "An overlay marked as sensitive shows something else.",
   changeSource: "An overlay you opened shows something else.",
+  rename: "An overlay you opened gets another name.",
   closeOverlay: "An overlay you opened is closed.",
   coverScreen: "Overlays cover more than half of a screen.",
   privacyModeOff: "Overlays marked as sensitive come back on your screen.",
   replaceOpenOverlays: "The overlays you have open are closed.",
-  openPrivate: "The layout has overlays marked as sensitive, and they appear on your screen.",
+  openPrivate: "The layout shows something you marked as sensitive.",
   replaceLayout: "What is saved in this layout now is lost.",
   deleteLayout: "The layout is deleted for good.",
   readTitles:
@@ -83,7 +84,7 @@ export const WITHOUT_ASKING = [
 
 export const ONLY_WITH_YOUR_OK = [
   "Let clicks pass through an overlay, or make it interactive",
-  "Close or replace overlays you opened",
+  "Close, replace or rename overlays you opened",
   "Show anything you marked as sensitive, or turn off privacy mode",
   "Cover more than half of a screen",
   "Replace or delete a layout",

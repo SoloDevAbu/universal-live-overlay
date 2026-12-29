@@ -22,12 +22,15 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
-pub use imp::{create_backend, hide, layout_virtual_key, lower, pointer, raise};
+pub use imp::{create_backend, hide, layout_virtual_key, lower, pointer, raise, window_in_front};
 
-/// How a window was before [`raise`].
+/// How a window was before [`raise`], and where [`lower`] puts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowBefore {
-    Shown,
+    Shown {
+        /// The window that was in front of it, where the system tells.
+        behind: Option<isize>,
+    },
     Minimized,
     Hidden,
 }
@@ -37,6 +40,8 @@ pub enum WindowBefore {
 fn tauri_raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     // Each step is tried even when one before it failed.
     let _ = window.unminimize();
+    // The user can be on another desktop than the one it was left on.
+    let _ = window.set_visible_on_all_workspaces(true);
     let _ = window.show();
     let _ = window.set_always_on_top(true);
 }
@@ -44,8 +49,9 @@ fn tauri_raise<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
 #[cfg(not(windows))]
 fn tauri_lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: WindowBefore) {
     let _ = window.set_always_on_top(false);
+    let _ = window.set_visible_on_all_workspaces(false);
     match before {
-        WindowBefore::Shown => {}
+        WindowBefore::Shown { .. } => {}
         WindowBefore::Minimized => drop(window.minimize()),
         WindowBefore::Hidden => drop(window.hide()),
     }

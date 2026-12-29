@@ -25,7 +25,7 @@ use ulo_storage::{Fact, Storage, StorageError};
 
 use crate::actions::{ActionQueue, Job};
 use crate::agents::AgentService;
-use crate::layouts::LayoutService;
+use crate::layouts::{By, LayoutService};
 use crate::licensing::{Licensing, needs_pro};
 use crate::overlays::OverlayService;
 use crate::shortcuts::ShortcutService;
@@ -479,7 +479,7 @@ pub fn layout_save(
 ) -> CommandResult<LayoutInfo> {
     guarded(|| {
         licensing.require(Feature::SavedLayouts)?;
-        layouts.save(&name, &overlays)
+        layouts.save(&name, &overlays, By::User)
     })
 }
 
@@ -493,7 +493,7 @@ pub fn layout_update(
 ) -> CommandResult<LayoutInfo> {
     guarded(|| {
         licensing.require(Feature::SavedLayouts)?;
-        layouts.update(id, &overlays)
+        layouts.update(id, &overlays, By::User)
     })
 }
 

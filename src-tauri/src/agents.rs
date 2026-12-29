@@ -38,7 +38,7 @@ use ulo_core::ipc::{CommandError, ErrorCode};
 use ulo_core::plan::Feature;
 use ulo_storage::{Storage, StorageError, StoredAgent};
 
-use crate::layouts::LayoutService;
+use crate::layouts::{By, LayoutService};
 use crate::licensing::Licensing;
 use crate::overlays::OverlayService;
 use crate::shortcuts::WithStorage;
@@ -700,7 +700,10 @@ impl AgentService {
                 },
                 || self.about_layout(layout),
                 |_| {
-                    let (result, opened) = self.layouts.open(layout, keep_open).map_err(text)?;
+                    let (result, opened) = self
+                        .layouts
+                        .open(layout, keep_open, By::Agent)
+                        .map_err(text)?;
                     let mut state = lock(&self.state);
                     // Their names are the user's, not the agent's.
                     state.made.extend(opened.iter().map(|id| (*id, None)));
@@ -722,7 +725,10 @@ impl AgentService {
                 },
                 || About::new(Some(name.clone()), None),
                 |_| {
-                    let layout = self.layouts.save(&name, &overlays).map_err(text)?;
+                    let layout = self
+                        .layouts
+                        .save(&name, &overlays, By::Agent)
+                        .map_err(text)?;
                     Ok(json!({ "layout_id": layout.id }))
                 },
             ),
@@ -734,7 +740,10 @@ impl AgentService {
                 },
                 || self.about_layout(layout),
                 |_| {
-                    let layout = self.layouts.update(layout, &overlays).map_err(text)?;
+                    let layout = self
+                        .layouts
+                        .update(layout, &overlays, By::Agent)
+                        .map_err(text)?;
                     Ok(json!({ "layout_id": layout.id }))
                 },
             ),

@@ -435,6 +435,30 @@ fn overlays_do_not_cover_the_screen_without_consent() {
 }
 
 #[test]
+fn an_agent_does_not_choose_the_layout_of_the_next_start() {
+    let app = TestApp::start_with_agents("agents-last-layout");
+    let users = app.ok("overlay_create", create_window(102))["id"].clone();
+    app.ok(
+        "layout_save",
+        json!({ "name": "Mine", "overlays": [users] }),
+    );
+    let mut agent = Agent::add(&app, "Helper");
+    let own = agent.overlay();
+    let layout = json!({ "name": "Test", "overlay_ids": [own] });
+    let saved = agent.done("save_layout", layout);
+    let request = json!({ "layout_id": saved["layout_id"], "keep_open": true });
+    agent.done("open_layout", request);
+    let layouts = app.ok("layouts_list", json!({}));
+    let used = |name: &str| {
+        let mut layouts = layouts.as_array().expect("list").iter();
+        let layout = layouts.find(|layout| layout["name"] == name);
+        layout.expect("layout")["lastUsedAt"].clone()
+    };
+    assert!(used("Mine").is_number(), "{layouts}");
+    assert_eq!(used("Test"), Value::Null);
+}
+
+#[test]
 fn a_source_that_is_gone_is_not_asked_about() {
     let app = TestApp::start_with_agents("agents-gone-source");
     let mut agent = Agent::add(&app, "Helper");

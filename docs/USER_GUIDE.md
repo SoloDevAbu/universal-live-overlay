@@ -53,8 +53,8 @@ in the bottom right corner, half transparent".
 3. Start the agent again and ask it.
 
 The agent can create overlays, move them and change their look at once. The app asks **you** first
-when it wants to let clicks through an overlay, close or replace overlays you opened, show something
-you marked as sensitive, cover most of a screen, replace or delete a layout, or read the titles of
+when it wants to let clicks through an overlay, close, rename or replace overlays you opened, show
+something you marked as sensitive, cover most of a screen, replace or delete a layout, or read the titles of
 your windows. If you do not answer within 50 seconds, it does not happen. An agent never gets a
 picture of your screen from the app, and cannot change your settings, shortcuts or license.
 

@@ -1,6 +1,7 @@
 import { type KeyboardEvent, useEffect, useState } from "react";
 import { Button, Dialog, ShortcutKeys } from "@/components/ui";
 import { type Shortcut, shortcutFromEvent } from "@/lib/shortcut";
+import { useAgentsStore } from "@/stores/agents";
 import {
   EMERGENCY_ACTION_ID,
   findConflict,
@@ -45,14 +46,16 @@ export function ShortcutRecorderDialog({
 
   // Keys that are already a shortcut of the app do not reach this window;
   // the native side passes them on while the dialog is open.
-  useEffect(
-    () =>
-      recordShortcuts((shortcut) => {
-        setRecorded(shortcut);
-        setFailure(undefined);
-      }),
-    [],
-  );
+  // While an agent's question covers it they do their work again, the
+  // emergency shortcut above all.
+  const covered = useAgentsStore((store) => Boolean(store.status?.question));
+  useEffect(() => {
+    if (covered) return;
+    return recordShortcuts((shortcut) => {
+      setRecorded(shortcut);
+      setFailure(undefined);
+    });
+  }, [covered]);
 
   const conflictId = recorded ? findConflict(bindings, recorded, action.id) : undefined;
   const conflictLabel = actions.find((candidate) => candidate.id === conflictId)?.label;

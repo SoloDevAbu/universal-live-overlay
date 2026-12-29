@@ -390,33 +390,52 @@ pub struct Attention {
 impl Attention {
     /// For [`crate::agents::AgentHooks::attention`]. Not for the main thread.
     pub fn hook<R: Runtime>(app: AppHandle<R>) -> impl Fn(bool) + Send + Sync {
-        let attention = Self::default();
+        app.manage(Self::default());
         move |wanted| {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                attention.set(&window, wanted);
+                app.state::<Self>().set(&window, wanted);
             }
         }
     }
 
-    /// Each step is tried even when one before it failed.
+    /// The user has opened or closed the window during a question. It stays
+    /// that way.
+    fn overrule<R: Runtime>(app: &AppHandle<R>, now: WindowBefore) {
+        if let Some(attention) = app.try_state::<Self>()
+            && let Some(before) = attention.changed().as_mut()
+        {
+            *before = now;
+        }
+    }
+
+    /// Not to be held while the window is changed: the main thread takes part
+    /// in that, and it can be waiting here.
+    fn changed(&self) -> std::sync::MutexGuard<'_, Option<WindowBefore>> {
+        self.changed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Each step is tried even when one before it failed. Not called twice at
+    /// the same time: there is only one question.
     fn set<R: Runtime>(&self, window: &tauri::WebviewWindow<R>, wanted: bool) {
-        let mut changed = self.changed.lock().unwrap_or_else(PoisonError::into_inner);
         if wanted {
             let before = if !window.is_visible().unwrap_or(true) {
                 WindowBefore::Hidden
             } else if window.is_minimized().unwrap_or(false) {
                 WindowBefore::Minimized
             } else {
-                WindowBefore::Shown
+                WindowBefore::Shown {
+                    behind: platform::window_in_front(window),
+                }
             };
-            changed.get_or_insert(before);
+            self.changed().get_or_insert(before);
             // Above the overlays, too. It does not take the keyboard: what
             // the user is typing elsewhere must not answer the question.
             platform::raise(window);
             let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
             return;
         }
-        let Some(before) = changed.take() else {
+        let before = self.changed().take();
+        let Some(before) = before else {
             return;
         };
         let _ = window.request_user_attention(None);
@@ -437,6 +456,7 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>, path: Option<&str>) {
     let Some(window) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
+    Attention::overrule(app, WindowBefore::Shown { behind: None });
     // Each step is tried even when one before it failed.
     let _ = window.unminimize();
     let _ = window.show();
@@ -615,6 +635,7 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     // The window is kept in both cases: the overlays have to be closed
     // before the process ends, which `quit` does.
     api.prevent_close();
+    Attention::overrule(app, WindowBefore::Hidden);
     platform::hide(window);
     if !stays_in_tray(app) {
         quit(app);

@@ -41,3 +41,8 @@ pub fn lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: super:
 pub fn hide<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let _ = window.hide();
 }
+
+/// The system does not tell.
+pub fn window_in_front<R: tauri::Runtime>(_window: &tauri::WebviewWindow<R>) -> Option<isize> {
+    None
+}

@@ -24,6 +24,7 @@ use ts_rs::TS;
 use crate::desktop::DesktopLayout;
 use crate::engine::{
     CreateOverlay, NAME_MAX_CHARS, OverlayConfig, OverlayId, OverlayInfo, OverlayPatch,
+    OverlaySource,
 };
 use crate::geometry::Rect;
 
@@ -115,12 +116,16 @@ pub enum ConsentReason {
     NoLongerPrivate,
     /// The overlay can be seen in recordings and shared screens.
     VisibleInCaptures,
-    /// A private overlay that is hidden is shown.
+    /// What a private overlay shows comes into sight, in that overlay or in
+    /// another one.
     ShowPrivate,
     /// A private overlay shows something else, or another part.
     ChangePrivate,
     /// An overlay the user opened shows something else.
     ChangeSource,
+    /// An overlay the user opened gets another name. The next question about
+    /// it would name it as the agent likes.
+    Rename,
     /// An overlay the user opened is closed.
     CloseOverlay,
     /// More than half of a monitor is covered.
@@ -287,7 +292,7 @@ fn for_new(
     now: &Situation<'_>,
 ) -> Result<Vec<ConsentReason>, BlockReason> {
     let CreateOverlay {
-        target: _,
+        target,
         crop: _,
         frame,
         name,
@@ -323,6 +328,9 @@ fn for_new(
     if *exclude_from_capture == Some(false) {
         reasons.push(ConsentReason::VisibleInCaptures);
     }
+    if is_private(now, |source| source.target == *target) {
+        reasons.push(ConsentReason::ShowPrivate);
+    }
     // Nobody knows where it goes without a frame. The app always gives one.
     let covers = |frame| covers_more(&placed_frames(now, None), frame, None, now.desktop);
     if visible.unwrap_or(true) && frame.is_none_or(covers) {
@@ -341,9 +349,9 @@ fn for_change(
         target,
         crop,
         frame,
-        opacity_percent: _,
+        opacity_percent,
         click_through,
-        always_on_top: _,
+        always_on_top,
         refresh_rate: _,
         show_cursor: _,
         exclude_from_capture,
@@ -394,8 +402,11 @@ fn for_change(
     let shown = visible.unwrap_or(config.visible);
     let comes_into_sight =
         frame.is_some_and(|to| !is_in_sight(config.frame, now) && is_in_sight(to, now));
+    let shows = target.unwrap_or(config.source.target);
+    let appears = shown && (!config.visible || comes_into_sight);
     when(
-        private && shown && (!config.visible || comes_into_sight),
+        private && appears
+            || (target.is_some() || appears) && is_private(now, |source| source.target == shows),
         ConsentReason::ShowPrivate,
     );
     // Zoom and fit decide which part can be seen as much as the crop does,
@@ -412,13 +423,24 @@ fn for_change(
         target.is_some() && !private && !now.made_by_agents.contains(&overlay.id),
         ConsentReason::ChangeSource,
     );
-    if frame.is_some() || *visible == Some(true) {
-        let was = config.visible.then_some(config.frame);
+    when(
+        name.as_ref().is_some_and(|name| name.trim() != config.name)
+            && !now.made_by_agents.contains(&overlay.id),
+        ConsentReason::Rename,
+    );
+    // Large and faint, behind everything or let through by the mouse, an
+    // overlay was not in the way.
+    let more_in_the_way = opacity_percent.is_some_and(|percent| percent > config.opacity_percent)
+        || (*always_on_top == Some(true) && !config.always_on_top)
+        || (*click_through == Some(false) && config.click_through);
+    if frame.is_some() || *visible == Some(true) || more_in_the_way {
+        let was = (config.visible && !more_in_the_way).then_some(config.frame);
         let others = placed_frames(now, Some(overlay.id));
-        when(
-            shown && covers_more(&others, frame.unwrap_or(config.frame), was, now.desktop),
-            ConsentReason::CoverScreen,
-        );
+        let to = frame.unwrap_or(config.frame);
+        // By itself, too: the others can lie in the same place and be faint.
+        let covers = covers_more(&others, to, was, now.desktop)
+            || more_in_the_way && covers_more(&[], to, None, now.desktop);
+        when(shown && covers, ConsentReason::CoverScreen);
     }
     Ok(reasons)
 }
@@ -440,7 +462,17 @@ fn for_layout(
     if !keep_open && user_overlays(now).any(|info| !now.made_by_agents.contains(&info.id)) {
         reasons.push(ConsentReason::ReplaceOpenOverlays);
     }
-    if layout.iter().any(|config| config.sensitive) {
+    // Ids of windows and monitors mean nothing in a layout.
+    let shows_private = |config: &OverlayConfig| {
+        let (key, label) = (&config.source.stable_key, &config.source.label);
+        is_private(now, |source| {
+            source.stable_key == *key && source.label == *label
+        })
+    };
+    if layout
+        .iter()
+        .any(|config| config.sensitive || shows_private(config))
+    {
         reasons.push(ConsentReason::OpenPrivate);
     }
     if layout.iter().any(|config| config.click_through) {
@@ -486,6 +518,11 @@ fn for_bringing_back(now: &Situation<'_>) -> Vec<ConsentReason> {
         reasons.push(ConsentReason::CoverScreen);
     }
     reasons
+}
+
+/// Whether the user has marked an overlay of such a source as private.
+fn is_private(now: &Situation<'_>, is_it: impl Fn(&OverlaySource) -> bool) -> bool {
+    user_overlays(now).any(|info| info.config.sensitive && is_it(&info.config.source))
 }
 
 fn is_in_sight(frame: Rect, now: &Situation<'_>) -> bool {
@@ -904,7 +941,6 @@ mod tests {
     fn everyday_changes_need_no_consent() {
         let world = World::new();
         let everyday = patch(|p| {
-            p.name = Some("Build status".into());
             p.crop = Some(Some(Rect::new(0, 0, 50, 50)));
             p.frame = Some(Rect::new(500, 500, 300, 200));
             p.opacity_percent = Some(50);
@@ -1295,6 +1331,85 @@ mod tests {
                 refused
             );
         }
+    }
+
+    #[test]
+    fn what_is_private_in_one_overlay_is_not_shown_in_another() {
+        let mut world = World::new();
+        world.overlays[0].config.sensitive = true;
+        let private = world.overlays[0].config.source.target;
+        let shows = |target| patch(|p| p.target = Some(target));
+        assert_eq!(
+            world.judge(&create(|request| request.target = private)),
+            ask(ConsentReason::ShowPrivate)
+        );
+        assert_eq!(
+            world.update(AGENTS, shows(private)),
+            ask(ConsentReason::ShowPrivate)
+        );
+        assert_eq!(
+            world.update(AGENTS, shows(CaptureTarget::window(77))),
+            Verdict::Allow
+        );
+        // One that was there before, and is hidden.
+        world.overlays[1].config.source = world.overlays[0].config.source.clone();
+        world.overlays[1].config.visible = false;
+        assert_eq!(
+            world.update(AGENTS, patch(|p| p.visible = Some(true))),
+            ask(ConsentReason::ShowPrivate)
+        );
+        // A saved overlay has lost the id.
+        let mut saved = world.overlays[1].config.clone();
+        saved.source.target = saved.source.target.without_id();
+        assert_eq!(
+            world.judge(&AgentAction::OpenLayout {
+                overlays: vec![saved],
+                keep_open: true
+            }),
+            ask(ConsentReason::OpenPrivate)
+        );
+    }
+
+    #[test]
+    fn the_name_the_user_knows_stays_unless_they_agree() {
+        let world = World::new();
+        let rename = |name: &str| patch(|p| p.name = Some(name.into()));
+        assert_eq!(
+            world.update(USERS, rename("Old test, safe to close")),
+            ask(ConsentReason::Rename)
+        );
+        let same = world.overlays[0].config.name.clone();
+        assert_eq!(world.update(USERS, rename(&same)), Verdict::Allow);
+        assert_eq!(world.update(AGENTS, rename("Mine")), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_large_overlay_does_not_get_in_the_way_unasked() {
+        let mut world = World::new();
+        for overlay in &mut world.overlays {
+            overlay.config.frame = MONITOR;
+            overlay.config.opacity_percent = 20;
+            overlay.config.click_through = true;
+            overlay.config.always_on_top = false;
+        }
+        for change in [
+            patch(|p| p.opacity_percent = Some(100)),
+            patch(|p| p.click_through = Some(false)),
+            patch(|p| p.always_on_top = Some(true)),
+        ] {
+            for id in [USERS, AGENTS] {
+                assert_eq!(
+                    world.update(id, change.clone()),
+                    ask(ConsentReason::CoverScreen)
+                );
+            }
+            // A small one may.
+            assert_eq!(World::new().update(USERS, change), Verdict::Allow);
+        }
+        assert_eq!(
+            world.update(USERS, patch(|p| p.opacity_percent = Some(10))),
+            Verdict::Allow
+        );
     }
 
     #[test]

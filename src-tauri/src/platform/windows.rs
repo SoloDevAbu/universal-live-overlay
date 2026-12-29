@@ -41,15 +41,17 @@ pub fn lower<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>, before: Window
         return;
     };
     let how = match before {
-        WindowBefore::Shown => Leave::Shown,
+        WindowBefore::Shown { behind } => Leave::Shown(behind),
         WindowBefore::Minimized => Leave::Minimized,
         WindowBefore::Hidden => Leave::Hidden,
     };
     attention::lower(handle.0 as isize, how);
-    if before == WindowBefore::Hidden {
-        // For Tauri's own books, in case it was opened meanwhile.
-        let _ = window.hide();
-    }
+}
+
+/// The window the user has in front of this one.
+pub fn window_in_front<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Option<isize> {
+    let handle = window.hwnd().ok()?;
+    ulo_platform_windows::attention::window_in_front(handle.0 as isize)
 }
 
 /// Hides the window even if it was shown by [`raise`], which Tauri does not
