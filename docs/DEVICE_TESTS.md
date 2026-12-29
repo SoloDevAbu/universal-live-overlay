@@ -49,7 +49,7 @@ image, the first start, quitting and replacing the app (macOS); the helper for A
   others do not see it. From macOS 15 on they do, unless privacy mode is on.
 - An AI agent asks for something while another app is in front, while the app is closed to the tray,
   while its window is open behind another one, on another desktop (Mac: Space), and while a
-  full-screen program runs. The question can be seen, what you type goes on to the
+  full-screen program runs (not on a Mac, where macOS hides it then). The question can be seen, what you type goes on to the
   program you were in, and afterwards the window is back where it was. Emergency recovery during
   the question: it goes away and the agent can do nothing more.
 - An update from one version to the next inside the app, with overlays open.

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,8 +54,8 @@ const OFF: &str = "The user has switched AI agents off, removed this one, or no 
     license.";
 const SAID_NO: &str = "The user did not allow this. Do not try again or look for another way: \
     tell them what you wanted to do.";
-const NO_ANSWER: &str = "The user did not answer in time, so nothing was done. They may be away. \
-    Tell them what you wanted to do.";
+const NO_ANSWER: &str = "The user did not answer in time, so nothing was done. They may be away, \
+    or on a Mac in a full-screen app, which hides the question. Tell them what you wanted to do.";
 const CHANGED: &str = "Something changed while the user was asked, so nothing was done. Look at \
     the overlays again.";
 const ASKING: &str = "The user is being asked about something else that an agent wants to do. \
@@ -116,6 +116,9 @@ pub struct AgentService {
     /// The user's switch.
     wanted: AtomicBool,
     paused: AtomicBool,
+    /// How often emergency recovery was used, whether agents could come in
+    /// or not.
+    emergencies: AtomicU64,
     /// Present while agents can come in. Locked while that changes.
     server: Mutex<Option<Server>>,
     state: Mutex<State>,
@@ -268,6 +271,7 @@ impl AgentService {
             started: Instant::now(),
             wanted: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            emergencies: AtomicU64::new(0),
             server: Mutex::new(None),
             state: Mutex::new(State {
                 access: AgentAccess::Off,
@@ -351,6 +355,8 @@ impl AgentService {
     /// Waits for nothing that can take long, such as the database: the
     /// overlays are not hidden yet.
     pub fn pause(self: &Arc<Self>) {
+        // First: a change can still be under way after they were switched off.
+        self.emergencies.fetch_add(1, Ordering::SeqCst);
         // Not while nobody can come in: there would be nothing to resume.
         if lock(&self.state).access != AgentAccess::On {
             return;
@@ -872,11 +878,13 @@ impl AgentService {
                 outcome = AgentOutcome::Allowed;
             }
         }
+        let emergencies = self.emergencies.load(Ordering::SeqCst);
         // The last moment to stop it.
         self.check(caller)?;
         let result = catch_unwind(AssertUnwindSafe(|| act(&wanted)))
             .unwrap_or_else(|_| Err("Something went wrong in the app.".into()));
-        if self.paused.load(Ordering::SeqCst) {
+        let stopped = self.paused.load(Ordering::SeqCst);
+        if stopped || self.emergencies.load(Ordering::SeqCst) != emergencies {
             // The user has pressed the emergency shortcut meanwhile. It may
             // have come before this change.
             let were_visible = self.host.emergency();

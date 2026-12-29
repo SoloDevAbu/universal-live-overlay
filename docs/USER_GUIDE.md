@@ -98,6 +98,8 @@ purchase is for 2 of your devices.
   front. Click in the app itself.
 - **An AI agent says the app is not running.** Start the app, and check that **AI agents** is switched
   on. If you moved the app to another folder, remove the agent and add it again.
+- **On a Mac you do not see an agent's question.** macOS hides it while another app fills the screen.
+  Leave full screen and ask the agent again.
 - **Ask for help** with the log file: **Settings, Help, Log file**. It holds no window titles and
   nothing from your screen.
 

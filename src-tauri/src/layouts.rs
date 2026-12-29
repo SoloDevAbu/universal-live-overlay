@@ -131,7 +131,7 @@ impl LayoutService {
         }
     }
 
-    fn in_order(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn in_order(&self) -> MutexGuard<'_, ()> {
         self.order.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

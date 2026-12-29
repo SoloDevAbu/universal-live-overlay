@@ -641,6 +641,38 @@ fn emergency_recovery_stops_every_agent_until_the_user_says_so() {
 }
 
 #[test]
+fn a_change_under_way_does_not_outlive_emergency_recovery() {
+    let app = TestApp::start_with_agents("agents-emergency-late");
+    let mut agent = Agent::add(&app, "Helper");
+    let own = agent.overlay();
+    let layout = agent.done(
+        "save_layout",
+        json!({ "name": "Work", "overlay_ids": [own] }),
+    )["layout_id"]
+        .clone();
+    agent.done("close_overlay", json!({ "overlay_id": own }));
+
+    // It has passed every check and waits for another layout.
+    let layouts = app._app.state::<Arc<LayoutService>>();
+    let busy = layouts.in_order();
+    agent.start("open_layout", json!({ "layout_id": layout }));
+    std::thread::sleep(Duration::from_millis(500));
+    // Switched off as well, so there is no pause that would tell.
+    app.let_agents_in(false);
+    app.stop_agents();
+    drop(busy);
+    let start = Instant::now();
+    loop {
+        let overlays = app.overlays();
+        if overlays.len() == 1 && overlays[0]["config"]["visible"] == false {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "still there: {overlays:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn the_shell_of_the_app_stops_agents() {
     let app = TestApp::start_with_agents("agents-shell");
     let shell = crate::desktop::DesktopShell(app._app.handle().clone());

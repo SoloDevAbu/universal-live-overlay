@@ -896,7 +896,9 @@ goes on opening the user's own at its start.
 **The question** is a dialog in the app's window, over whatever the window shows. The window comes
 to the front of everything without taking the keyboard, and goes back after the answer. On Windows
 that is done natively (`ulo_platform_windows::attention`), because Tauri activates a window with
-every change to it. The focus
+every change to it. On macOS the question does not show over another app's full-screen Space: the
+system keeps windows of ordinary apps out of there, and being an app without a Dock icon only for
+the question would be worse. Without an answer nothing happens, and the agent is told. The focus
 starts on "Don't allow", "Allow" cannot be pressed for the first moment, and after 50 seconds
 without an answer it is a no. It shows the agent's name as the user wrote it, the name of the
 overlay or layout, the app it shows and what a yes means. Names with characters that cannot be seen
