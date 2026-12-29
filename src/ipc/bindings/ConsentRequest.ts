@@ -15,6 +15,10 @@ id: number, agent: string, deed: AgentDeed,
  */
 subject: string | null, 
 /**
+ * The name the agent wants to give it instead.
+ */
+newName: string | null, 
+/**
  * The app the overlay shows, as far as there is one.
  */
 appName: string | null, reasons: Array<ConsentReason>, 

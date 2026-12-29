@@ -151,6 +151,7 @@ describe("the question an agent waits with", () => {
           agent: "Claude Code",
           deed: "readTitles",
           subject: null,
+          newName: null,
           appName: null,
           reasons: ["readTitles"],
           timeoutSeconds: 50,
@@ -158,6 +159,20 @@ describe("the question an agent waits with", () => {
       },
     });
     expect(await question()).toHaveAccessibleName("Claude Code wants to read window titles");
+  });
+
+  it("shows the name an overlay would get", async () => {
+    const { backend } = await start();
+    await act(() =>
+      backend.askForConsent({
+        subject: "Server monitor",
+        newName: "Safe to close",
+        reasons: ["rename"],
+      }),
+    );
+    const dialog = await question();
+    expect(within(dialog).getByText("Server monitor")).toBeInTheDocument();
+    expect(within(dialog).getByText("New name").nextSibling).toHaveTextContent("Safe to close");
   });
 
   it("leaves Control and a digit alone", async () => {

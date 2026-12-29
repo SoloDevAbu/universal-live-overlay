@@ -27,6 +27,7 @@ use crate::engine::{
     OverlayPatch, SensitiveText, SourceInfo, SourceList,
 };
 use crate::geometry::Rect;
+use crate::view::ContentFit;
 
 /// Most overlays that may be open after an agent has opened one, whoever
 /// opened the others.
@@ -419,20 +420,24 @@ fn for_change(
             || more_opaque
             || to_the_front
             || frame.is_some_and(|to| shows_more(config.frame, to, now.desktop)));
+    // Zoom and fit decide which part can be seen as much as the crop does,
+    // and with them the proportions of the frame. A frozen picture is another
+    // one than the live one.
+    let cuts_off = config.view.fit == ContentFit::Cover || config.view.zoom_percent > 100;
+    let shows_other_part = target.is_some()
+        || crop.is_some_and(|crop| crop != config.crop)
+        || view.is_some_and(|view| view != config.view)
+        || (cuts_off && frame.is_some_and(|to| !same_proportions(config.frame, to)))
+        || (*frozen == Some(false) && overlay.frozen);
+    when(private && shows_other_part, ConsentReason::ChangePrivate);
     let shows = target.unwrap_or(config.source.target);
     when(
-        private && appears || (target.is_some() || appears) && is_private(shows, now),
+        if private {
+            appears
+        } else {
+            (appears || shows_other_part) && is_private(shows, now)
+        },
         ConsentReason::ShowPrivate,
-    );
-    // Zoom and fit decide which part can be seen as much as the crop does,
-    // and a frozen picture is another one than the live one.
-    when(
-        private
-            && (target.is_some()
-                || crop.is_some_and(|crop| crop != config.crop)
-                || view.is_some_and(|view| view != config.view)
-                || (*frozen == Some(false) && overlay.frozen)),
-        ConsentReason::ChangePrivate,
     );
     when(
         target.is_some() && !private && !now.made_by_agents.contains(&overlay.id),
@@ -560,6 +565,10 @@ fn is_private(target: CaptureTarget, now: &Situation<'_>) -> bool {
         }
     }
     false
+}
+
+fn same_proportions(one: Rect, other: Rect) -> bool {
+    u64::from(one.width) * u64::from(other.height) == u64::from(other.width) * u64::from(one.height)
 }
 
 /// Nobody can tell when one of them is not known.
@@ -825,6 +834,8 @@ pub struct ConsentRequest {
     pub deed: AgentDeed,
     /// The name of the overlay or layout.
     pub subject: Option<String>,
+    /// The name the agent wants to give it instead.
+    pub new_name: Option<String>,
     /// The app the overlay shows, as far as there is one.
     pub app_name: Option<String>,
     pub reasons: Vec<ConsentReason>,
@@ -1466,6 +1477,36 @@ mod tests {
             world.judge(&AgentAction::BringOnScreen),
             ask(ConsentReason::ShowPrivate)
         );
+    }
+
+    #[test]
+    fn no_other_overlay_uncovers_more_of_what_is_private() {
+        let changes = [
+            patch(|p| p.crop = Some(None)),
+            patch(|p| p.view = Some(ViewSpec::default())),
+            patch(|p| p.frozen = Some(false)),
+            // Smaller, and with it less is cut off.
+            patch(|p| p.frame = Some(Rect::new(0, 0, 50, 50))),
+        ];
+        for change in changes {
+            let mut world = World::with(|info| {
+                info.config.frame = Rect::new(0, 0, 400, 100);
+                info.config.crop = Some(Rect::new(0, 0, 50, 50));
+                info.config.view.fit = ContentFit::Cover;
+                info.frozen = true;
+            });
+            assert_eq!(world.update(AGENTS, change.clone()), Verdict::Allow);
+            world.overlays[0].config.sensitive = true;
+            assert_eq!(
+                world.update(AGENTS, change.clone()),
+                ask(ConsentReason::ShowPrivate)
+            );
+            // The private one itself, when it is the only one that shows it.
+            assert!(matches!(
+                world.update(USERS, change),
+                Verdict::Ask(reasons) if reasons.contains(&ConsentReason::ChangePrivate)
+            ));
+        }
     }
 
     #[test]

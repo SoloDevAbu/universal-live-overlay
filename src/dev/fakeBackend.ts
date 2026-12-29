@@ -875,6 +875,7 @@ export function installFakeBackend(options: FakeBackendOptions = {}): FakeBacken
           agent: "Claude Code",
           deed: "changeOverlay",
           subject: "Tutorial video",
+          newName: null,
           appName: null,
           reasons: ["clickThrough"],
           timeoutSeconds: 50,

@@ -459,6 +459,48 @@ fn an_agent_does_not_choose_the_layout_of_the_next_start() {
 }
 
 #[test]
+fn a_new_name_for_an_overlay_of_the_user_is_shown_to_them() {
+    let app = TestApp::start_with_agents("agents-rename");
+    let request = json!({ "request": {
+        "target": { "kind": "window", "id": 102 }, "name": "Server monitor" } });
+    let users = app.ok("overlay_create", request)["id"].clone();
+    let mut agent = Agent::add(&app, "Helper");
+    let request = json!({ "overlay_id": users, "name": "Safe to close" });
+    let id = agent.start("update_overlay", request);
+    let question = app.question();
+    assert_eq!(question["reasons"], json!(["rename"]));
+    assert_eq!(question["subject"], "Server monitor");
+    assert_eq!(question["newName"], "Safe to close");
+    app.reply(&question, false);
+    agent.finish(id).expect_err("no");
+    assert_eq!(app.overlays()[0]["config"]["name"], "Server monitor");
+}
+
+#[test]
+fn overlays_of_the_user_made_solid_one_by_one_count_together() {
+    let app = TestApp::start_with_agents("agents-solid");
+    let mut agent = Agent::add(&app, "Helper");
+    let faint = |x: u32| {
+        let request = json!({ "request": {
+            "target": { "kind": "window", "id": 102 }, "opacityPercent": 10, "clickThrough": true,
+            "frame": { "x": x, "y": 0, "width": 860, "height": 1080 } } });
+        app.ok("overlay_create", request)["id"].clone()
+    };
+    let (left, right) = (faint(0), faint(860));
+    let solid = |overlay: &Value| json!({ "overlay_id": overlay, "opacity_percent": 100, "click_through": false });
+    agent.done("update_overlay", solid(&left));
+    agent
+        .asked(
+            &app,
+            "update_overlay",
+            solid(&right),
+            json!(["coverScreen"]),
+            false,
+        )
+        .expect_err("no");
+}
+
+#[test]
 fn a_source_that_is_gone_is_not_asked_about() {
     let app = TestApp::start_with_agents("agents-gone-source");
     let mut agent = Agent::add(&app, "Helper");

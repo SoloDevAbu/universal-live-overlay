@@ -148,6 +148,7 @@ type Refused = String;
 #[derive(Default)]
 struct About {
     subject: Option<String>,
+    new_name: Option<String>,
     app_name: Option<String>,
 }
 
@@ -160,6 +161,7 @@ impl About {
         };
         Self {
             subject: shown(subject),
+            new_name: None,
             app_name: shown(app_name),
         }
     }
@@ -606,8 +608,11 @@ impl AgentService {
                     caller,
                     || patch().map(|patch| AgentAction::Update { overlay, patch }),
                     || {
-                        let target = patch().ok().and_then(|patch| patch.target);
-                        self.about_overlay(overlay, target)
+                        let patch = patch().unwrap_or_default();
+                        let mut about = self.about_overlay(overlay, patch.target);
+                        let new = About::new(patch.name, None).subject;
+                        about.new_name = new.filter(|new| about.subject.as_ref() != Some(new));
+                        about
                     },
                     |action| {
                         let AgentAction::Update { patch, .. } = action else {
@@ -620,7 +625,13 @@ impl AgentService {
                         {
                             *known = Some(name.clone());
                         }
-                        if patch.frame.is_some() || patch.visible == Some(true) {
+                        // It may be more in the way now, and counts from here on.
+                        if patch.frame.is_some()
+                            || patch.visible == Some(true)
+                            || patch.opacity_percent.is_some()
+                            || patch.always_on_top == Some(true)
+                            || patch.click_through == Some(false)
+                        {
                             state.placed.insert(overlay);
                         }
                         drop(state);
@@ -951,6 +962,7 @@ impl AgentService {
                     agent: caller.name.clone(),
                     deed,
                     subject: about.subject.clone(),
+                    new_name: about.new_name.clone(),
                     app_name: about.app_name.clone(),
                     reasons: reasons.to_vec(),
                     timeout_seconds: u32::try_from(timeout.as_secs()).unwrap_or(u32::MAX),

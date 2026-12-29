@@ -62,6 +62,12 @@ function Question({ question }: { question: ConsentRequest }) {
                       <dd className="min-w-0 break-words">{question.subject}</dd>
                     </>
                   ) : null}
+                  {question.newName ? (
+                    <>
+                      <dt className="text-muted">New name</dt>
+                      <dd className="min-w-0 break-words">{question.newName}</dd>
+                    </>
+                  ) : null}
                   {question.appName ? (
                     <>
                       <dt className="text-muted">Shows</dt>

@@ -198,6 +198,7 @@ describe("Keyboard shortcuts", () => {
       agent: "Helper",
       deed: "closeOverlay",
       subject: null,
+      newName: null,
       appName: null,
       reasons: ["closeOverlay"],
       timeoutSeconds: 50,
