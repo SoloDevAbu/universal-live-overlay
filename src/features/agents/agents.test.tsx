@@ -310,6 +310,7 @@ describe("the steps to connect an agent", () => {
     expect(command("C:\\Users\\O'Neil & co\\app.exe")).toBe(
       '"C:\\Users\\O\'Neil & co\\app.exe" mcp',
     );
+    expect(command("C:\\Users\\j$mith's\\app.exe")).toBe("'C:\\Users\\j$mith''s\\app.exe' mcp");
     expect(command("/Applications/It's $HOME.app/x")).toBe(
       "'/Applications/It'\\''s $HOME.app/x' mcp",
     );

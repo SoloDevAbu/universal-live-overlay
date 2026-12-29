@@ -204,20 +204,22 @@ pub fn is_plain_text(text: &str) -> bool {
 /// can hold anything, and an agent can try to.
 pub fn plain_name(text: &str) -> String {
     text.chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
         .filter(|c| is_plain(*c))
         .take(NAME_MAX_CHARS)
         .collect()
 }
 
-/// Characters that cannot be seen or that turn the text around could make a
+/// Characters that cannot be seen, look like a space or turn the text around could make a
 /// question to the user read like another one.
 fn is_plain(c: char) -> bool {
     !(c.is_control()
+        || (c.is_whitespace() && c != ' ')
         || matches!(c,
                 '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
                 | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
                 | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'))
 }
 
@@ -394,11 +396,6 @@ fn for_change(
         *click_through == Some(true) && !config.click_through,
         ConsentReason::ClickThrough,
     );
-    // A yes was for the window the overlay showed then.
-    when(
-        *interactive == Some(true) && (!overlay.interactive || target.is_some()),
-        ConsentReason::Interactive,
-    );
     when(
         *sensitive == Some(false) && config.sensitive,
         ConsentReason::NoLongerPrivate,
@@ -430,6 +427,20 @@ fn for_change(
         || (cuts_off && frame.is_some_and(|to| !same_proportions(config.frame, to)))
         || (*frozen == Some(false) && overlay.frozen);
     when(private && shows_other_part, ConsentReason::ChangePrivate);
+    // A yes was for the window the overlay showed then, where it was and as
+    // it looked. Otherwise a click of the user could hit what they do not see.
+    let still_interactive = overlay.interactive && interactive.is_none() && target.is_none();
+    let another_place = shows_other_part
+        || frame.is_some_and(|to| to != config.frame)
+        || opacity_percent.is_some_and(|percent| percent != config.opacity_percent)
+        || (shown && !config.visible)
+        || to_the_front
+        || (*click_through == Some(false) && config.click_through);
+    when(
+        *interactive == Some(true) && (!overlay.interactive || another_place)
+            || still_interactive && another_place,
+        ConsentReason::Interactive,
+    );
     let shows = target.unwrap_or(config.source.target);
     when(
         if private {
@@ -531,6 +542,9 @@ fn for_bringing_back(now: &Situation<'_>) -> Vec<ConsentReason> {
         if to != from && shows_private {
             reasons.push(ConsentReason::ShowPrivate);
         }
+        if to != from && info.interactive {
+            reasons.push(ConsentReason::Interactive);
+        }
         if to != from || now.placed_by_agents.contains(&info.id) {
             before.push(from);
             after.push(to);
@@ -576,17 +590,17 @@ fn same_app(one: &SensitiveText, other: &SensitiveText) -> bool {
     one == other || one.reveal().is_empty() || other.reveal().is_empty()
 }
 
-/// Whether more of an overlay is on the monitors at `to` than at `from`: a
-/// larger part of it, or the same part larger.
+/// Whether more of an overlay can be seen at `to` than at `from`: more of it
+/// on one of the monitors, which others may be looking at, or a larger part.
 fn shows_more(from: Rect, to: Rect, desktop: &DesktopLayout) -> bool {
-    let seen = |frame: Rect| -> u128 {
+    let on = |frame: Rect| {
         let displays = desktop.displays().iter();
-        let areas = displays.map(|display| covered_area(&[frame], display.pixels));
-        areas.map(u128::from).sum()
+        displays.map(move |display| u128::from(covered_area(&[frame], display.pixels)))
     };
     let size = |frame: Rect| u128::from(frame.width) * u128::from(frame.height);
-    let (before, after) = (seen(from), seen(to));
-    after > before || after * size(from) > before * size(to)
+    let (before, after): (u128, u128) = (on(from).sum(), on(to).sum());
+    on(from).zip(on(to)).any(|(before, after)| after > before)
+        || after * size(from) > before * size(to)
 }
 
 /// Every overlay but the capture screen's preview.
@@ -1346,6 +1360,54 @@ mod tests {
     }
 
     #[test]
+    fn an_interactive_overlay_stays_where_the_user_knows_it() {
+        let world = World::with(|info| {
+            info.interactive = true;
+            info.config.visible = true;
+        });
+        for change in [
+            patch(|p| p.frame = Some(Rect::new(500, 500, 300, 200))),
+            patch(|p| p.crop = Some(Some(Rect::new(0, 0, 50, 50)))),
+            patch(|p| p.opacity_percent = Some(10)),
+        ] {
+            assert_eq!(
+                world.update(USERS, change.clone()),
+                ask(ConsentReason::Interactive)
+            );
+            // Not when it ends with the change.
+            let mut ended = change;
+            ended.interactive = Some(false);
+            assert_eq!(world.update(USERS, ended), Verdict::Allow);
+        }
+        assert_eq!(
+            world.update(USERS, patch(|p| p.show_cursor = Some(false))),
+            Verdict::Allow
+        );
+        let mut world = world;
+        world.overlays[1].config.frame = Rect::new(9000, 0, 300, 200);
+        assert_eq!(
+            world.judge(&AgentAction::BringOnScreen),
+            ask(ConsentReason::Interactive)
+        );
+    }
+
+    #[test]
+    fn a_private_overlay_does_not_move_to_another_monitor_unasked() {
+        let mut world = World::with(|info| info.config.sensitive = true);
+        let second = Rect::new(1000, 0, 1000, 1000);
+        world.desktop = DesktopLayout::from_pixels([
+            (1, MONITOR, MONITOR, 100, true),
+            (2, second, second, 100, false),
+        ]);
+        let to = |x| patch(|p| p.frame = Some(Rect::new(x, 0, 100, 100)));
+        world.overlays[0].config.frame = Rect::new(0, 0, 100, 100);
+        assert_eq!(world.update(USERS, to(500)), Verdict::Allow);
+        for x in [950, 1500] {
+            assert_eq!(world.update(USERS, to(x)), ask(ConsentReason::ShowPrivate));
+        }
+    }
+
+    #[test]
     fn no_other_way_shows_more_of_a_private_overlay() {
         let world = World::with(|info| {
             info.config.sensitive = true;
@@ -1701,7 +1763,10 @@ mod tests {
         let good = "Überwachung 監視 📈 (2)";
         assert!(is_plain_text(good));
         assert_eq!(plain_name(good), good);
-        assert_eq!(plain_name("a\n\u{202e}b"), "ab");
+        assert_eq!(plain_name("a\n\u{202e}b\u{3000}c"), "a b c");
+        for blank in ["Notes\u{3000}Shows", "\u{2800}", "a\u{a0}b", "a\u{2003}b"] {
+            assert!(!is_plain_text(blank), "{blank:?}");
+        }
         assert_eq!(plain_name(&too_long).len(), NAME_MAX_CHARS);
     }
 

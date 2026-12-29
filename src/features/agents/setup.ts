@@ -11,10 +11,14 @@ const HELPER_ARGUMENT = "mcp";
 
 /**
  * The path as one word for every shell of the system. A path on Windows
- * cannot hold a quote, so double quotes do for all shells there.
+ * cannot hold a double quote, so those do for all shells there, but for the
+ * rare name with a "$" or "`", which PowerShell takes for its own even then.
  */
 function quoted(path: string): string {
-  return /^[A-Za-z]:\\|^\\\\/.test(path) ? `"${path}"` : `'${path.replaceAll("'", `'\\''`)}'`;
+  if (/^[A-Za-z]:\\|^\\\\/.test(path)) {
+    return /[$`]/.test(path) ? `'${path.replaceAll("'", "''")}'` : `"${path}"`;
+  }
+  return `'${path.replaceAll("'", `'\\''`)}'`;
 }
 
 /** Without the usual "--" before the program: PowerShell takes that for itself. */

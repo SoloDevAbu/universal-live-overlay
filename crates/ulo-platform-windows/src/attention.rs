@@ -56,14 +56,18 @@ fn in_front_of(window: isize) -> Option<isize> {
             return None;
         }
         // SAFETY: see `place`.
-        let (visible, style) =
-            unsafe { (IsWindowVisible(next), GetWindowLongPtrW(next, GWL_EXSTYLE)) };
-        let topmost = style & (WS_EX_TOPMOST.0 as isize) != 0;
-        if visible.as_bool() && !topmost {
+        let visible = unsafe { IsWindowVisible(next) }.as_bool();
+        if visible && !is_topmost(next) {
             return Some(next.0 as isize);
         }
     }
     None
+}
+
+fn is_topmost(window: HWND) -> bool {
+    // SAFETY: see `place`.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
+    style & (WS_EX_TOPMOST.0 as isize) != 0
 }
 
 fn placement(window: HWND) -> Option<WINDOWPLACEMENT> {
@@ -108,9 +112,15 @@ pub fn lower(window: isize, how: Leave, place: Place) {
         let _ = SetWindowPos(handle, Some(HWND_NOTOPMOST), 0, 0, 0, 0, IN_PLACE);
         match how {
             Leave::Open => {
-                if let Some(front) = place.in_front {
-                    let front = Some(self::handle(front));
-                    let _ = SetWindowPos(handle, front, 0, 0, 0, 0, IN_PLACE);
+                // If nothing was in front of it, the user may have gone to
+                // another program meanwhile.
+                let front = place.in_front.map(self::handle).or_else(|| {
+                    let active = GetForegroundWindow();
+                    let other = !active.is_invalid() && active != handle;
+                    (other && !is_topmost(active)).then_some(active)
+                });
+                if let Some(front) = front {
+                    let _ = SetWindowPos(handle, Some(front), 0, 0, 0, 0, IN_PLACE);
                 }
             }
             Leave::Minimized => {

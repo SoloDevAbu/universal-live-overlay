@@ -859,7 +859,8 @@ impl AgentService {
         if self.paused.load(Ordering::SeqCst) {
             // The user has pressed the emergency shortcut meanwhile. It may
             // have come before this change.
-            self.host.emergency();
+            let were_visible = self.host.emergency();
+            (self.hooks.hidden)(&were_visible);
         }
         note(if result.is_ok() {
             outcome
