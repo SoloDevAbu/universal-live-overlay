@@ -471,7 +471,8 @@ fn for_change(
     // overlay was not in the way.
     let more_in_the_way =
         more_opaque || to_the_front || (*click_through == Some(false) && config.click_through);
-    if frame.is_some() || *visible == Some(true) || more_in_the_way {
+    let moves = frame.is_some_and(|to| to != config.frame);
+    if moves || (*visible == Some(true) && !config.visible) || more_in_the_way {
         let was = (config.visible && !more_in_the_way).then_some(config.frame);
         let others = placed_frames(now, Some(overlay.id));
         let to = frame.unwrap_or(config.frame);
@@ -1339,6 +1340,13 @@ mod tests {
             away.update(USERS, patch(|p| p.frame = Some(Rect::new(0, 0, 1000, 900)))),
             ask(ConsentReason::CoverScreen)
         );
+        // It stays there when something else about it changes.
+        let elsewhere = patch(|p| {
+            p.frame = Some(far);
+            p.visible = Some(true);
+            p.opacity_percent = Some(50);
+        });
+        assert_eq!(away.update(USERS, elsewhere), Verdict::Allow);
         // Whoever put it there.
         for id in 0..2 {
             world = World::new();

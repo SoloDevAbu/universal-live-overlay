@@ -355,13 +355,17 @@ impl AgentService {
     /// Waits for nothing that can take long, such as the database: the
     /// overlays are not hidden yet.
     pub fn pause(self: &Arc<Self>) {
-        // First: a change can still be under way after they were switched off.
-        self.emergencies.fetch_add(1, Ordering::SeqCst);
         // Not while nobody can come in: there would be nothing to resume.
-        if lock(&self.state).access != AgentAccess::On {
+        let on = lock(&self.state).access == AgentAccess::On;
+        if on {
+            self.paused.store(true, Ordering::SeqCst);
+        }
+        // Even then: a change can still be under way. After the pause, so
+        // that a change which starts from this count finds itself stopped.
+        self.emergencies.fetch_add(1, Ordering::SeqCst);
+        if !on {
             return;
         }
-        self.paused.store(true, Ordering::SeqCst);
         self.wake();
         let service = Arc::clone(self);
         let announced = std::thread::Builder::new()

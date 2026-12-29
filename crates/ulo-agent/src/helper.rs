@@ -223,12 +223,19 @@ impl Link {
         // anybody having noticed. It has not seen this call then.
         for _ in 0..2 {
             let connection = self.connection().await?;
-            if let Some(answer) = connection.expect(id)
-                && connection.send(call).await.is_ok()
-            {
-                return Ok((connection, answer));
+            if let Some(answer) = connection.expect(id) {
+                if connection.send(call).await.is_ok() {
+                    return Ok((connection, answer));
+                }
+                connection.forget(id);
             }
-            connection.close();
+            // Not closed: answers to other calls can still be on their way.
+            let mut current = self.connection.lock().await;
+            if let Some(known) = &*current
+                && Arc::ptr_eq(known, &connection)
+            {
+                *current = None;
+            }
         }
         Err(CLOSED.to_owned())
     }
@@ -300,6 +307,10 @@ impl Connection {
             // Gone when the call was cancelled.
             let _ = sender.send(reply);
         }
+    }
+
+    fn forget(&self, id: u64) {
+        self.with_waiting(|waiting| waiting.as_mut().map(|waiting| waiting.remove(&id)));
     }
 
     /// Whoever still waits gets no answer.
