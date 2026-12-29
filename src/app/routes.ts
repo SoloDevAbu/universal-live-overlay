@@ -1,4 +1,5 @@
 import {
+  Bot,
   Crosshair,
   House,
   Keyboard,
@@ -16,13 +17,14 @@ export interface AppRoute {
   icon: LucideIcon;
 }
 
-/** The six screens, in sidebar order. Ctrl / Cmd + 1 to 6 opens them in this order. */
+/** The main screens, in sidebar order. Ctrl / Cmd + 1 to 7 opens them in this order. */
 export const APP_ROUTES: readonly AppRoute[] = [
   { path: "/", label: "Home", icon: House },
   { path: "/capture", label: "New capture", icon: Crosshair },
   { path: "/overlays", label: "Overlays", icon: Layers },
   { path: "/layouts", label: "Saved layouts", icon: LayoutGrid },
   { path: "/shortcuts", label: "Keyboard shortcuts", icon: Keyboard },
+  { path: "/agents", label: "AI agents", icon: Bot },
   { path: "/settings", label: "Settings", icon: Settings },
 ];
 

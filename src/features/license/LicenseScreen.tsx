@@ -13,6 +13,7 @@ import { showToast } from "@/stores/toasts";
 const FEATURE_TEXT: Record<Feature, string> = {
   monitorCapture: "Overlays of a whole monitor",
   interactiveMode: "Interactive mode: use the original window through its overlay",
+  agentControl: "Control by AI agents, with safety limits and your permission",
   savedLayouts: "Saved layouts",
   layoutRestore: "Your last layout back when the app starts",
   customization: "Corners, borders, shadow, background and fit",

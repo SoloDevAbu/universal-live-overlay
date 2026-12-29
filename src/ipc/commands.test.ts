@@ -53,6 +53,7 @@ const settings: Settings = {
   restoreLastLayout: false,
   closeToTray: true,
   checkForUpdates: true,
+  agentControl: false,
 };
 
 describe("isCommandError", () => {

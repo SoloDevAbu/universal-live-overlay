@@ -82,6 +82,7 @@ jobs:
               - 'vite.config.ts'
               - 'scripts/e2e-smoke.mjs'
               - 'scripts/license-keys.mjs'
+              - 'scripts/mcp-client.mjs'
               - 'scripts/third-party-notices.mjs'
               - 'budgets.json'
       # Rust changes need both systems. A change to the interface alone needs

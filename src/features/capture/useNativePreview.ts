@@ -5,6 +5,7 @@ import type { Size } from "@/ipc/bindings/Size";
 import { closeOverlay, type OverlayInfo } from "@/ipc/commands";
 import { getWindowGeometry, isWindowFocused, watchWindow } from "@/ipc/window";
 import { describeError } from "@/lib/errors";
+import { useAgentsStore } from "@/stores/agents";
 import { useOverlaysStore } from "@/stores/overlays";
 import { PREVIEW_PADDING, pictureArea } from "./drawCrop";
 import { PreviewController, type PreviewSpec } from "./previewController";
@@ -102,7 +103,7 @@ export type NativePreviewState =
  * Shows `request` as a live native overlay over the element in `boxRef`, and
  * keeps it there while the window moves, the page scrolls or the box changes
  * size. The preview is hidden while the window is in the background, because
- * it floats above other applications, and closed when the screen is left.
+ * it floats above other applications, and while an agent waits for an answer, and closed when the screen is left.
  */
 export function useNativePreview(
   boxRef: RefObject<HTMLElement | null>,
@@ -191,7 +192,11 @@ export function useNativePreview(
         target: wanted.target,
         crop: wanted.crop,
         frame,
-        visible: focused && document.visibilityState === "visible",
+        // A question about an agent opens over the page, and the preview would cover it.
+        visible:
+          focused &&
+          document.visibilityState === "visible" &&
+          !useAgentsStore.getState().status?.question,
         opacityPercent: wanted.seeThrough ? SEE_THROUGH_PERCENT : 100,
       };
       controller.set(spec);
@@ -236,6 +241,7 @@ export function useNativePreview(
         schedule();
       },
     });
+    const stopFollowingQuestions = useAgentsStore.subscribe(schedule);
     const observer = new ResizeObserver(schedule);
     if (boxRef.current) observer.observe(boxRef.current);
     window.addEventListener("resize", schedule);
@@ -247,6 +253,7 @@ export function useNativePreview(
       active = false;
       stopFollowing();
       stopWatching();
+      stopFollowingQuestions();
       observer.disconnect();
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", schedule, true);

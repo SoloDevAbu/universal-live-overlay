@@ -42,7 +42,8 @@ export function AppShell() {
     function onKeyDown(event: KeyboardEvent) {
       // Not while a dialog is open: it would be thrown away, and the shortcut
       // recorder needs these keys for itself.
-      if (event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      if (event.defaultPrevented || document.querySelector('[role="dialog"], [role="alertdialog"]'))
+        return;
       const route = routeForKey(event);
       if (!route) return;
       event.preventDefault();

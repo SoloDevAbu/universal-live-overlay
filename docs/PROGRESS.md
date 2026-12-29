@@ -2,6 +2,30 @@
 
 One short entry per phase, newest first. Details are in the pull requests.
 
+## Phase 14: Control by AI agents (done)
+
+- **AI agents on the same computer can work with the app** over MCP, for example Claude Code. Pro only
+  and off until the user switches it on. The agent starts the app's own program with `mcp`, which
+  passes calls on to the running app over a channel only the same user can open, with a key of its own.
+- **The app holds the rules.** Everyday things happen at once; what lets clicks through, reveals,
+  covers, closes or loses something needs a yes from the user; everything else does not exist for
+  agents. The table is in [PLAN.md](PLAN.md#phase-14-control-by-ai-agents), the design in
+  [ARCHITECTURE.md](ARCHITECTURE.md#control-by-ai-agents-phase-14).
+- **The question** comes to the front without taking the keyboard, starts on "Don't allow", and no answer
+  is a no. Emergency recovery stops all agents until the user lets them go on.
+- **The AI agents screen** has the switch, the agents with their keys, the rules and what agents did.
+- **Tests:** each rule in `ulo-core`, the channel and its keys in `ulo-agent`, whole conversations
+  over the real channel in `src-tauri/src/ipc_tests/agents.rs`, the screens, an agent against the real app
+  in the Windows end-to-end test, and the helper of the installed app on both systems.
+
+**Known limits:**
+- A program that controls the user's mouse and keyboard, or may write all their files, can get around
+  the question. No app can prevent that. The user guide says so.
+- An agent keeps the path of the program. Moving the app means adding the agent again.
+- What an agent did is not kept after the app ends, on purpose: it holds names of overlays.
+- Where the question appears next to full-screen programs has to be seen on real machines
+  (DEVICE_TESTS.md).
+
 ## Phase 13: Packaging and release readiness (done, but for the owner's test)
 
 - **Installers.** The workflow `Installers` builds the Windows installer (NSIS, for the current

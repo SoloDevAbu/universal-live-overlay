@@ -46,6 +46,7 @@ Phases that run at the same time own different folders, so their pull requests d
 | Windows | `crates/ulo-platform-windows` | Windows Graphics Capture, Direct3D 11 / DXGI, Win32 overlay windows. |
 | macOS | `crates/ulo-platform-macos` | ScreenCaptureKit, Metal, AppKit overlay windows. |
 | Bench | `crates/ulo-bench` (created in Phase 1) | Benchmark and stress harness. |
+| Agents | `crates/ulo-agent` (created in Phase 14) | The channel between AI agents and the app: helper, keys, MCP tools. |
 | License | `crates/ulo-license` (created in Phase 9) | Offline license key verification. |
 | App shell | `src-tauri` | Tauri commands, tray, shortcuts, wiring. Thin adapters only. |
 | Frontend | `src` | React UI. `src/ipc` is the only place that talks to Rust. |
@@ -71,6 +72,7 @@ The fix is always to take `main`'s version and regenerate (`cargo check`, `pnpm 
 | 11 | Onboarding, permissions, updates, accessibility, polish | 7, 8, 9 | 10 |
 | 12 | Hardening and audits | 1 to 11 | none |
 | 13 | Packaging and release readiness | 12 | none |
+| 14 | Control by AI agents (added by the owner before the first release) | 13 | none |
 
 ```
 0 ─┬─ 1W ─┐
@@ -289,6 +291,28 @@ runners. Signing and notarization are left to the owner, with a guide ([RELEASE.
 and fixes for what it finds. User-facing documentation.
 
 **Done when.** Unsigned installers pass verification and the Windows real-device pass is clean.
+
+## Phase 14: Control by AI agents
+
+**Includes.** AI agents on the same computer, such as Claude Code, can work with the app over
+MCP. Pro only, off until the user switches it on, one removable key per agent. The app holds the
+rules, whatever an agent tries:
+
+| Without asking | Only with the user's yes | Never |
+|---|---|---|
+| Look at the overlays, layouts and apps | Click-through and interactive mode | See a picture of the screen |
+| Create overlays, change place, size and look | Close or re-point overlays the user opened | Click or type |
+| Hide overlays, close those an agent created | Anything that reveals a sensitive overlay | Settings, shortcuts, license, updates |
+| Switch privacy mode on | Cover more than half of a screen | Undo emergency recovery |
+| Save new layouts, open saved ones | Replace or delete a layout | Answer the question to the user |
+| | Read window titles | |
+
+No answer is a no. Limits on speed, on the number of overlays and layouts, and on questions after
+several refusals. Emergency recovery stops every agent until the user lets them go on.
+
+**Done when.** The rules are tested one by one and through the real channel, the end-to-end test
+runs an agent against the real app on Windows, and the helper answers from the installed app on
+both systems.
 
 ## After release-ready
 

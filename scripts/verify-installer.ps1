@@ -182,6 +182,23 @@ function NumberIn([string] $label) {
   (Find "^$label$" ([System.Windows.Automation.RangeValuePattern])).Current.Value
 }
 
+# Starts the helper of an AI agent and waits until it introduces itself. The
+# released program has no console, so this shows that the agent hears it.
+function StartAgentHelper {
+  $start = New-Object System.Diagnostics.ProcessStartInfo $program, 'mcp'
+  $start.UseShellExecute = $false
+  $start.RedirectStandardInput = $true
+  $start.RedirectStandardOutput = $true
+  $helper = [System.Diagnostics.Process]::Start($start)
+  $helper.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":' +
+    '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}')
+  $helper.StandardInput.Flush()
+  $line = $helper.StandardOutput.ReadLineAsync()
+  Assert ($line.Wait(30000)) 'the helper answers'
+  Assert ($line.Result -match '"serverInfo"') 'with what it is'
+  return $helper
+}
+
 # The installer and the uninstaller end before the copy of themselves that
 # does the work, so callers wait for the result and not for the process.
 function RunInstaller([string[]] $arguments) {
@@ -286,6 +303,14 @@ try {
     $running = @(AppProcesses)
     $running.Count -eq 1 -and $running[0].Id -eq $first
   } | Out-Null
+
+  Step 'the helper of an AI agent runs next to the app, and ends with the agent'
+  $helper = StartAgentHelper
+  $helper.StandardInput.Close()
+  Assert ($helper.WaitForExit(20000)) 'the helper has ended'
+  Assert ($helper.ExitCode -eq 0) "without a problem (code $($helper.ExitCode))"
+  # This one is still there when the update comes, and must not be in its way.
+  $helper = StartAgentHelper
 
   Step 'install over the running app, with what the updater passes'
   RunInstaller '/P', '/UPDATE', '/R'

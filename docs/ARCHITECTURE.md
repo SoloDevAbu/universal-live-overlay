@@ -10,6 +10,7 @@ Tauri app shell (src-tauri/)           thin adapters, tray, shortcuts
    ├── ulo-core                        platform-independent logic and IPC types
    ├── ulo-storage                     SQLite, migrations
    ├── ulo-license                     checks license keys, offline
+   ├── ulo-agent                       the channel to AI agents: helper, keys, MCP tools
    ├── ulo-platform-windows            WGC + Direct3D 11 + Win32   (cfg windows)
    └── ulo-platform-macos              ScreenCaptureKit + Metal    (cfg macos)
 ```
@@ -48,10 +49,12 @@ costs one swap chain rather than a browser process.
   `layouts_reorder`, `layout_delete`, `layout_details`, `layout_item_remove`, `layout_restore`,
   `layouts_left_closed`;
   `onboarding_needed`, `onboarding_finish`, `permission_settings_open`, `app_restart`,
-  `logs_open`, `licenses_open`; `update_status`, `update_check`, `update_download`, `update_install`.
+  `logs_open`, `licenses_open`; `agents_status`, `agent_add`, `agent_remove`,
+  `agent_consent_answer`, `agents_resume`; `update_status`, `update_check`, `update_download`, `update_install`.
   The shortcut and privacy commands are in their phases' sections.
 - Events: `overlays:changed` carries every overlay after any of them changed,
-  `layouts:changed` every layout, and `updates:changed` how far an update is.
+  `layouts:changed` every layout, `updates:changed` how far an update is, and `agents:changed`
+  the agents, what they did and the open question.
 
 ## Frontend
 
@@ -199,7 +202,8 @@ network or other programs, and no secret.
 - **Input to other programs** (interactive mode) is refused for elevated programs, protected
   windows and the system's password and permission prompts, on both systems. Input the source
   has not taken is dropped when the mode ends.
-- **From outside** come license keys (length limited, signature checked before anything is
+- **From outside** come calls of AI agents (see [their section](#control-by-ai-agents-phase-14)),
+  license keys (length limited, signature checked before anything is
   read), update packages (signed, with the version in the signature) and the database (a damaged
   one is set aside).
 
@@ -836,3 +840,66 @@ documentation of `backend.rs` and `runtime.rs` has the detail; this is the summa
 - **Empty and failed are different.** A list that could not be read says so and offers to try
   again; it never looks like an empty one (`unreadable` in the layout and shortcut stores).
   `WindowErrorBoundary` is the last resort when the shell itself fails.
+
+## Control by AI agents (Phase 14)
+
+```
+AI agent ──MCP on stdin/stdout──► helper: the app's own program, started with `mcp`
+                                      │  named pipe (Windows) or Unix socket (macOS)
+                                      ▼
+                         ulo_agent::Server in the running app
+                                      │  ToolCall
+                                      ▼
+                         AgentService (src-tauri/src/agents.rs)
+                            judge() in ulo_core::agent: allow, ask, block
+                                      │
+                         the same services the window uses
+```
+
+**Who holds which part**
+- `ulo_core::agent` holds the rules as one pure function, `judge`. It takes requests apart field by
+  field, without `..`, so a new field of an overlay does not compile until somebody has decided
+  what agents may do with it.
+- `ulo-agent` holds the channel, the keys and the tools. It knows no rules.
+- `AgentService` carries out what was decided. Agents have tools and no commands: settings,
+  shortcuts, the license, updates and the answer to a question cannot be reached from there.
+
+**Getting in.** There is no network port. The pipe or socket admits only the same user of the
+computer. Its address is random at each start and is written to `agent/address` in the app's data
+folder. Both sides then prove that they know the agent's key (HMAC-SHA256 over fresh random
+numbers), the app first, so a program that puts itself in the app's place learns nothing. The
+database holds a value derived from the key, not the key. The Pro license is checked whenever the
+service starts and whenever the license changes.
+
+**Changes happen one at a time.** A change has the *turn*, and keeps it while the user is asked. So
+nothing moves over the question, and no second agent can ask at the same time. After a yes the
+request is judged again as things are then: if it would now do more than the user agreed to, it
+does not happen.
+
+**The question** is a dialog in the app's window, over whatever the window shows. The window comes
+to the front of everything without taking the keyboard, and goes back after the answer. The focus
+starts on "Don't allow", "Allow" cannot be pressed for the first moment, and after 50 seconds
+without an answer it is a no. It shows the agent's name as the user wrote it, the name of the
+overlay or layout, the app it shows and what a yes means. Names with characters that cannot be seen
+or that turn the text around are refused, because they could make it read differently.
+
+**Limits.** 60 calls at once and 5 a second after that; 16 overlays and 50 layouts, whoever made
+them; 20 agents; 8 connections. After three refusals in a row an agent cannot ask for two minutes.
+
+**What agents see.** Never a picture. Titles of windows and the names of the user's overlays can
+hold private things, so they are left out until the user has allowed it for this connection. What
+comes from the computer is marked as data in the instructions the agent gets, because a window title
+could try to give it orders.
+
+**Emergency recovery** stops the agents first and then hides the overlays, and a change that was
+under way is followed by another recovery. Until the user presses "Let them go on" every call is
+refused. The state is kept only while the app runs.
+
+**What this cannot stop.** The rules bind an agent that uses this channel. A program the user has
+given control of their mouse and keyboard, or that can write any file of the user, is as powerful
+as the user: it could press "Allow" itself or change the app's database. No app can prevent that
+from inside. The user guide says so.
+
+**The helper** opens no window, does not touch the database and ends with the agent. It is the
+installed program itself, so there is nothing more to install or sign. When the app is updated the
+installer ends running helpers; the agent starts them again.

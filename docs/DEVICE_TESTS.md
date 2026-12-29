@@ -13,7 +13,7 @@ Every pull request: capture, rendering, overlays, layouts, shortcuts, licensing 
 tests on Windows and macOS, and the main flow in the real app on Windows without a network. Every
 installer: a silent install, the first start, opening at sign-in, Pro, closing to the tray,
 installing over the running app, and uninstalling with and without the data (Windows); the disk
-image, the first start, quitting and replacing the app (macOS).
+image, the first start, quitting and replacing the app (macOS); the helper for AI agents (both).
 
 ## Short list
 
@@ -25,7 +25,9 @@ image, the first start, quitting and replacing the app (macOS).
 5. Close the window, use the tray icon, quit from the tray.
 6. Enter a license key. Save a layout, close all overlays, open the layout.
 7. Install the next version over this one. Settings, layouts and license are still there.
-8. Uninstall.
+8. Add an AI agent (**AI agents**), ask it for an overlay, then for click-through on it. The app asks
+   you, above everything else on the screen.
+9. Uninstall.
 
 ## Full list
 
@@ -45,6 +47,10 @@ image, the first start, quitting and replacing the app (macOS).
   Electron app such as VS Code. Hover over buttons, where the source can flicker.
 - Share the screen in a meeting with a sensitive overlay open. On Windows and up to macOS 14 the
   others do not see it. From macOS 15 on they do, unless privacy mode is on.
+- An AI agent asks for something while another app is in front, while the app is closed to the tray,
+  and while a full-screen program runs. The question can be seen, what you type goes on to the
+  program you were in, and afterwards the window is back where it was. Emergency recovery during
+  the question: it goes away and the agent can do nothing more.
 - An update from one version to the next inside the app, with overlays open.
 - The main flow with a screen reader (Narrator, VoiceOver) and with a contrast theme.
 

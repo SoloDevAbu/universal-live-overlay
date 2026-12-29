@@ -1,0 +1,36 @@
+import type { AddedAgent } from "@/ipc/commands";
+
+/** What an agent calls the app. */
+const SERVER = "universal-live-overlay";
+
+/** The variable the helper reads the key from, `ulo_core::agent::KEY_VARIABLE`. */
+const KEY_VARIABLE = "ULO_AGENT_KEY";
+
+/** The argument that makes the app's program the helper, `ulo_core::agent::HELPER_ARGUMENT`. */
+const HELPER_ARGUMENT = "mcp";
+
+/**
+ * The path as one word for every shell of the system. A path on Windows
+ * cannot hold a quote, so double quotes do for all shells there.
+ */
+function quoted(path: string): string {
+  return /^[A-Za-z]:\\|^\\\\/.test(path) ? `"${path}"` : `'${path.replaceAll("'", `'\\''`)}'`;
+}
+
+/** Without the usual "--" before the program: PowerShell takes that for itself. */
+export function claudeCodeCommand({ key, program }: AddedAgent): string {
+  return `claude mcp add --env ${KEY_VARIABLE}=${key} --scope user ${SERVER} ${quoted(program)} ${HELPER_ARGUMENT}`;
+}
+
+/** The form most other agents take. */
+export function jsonConfiguration({ key, program }: AddedAgent): string {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        [SERVER]: { command: program, args: [HELPER_ARGUMENT], env: { [KEY_VARIABLE]: key } },
+      },
+    },
+    null,
+    2,
+  );
+}

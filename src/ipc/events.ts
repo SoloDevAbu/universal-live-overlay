@@ -9,6 +9,7 @@
  * here: they stay in the native capture and rendering pipeline.
  */
 import { listen } from "@tauri-apps/api/event";
+import type { AgentsStatus } from "./bindings/AgentsStatus";
 import type { LayoutInfo } from "./bindings/LayoutInfo";
 import type { OverlayInfo } from "./bindings/OverlayInfo";
 import type { ShortcutInfo } from "./bindings/ShortcutInfo";
@@ -22,6 +23,8 @@ export interface IpcEventMap {
   "shortcuts:changed": ShortcutInfo[];
   /** Every saved layout in order, sent after any of them was saved, changed, used or deleted. */
   "layouts:changed": LayoutInfo[];
+  /** The agents, what they did and the open question, sent after any of it changed. */
+  "agents:changed": AgentsStatus;
   /** How far an update is, sent after every change of it. */
   "updates:changed": UpdateStatus;
   /**

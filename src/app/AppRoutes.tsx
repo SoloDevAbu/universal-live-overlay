@@ -1,4 +1,5 @@
 import { Navigate, Route, Routes } from "react-router";
+import { AgentsScreen } from "@/features/agents/AgentsScreen";
 import { CaptureScreen } from "@/features/capture/CaptureScreen";
 import { HomeScreen } from "@/features/home/HomeScreen";
 import { LayoutsScreen } from "@/features/layouts/LayoutsScreen";
@@ -36,6 +37,18 @@ export function AppRoutes() {
           }
         />
         <Route path="shortcuts" element={<ShortcutsScreen />} />
+        <Route
+          path="agents"
+          element={
+            <ProScreen
+              feature="agentControl"
+              title="AI agents"
+              description="Let an AI agent on this computer set up overlays for you. The app keeps it within limits, and asks you before anything that matters."
+            >
+              <AgentsScreen />
+            </ProScreen>
+          }
+        />
         <Route path="settings" element={<SettingsScreen />} />
         <Route path="license" element={<LicenseScreen />} />
         <Route path="*" element={<Navigate to="/" replace />} />

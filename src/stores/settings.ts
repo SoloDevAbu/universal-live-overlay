@@ -35,6 +35,7 @@ export const DEFAULT_SETTINGS: Settings = {
   restoreLastLayout: false,
   closeToTray: true,
   checkForUpdates: true,
+  agentControl: false,
 };
 
 /**
