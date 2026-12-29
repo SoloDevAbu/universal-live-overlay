@@ -611,6 +611,10 @@ fn shows_more(from: Rect, to: Rect, desktop: &DesktopLayout) -> bool {
         let displays = desktop.displays().iter();
         displays.map(move |display| u128::from(covered_area(&[frame], display.pixels)))
     };
+    if desktop.displays().is_empty() {
+        // Nobody can tell, so the user can.
+        return from != to;
+    }
     let size = |frame: Rect| u128::from(frame.width) * u128::from(frame.height);
     let (before, after): (u128, u128) = (on(from).sum(), on(to).sum());
     on(from).zip(on(to)).any(|(before, after)| after > before)
@@ -635,12 +639,11 @@ fn placed_frames(now: &Situation<'_>, except: Option<OverlayId>) -> Vec<Rect> {
 }
 
 /// Whether an overlay at `frame` next to `others` covers more than half of a
-/// monitor, and more of it than at `was`, where it was visible before.
+/// monitor, and more of it than at `was`, where it was visible before. One
+/// that would be out of reach counts where it is put instead.
 fn covers_more(others: &[Rect], frame: Rect, was: Option<Rect>, desktop: &DesktopLayout) -> bool {
-    let with = |own: Option<Rect>| {
-        let own = own.map(|frame| desktop.keep_reachable(frame));
-        others.iter().copied().chain(own).collect::<Vec<_>>()
-    };
+    let with = |own: Option<Rect>| others.iter().copied().chain(own).collect::<Vec<_>>();
+    let frame = desktop.keep_reachable(frame);
     grows_past_half(&with(was), &with(Some(frame)), desktop)
 }
 
@@ -1328,6 +1331,14 @@ mod tests {
             }),
             ask(ConsentReason::CoverScreen)
         );
+        // One of the user's that is brought back from there covers what it
+        // did not cover before.
+        let mut away = World::new();
+        away.overlays[0].config.frame = far;
+        assert_eq!(
+            away.update(USERS, patch(|p| p.frame = Some(Rect::new(0, 0, 1000, 900)))),
+            ask(ConsentReason::CoverScreen)
+        );
         // Whoever put it there.
         for id in 0..2 {
             world = World::new();
@@ -1449,6 +1460,12 @@ mod tests {
         for x in [950, 1500] {
             assert_eq!(world.update(USERS, to(x)), ask(ConsentReason::ShowPrivate));
         }
+        // Nobody knows where the monitors are.
+        world.desktop = DesktopLayout::default();
+        let Verdict::Ask(reasons) = world.update(USERS, to(500)) else {
+            panic!("it may show more");
+        };
+        assert!(reasons.contains(&ConsentReason::ShowPrivate));
     }
 
     #[test]

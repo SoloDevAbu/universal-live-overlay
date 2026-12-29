@@ -129,6 +129,37 @@ fn a_window_that_is_opened_again_gets_its_overlay_back() {
 }
 
 #[test]
+fn a_source_that_is_back_waits_while_nothing_may_be_covered() {
+    let (mut engine, fake) = setup();
+    let overlay = create(&mut engine, WINDOW);
+    engine.hold_sources(true);
+    close_window(&mut engine, &fake, vec![]);
+    fake.set_sources(with_player_windows([window(900, "Sample video")]));
+    assert_eq!(engine.recovery_wanted(), None);
+    assert!(!engine.recover());
+    assert_eq!(info(&engine, overlay.id).state, OverlayState::SourceLost);
+
+    engine.hold_sources(false);
+    let reason = engine.recovery_wanted();
+    assert!(reason.is_some());
+    engine.hold_sources(false);
+    assert_eq!(engine.recovery_wanted(), reason, "that is nothing new");
+    assert!(engine.recover());
+    assert_eq!(info(&engine, overlay.id).state, OverlayState::Live);
+
+    // The user's own click does not wait.
+    engine.hold_sources(true);
+    end(
+        &mut engine,
+        &fake,
+        CaptureTarget::window(900),
+        SessionEndReason::SourceClosed,
+    );
+    let back = engine.reconnect_overlay(overlay.id).expect("it is there");
+    assert_eq!(back.state, OverlayState::Live);
+}
+
+#[test]
 fn another_window_of_the_application_is_not_taken_instead() {
     let (mut engine, fake) = setup();
     let overlay = create(&mut engine, WINDOW);

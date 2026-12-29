@@ -687,6 +687,52 @@ fn only_one_agent_has_the_turn_and_a_question_blocks_the_others() {
 }
 
 #[test]
+fn no_overlay_comes_back_on_top_of_a_question() {
+    let mut fake = None;
+    let app = TestApp::start_on("agents-lost-source", |events| {
+        let backend = FakeBackend::with_sample_sources(events);
+        fake = Some(backend.handle());
+        backend
+    });
+    let fake = fake.expect("backend was created");
+    app.let_agents_in(true);
+    let mut agent = Agent::add(&app, "Helper");
+    let own = agent.overlay();
+    let id = agent.start(
+        "update_overlay",
+        json!({ "overlay_id": own, "click_through": true }),
+    );
+    let question = app.question();
+
+    // The window closes and is opened again.
+    let mut sources = ulo_core::engine::fake::sample_sources();
+    let mut window = sources.windows.remove(0);
+    fake.set_sources(sources.clone());
+    let target = ulo_core::engine::CaptureTarget::window(101);
+    let session = fake.session_for(target).expect("session").id;
+    fake.end_session(session, ulo_core::engine::SessionEndReason::SourceClosed);
+    let start = Instant::now();
+    while app.overlays()[0]["state"] != "sourceLost" {
+        assert!(start.elapsed() < PATIENCE, "it is never lost");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    window.id = 201;
+    sources.windows.insert(0, window);
+    fake.set_sources(sources);
+    // Without a question it would be back long before.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(app.overlays()[0]["state"], "sourceLost");
+
+    app.reply(&question, false);
+    agent.finish(id).expect_err("no");
+    let start = Instant::now();
+    while app.overlays()[0]["state"] != "live" {
+        assert!(start.elapsed() < PATIENCE, "it never comes back");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn a_question_goes_away_with_its_agent() {
     let app = TestApp::start_with_agents("agents-gone");
     let mut agent = Agent::add(&app, "Helper");

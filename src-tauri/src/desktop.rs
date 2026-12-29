@@ -418,12 +418,12 @@ impl Attention {
     /// the same time: there is only one question.
     fn set<R: Runtime>(&self, window: &tauri::WebviewWindow<R>, wanted: bool) {
         if wanted {
-            let before = if !window.is_visible().unwrap_or(true) {
-                Leave::Hidden
-            } else if window.is_minimized().unwrap_or(false) {
-                Leave::Minimized
-            } else {
-                Leave::Open
+            let hidden = !window.is_visible().unwrap_or(true);
+            let before = match window.is_minimized().unwrap_or(false) {
+                // On macOS a window in the Dock does not count as visible.
+                true if !hidden || cfg!(target_os = "macos") => Leave::Minimized,
+                _ if hidden => Leave::Hidden,
+                _ => Leave::Open,
             };
             let place = platform::place(window);
             self.changed().get_or_insert((before, place));

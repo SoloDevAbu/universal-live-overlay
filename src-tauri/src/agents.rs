@@ -230,6 +230,26 @@ impl Agents for Door {
     }
 }
 
+/// Keeps a question in sight for as long as it exists.
+struct Shown<'a>(&'a AgentService);
+
+impl<'a> Shown<'a> {
+    fn new(service: &'a AgentService) -> Self {
+        let shown = Self(service);
+        // An overlay that comes back would come up on top of it.
+        service.host.hold_sources(true);
+        (service.hooks.attention)(true);
+        shown
+    }
+}
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        (self.0.hooks.attention)(false);
+        self.0.host.hold_sources(false);
+    }
+}
+
 // What the app itself uses.
 impl AgentService {
     pub fn new(
@@ -974,7 +994,7 @@ impl AgentService {
         // Agents that wait for their turn are told that it will take a while.
         self.wake();
         self.announce();
-        (self.hooks.attention)(true);
+        let shown = Shown::new(self);
 
         let until = Instant::now() + timeout;
         let result = loop {
@@ -1010,7 +1030,7 @@ impl AgentService {
                 limits.answered(result.is_ok(), now);
             }
         }
-        (self.hooks.attention)(false);
+        drop(shown);
         self.announce();
         result
     }

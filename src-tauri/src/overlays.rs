@@ -77,6 +77,9 @@ pub trait OverlayService: Send + Sync {
         configs: Vec<OverlayConfig>,
         replace: bool,
     ) -> Result<Vec<Option<OverlayInfo>>, CommandError>;
+    /// While `hold` is on, no overlay that lost its source comes back by
+    /// itself. See [`Engine::hold_sources`].
+    fn hold_sources(&self, hold: bool);
     /// The sources the user can pick for an overlay that lost its own, the
     /// likeliest first.
     fn recovery_candidates(&self, id: OverlayId) -> Result<Vec<SourceCandidate>, CommandError>;
@@ -385,6 +388,10 @@ impl<B: CaptureBackend + 'static> OverlayService for EngineHost<B> {
             ));
         }
         Ok(engine.privacy_mode())
+    }
+
+    fn hold_sources(&self, hold: bool) {
+        self.batch(|engine| engine.hold_sources(hold));
     }
 
     fn bring_on_screen(&self) -> Result<bool, CommandError> {

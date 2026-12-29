@@ -18,7 +18,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
@@ -27,7 +27,9 @@ use tokio_util::sync::CancellationToken;
 use crate::endpoint::connect;
 use crate::key::{self, AgentKey, Nonces, Side};
 use crate::tools;
-use crate::wire::{Bytes32, FromApp, FromHelper, MAX_REPLY_BYTES, PROTOCOL, Receiver, Reply, send};
+use crate::wire::{
+    Bytes32, FromApp, FromHelper, MAX_REPLY_BYTES, PROTOCOL, Receiver, Reply, line, send,
+};
 
 /// How long the app may take to let the helper in.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -192,22 +194,16 @@ impl Drop for Connection {
 
 impl Link {
     async fn call(&self, tool: &str, arguments: Value, cancelled: &CancellationToken) -> Reply {
-        let connection = match self.connection().await {
-            Ok(connection) => connection,
-            Err(text) => return Reply::failed(text),
-        };
         let id = self.next_call.fetch_add(1, Ordering::Relaxed);
-        let Some(mut answer) = connection.expect(id) else {
-            return Reply::failed(CLOSED);
-        };
         let call = FromHelper::Call {
             id,
             tool: tool.to_owned(),
             arguments,
         };
-        if connection.send(&call).await.is_err() {
-            return Reply::failed(CLOSED);
-        }
+        let (connection, mut answer) = match self.send(id, &call).await {
+            Ok(sent) => sent,
+            Err(text) => return Reply::failed(text),
+        };
         tokio::select! {
             reply = &mut answer => reply.unwrap_or_else(|_| Reply::failed(CLOSED)),
             () = cancelled.cancelled() => {
@@ -215,6 +211,26 @@ impl Link {
                 Reply::failed(CANCELLED)
             }
         }
+    }
+
+    /// Sends call `id` and says where its answer will arrive.
+    async fn send(
+        &self,
+        id: u64,
+        call: &FromHelper,
+    ) -> Result<(Arc<Connection>, oneshot::Receiver<Reply>), String> {
+        // The app may have closed the connection since the last call without
+        // anybody having noticed. It has not seen this call then.
+        for _ in 0..2 {
+            let connection = self.connection().await?;
+            if let Some(answer) = connection.expect(id)
+                && connection.send(call).await.is_ok()
+            {
+                return Ok((connection, answer));
+            }
+            connection.close();
+        }
+        Err(CLOSED.to_owned())
     }
 
     async fn connection(&self) -> Result<Arc<Connection>, String> {
@@ -291,9 +307,14 @@ impl Connection {
         self.with_waiting(|waiting| *waiting = None);
     }
 
+    /// Fails only when the app cannot have received the whole message.
     async fn send(&self, message: &FromHelper) -> io::Result<()> {
+        let line = line(message)?;
         let mut write = self.write.lock().await;
-        send(&mut *write, message).await
+        write.write_all(&line).await?;
+        // Whether it has arrived is for the answer to tell.
+        let _ = write.flush().await;
+        Ok(())
     }
 }
 

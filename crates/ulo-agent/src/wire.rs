@@ -167,10 +167,15 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    writer.write_all(&line(message)?).await?;
+    writer.flush().await
+}
+
+/// Without its end, a message counts as none.
+pub(crate) fn line<T: Serialize>(message: &T) -> io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
-    writer.write_all(&line).await?;
-    writer.flush().await
+    Ok(line)
 }
 
 #[cfg(test)]

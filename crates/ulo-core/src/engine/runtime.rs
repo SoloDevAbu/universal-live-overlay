@@ -132,6 +132,9 @@ pub struct Engine<B: CaptureBackend> {
     /// or when the first of them was opened: tells whether an overlay was put where it can hardly be
     /// reached on purpose.
     seen_desktop: Option<DesktopLayout>,
+    /// While on, lost sources are not looked for, see
+    /// [`Engine::hold_sources`].
+    sources_held: bool,
     /// Counts the reasons to look for lost sources, see
     /// [`Engine::recovery_wanted`].
     reasons_to_look: u64,
@@ -161,6 +164,7 @@ impl<B: CaptureBackend> Engine<B> {
             desktop_changed: false,
             desktop_failures: 0,
             seen_desktop: None,
+            sources_held: false,
             reasons_to_look: 0,
             plan: Tier::Pro.capabilities(),
         }

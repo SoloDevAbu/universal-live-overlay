@@ -872,7 +872,8 @@ database holds a value derived from the key, not the key. The Pro license is che
 service starts and whenever the license changes.
 
 **Changes happen one at a time.** A change has the *turn*, and keeps it while the user is asked. So
-nothing moves over the question, and no second agent can ask at the same time. After a yes the
+nothing moves over the question, and no second agent can ask at the same time. Overlays that lost
+their source are not reconnected meanwhile, unless the user does it. After a yes the
 request is judged again as things are then: if it would now do more than the user agreed to, it
 does not happen.
 
