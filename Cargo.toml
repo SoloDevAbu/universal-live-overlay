@@ -9,6 +9,7 @@ rust-version = "1.92"
 publish = false
 
 [workspace.dependencies]
+ulo-agent = { path = "crates/ulo-agent" }
 ulo-core = { path = "crates/ulo-core" }
 ulo-license = { path = "crates/ulo-license" }
 ulo-storage = { path = "crates/ulo-storage" }
@@ -32,8 +33,20 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
 open = "5"
 dunce = "1"
+# Finds the app's data folder the way Tauri does, before Tauri runs.
+dirs = "6"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tauri-build = { version = "2", features = [] }
+
+# The official MCP library, without its web transports.
+rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io"] }
+# Named pipes on Windows, Unix sockets elsewhere.
+interprocess = { version = "2.4", features = ["tokio"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = "0.7"
+hmac = "0.13"
+sha2 = "0.11"
+getrandom = "0.4"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

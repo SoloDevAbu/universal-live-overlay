@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ulo_core::engine::OverlayId;
+use ulo_core::engine::{OverlayConfig, OverlayId};
 use ulo_core::ipc::{CommandError, ErrorCode};
 use ulo_core::layout::{
     LayoutDetails, LayoutInfo, LayoutItemInfo, LayoutRestoreResult, SavedOverlay,
@@ -292,9 +292,25 @@ impl LayoutService {
         }
     }
 
+    /// A layout's name and its overlays as they would be opened.
+    pub fn contents(&self, id: i64) -> Result<(String, Vec<OverlayConfig>), CommandError> {
+        let layout = self.get(id)?;
+        let overlays = layout.items.into_iter().map(|(_, saved)| saved.config);
+        Ok((layout.summary.name, overlays.collect()))
+    }
+
     /// Opens a layout's overlays, in place of the ones that are open unless
     /// `keep_open`.
     pub fn restore(&self, id: i64, keep_open: bool) -> Result<LayoutRestoreResult, CommandError> {
+        self.open(id, keep_open).map(|(result, _)| result)
+    }
+
+    /// Like [`LayoutService::restore`], and says which overlays it opened.
+    pub fn open(
+        &self,
+        id: i64,
+        keep_open: bool,
+    ) -> Result<(LayoutRestoreResult, Vec<OverlayId>), CommandError> {
         let _in_order = self.in_order();
         let layout = self.get(id)?;
         let (configs, shortcuts): (Vec<_>, Vec<_>) = layout
@@ -351,7 +367,8 @@ impl LayoutService {
         if let Err(error) = self.announce_list() {
             tracing::warn!(code = ?error.code, "could not read the layouts after opening one");
         }
-        Ok(result)
+        let opened = opened.iter().flatten().map(|info| info.id).collect();
+        Ok((result, opened))
     }
 
     fn forget_closed_overlays(&self) {

@@ -3,4 +3,4 @@
 /**
  * Everything that can be part of one tier and not of another.
  */
-export type Feature = "monitorCapture" | "savedLayouts" | "layoutRestore" | "customization" | "magnification" | "customShortcuts" | "performanceControls" | "snapping" | "interactiveMode";
+export type Feature = "monitorCapture" | "savedLayouts" | "layoutRestore" | "customization" | "magnification" | "customShortcuts" | "performanceControls" | "snapping" | "interactiveMode" | "agentControl";

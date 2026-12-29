@@ -199,6 +199,7 @@ mod tests {
             restore_last_layout: Some(true),
             close_to_tray: Some(false),
             check_for_updates: Some(false),
+            agent_control: Some(true),
         };
         let saved = storage.settings().update(&patch).expect("update");
         let loaded = storage.settings().load().expect("load");

@@ -24,18 +24,21 @@ auto-launch.workspace = true
 tauri-plugin-single-instance.workspace = true
 tauri-plugin-updater.workspace = true
 open.workspace = true
+dirs.workspace = true
 dunce.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ulo-agent.workspace = true
 ulo-core.workspace = true
 ulo-license.workspace = true
 ulo-storage.workspace = true
 
 [dev-dependencies]
 data-encoding.workspace = true
-getrandom = "0.4"
+getrandom.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 rusqlite.workspace = true
 # Signs made-up updates the way the Tauri CLI does.
 minisign = "0.11"

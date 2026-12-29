@@ -3,6 +3,8 @@
 //! catches a command that was renamed, lost an argument or was never
 //! registered, which no unit test of the functions behind it can.
 
+mod agents;
+
 use std::ffi::{OsStr, OsString};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -25,6 +27,9 @@ use crate::layouts::{LayoutService, restore_last_in_background};
 use crate::licensing::testing::TestSeller;
 use crate::state::AppState;
 use crate::updates::testing::FakeUpdates;
+
+/// Long enough for a test to answer.
+pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What the app asked of the system around it.
 #[derive(Clone, Default)]

@@ -62,6 +62,8 @@ pub enum Feature {
     Snapping,
     /// Passing clicks and scrolling on to the source.
     InteractiveMode,
+    /// Letting AI agents on the same computer work with the app.
+    AgentControl,
 }
 
 impl Feature {
@@ -75,6 +77,7 @@ impl Feature {
         Self::PerformanceControls,
         Self::Snapping,
         Self::InteractiveMode,
+        Self::AgentControl,
     ];
 }
 
@@ -139,6 +142,7 @@ fn feature_text(feature: Feature) -> &'static str {
         Feature::PerformanceControls => "Advanced performance controls are part of Pro.",
         Feature::Snapping => "Snapping is part of Pro.",
         Feature::InteractiveMode => "Interactive mode is part of Pro.",
+        Feature::AgentControl => "Letting AI agents use the app is part of Pro.",
     }
 }
 
@@ -288,6 +292,13 @@ impl Capabilities {
             default.restore_last_layout,
         ) {
             self.require(Feature::LayoutRestore)?;
+        }
+        if chosen(
+            before.agent_control,
+            after.agent_control,
+            default.agent_control,
+        ) {
+            self.require(Feature::AgentControl)?;
         }
         Ok(())
     }
@@ -670,6 +681,13 @@ mod tests {
                     ..default.clone()
                 },
                 Feature::LayoutRestore,
+            ),
+            (
+                Settings {
+                    agent_control: true,
+                    ..default.clone()
+                },
+                Feature::AgentControl,
             ),
         ];
         for (changed, feature) in cases {

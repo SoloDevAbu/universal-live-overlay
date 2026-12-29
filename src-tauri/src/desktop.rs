@@ -18,6 +18,7 @@ use ulo_core::ipc::NAVIGATE_EVENT;
 use ulo_core::shortcuts::{Accelerator, Key, NamedKey, SHORTCUT_RECORDED_EVENT, ShortcutAction};
 
 use crate::actions::{ActionQueue, Job, Shell};
+use crate::agents::AgentService;
 use crate::layouts::LayoutService;
 use crate::overlays::OverlayService;
 use crate::shortcuts::{HotkeyRefused, HotkeyRegistrar};
@@ -369,6 +370,71 @@ impl<R: Runtime> Shell for DesktopShell<R> {
         // so it is not taken for a second start of a running app.
         self.0.request_restart();
     }
+
+    fn stop_agents(&self) {
+        if let Some(agents) = self.0.try_state::<Arc<AgentService>>() {
+            agents.pause();
+        }
+    }
+}
+
+/// Shows the main window over everything else while an agent waits for the
+/// user's answer, and puts it back where it was afterwards.
+#[derive(Debug, Default)]
+pub struct Attention {
+    /// What was done to the window for the question that is open.
+    changed: Mutex<Option<WindowBefore>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WindowBefore {
+    Shown,
+    Minimized,
+    Hidden,
+}
+
+impl Attention {
+    /// For [`crate::agents::AgentHooks::attention`]. Not for the main thread.
+    pub fn hook<R: Runtime>(app: AppHandle<R>) -> impl Fn(bool) + Send + Sync {
+        let attention = Self::default();
+        move |wanted| {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                attention.set(&window, wanted);
+            }
+        }
+    }
+
+    /// Each step is tried even when one before it failed.
+    fn set<R: Runtime>(&self, window: &tauri::WebviewWindow<R>, wanted: bool) {
+        let mut changed = self.changed.lock().unwrap_or_else(PoisonError::into_inner);
+        if wanted {
+            let before = if !window.is_visible().unwrap_or(true) {
+                WindowBefore::Hidden
+            } else if window.is_minimized().unwrap_or(false) {
+                WindowBefore::Minimized
+            } else {
+                WindowBefore::Shown
+            };
+            changed.get_or_insert(before);
+            let _ = window.unminimize();
+            let _ = window.show();
+            // Above the overlays, too. It does not take the keyboard: what
+            // the user is typing elsewhere must not answer the question.
+            let _ = window.set_always_on_top(true);
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+            return;
+        }
+        let Some(before) = changed.take() else {
+            return;
+        };
+        let _ = window.request_user_attention(None);
+        let _ = window.set_always_on_top(false);
+        match before {
+            WindowBefore::Shown => {}
+            WindowBefore::Minimized => drop(window.minimize()),
+            WindowBefore::Hidden => drop(window.hide()),
+        }
+    }
 }
 
 /// The actions thread ends the app only after the engine closed everything.
@@ -602,6 +668,9 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
         RunEvent::Exit => {
             if let Some(layouts) = app.try_state::<Arc<LayoutService>>() {
                 layouts.last_layout_is_fine();
+            }
+            if let Some(agents) = app.try_state::<Arc<AgentService>>() {
+                agents.close();
             }
         }
         _ => {}

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Manager, Runtime, State};
+use ulo_core::agent::{AddedAgent, AgentsStatus};
 use ulo_core::engine::{
     CaptureTarget, CreateOverlay, OverlayId, OverlayInfo, OverlayPatch, PermissionState,
     SourceCandidate, SourceList,
@@ -23,6 +24,7 @@ use ulo_core::{Settings, SettingsPatch};
 use ulo_storage::{Fact, Storage, StorageError};
 
 use crate::actions::{ActionQueue, Job};
+use crate::agents::AgentService;
 use crate::layouts::LayoutService;
 use crate::licensing::{Licensing, needs_pro};
 use crate::overlays::OverlayService;
@@ -116,6 +118,7 @@ pub fn settings_update(
     auto_launch: State<'_, Arc<dyn AutoLaunch>>,
     licensing: State<'_, Arc<Licensing>>,
     updates: Updates<'_>,
+    agents: AgentsState<'_>,
     patch: SettingsPatch,
 ) -> CommandResult<Settings> {
     guarded(|| {
@@ -133,6 +136,7 @@ pub fn settings_update(
             &host,
             auto_launch.as_ref(),
             &updates,
+            &agents,
             patch.launch_at_startup,
             |storage| storage.settings().update(&patch),
         )
@@ -146,6 +150,7 @@ pub fn settings_reset(
     host: Host<'_>,
     auto_launch: State<'_, Arc<dyn AutoLaunch>>,
     updates: Updates<'_>,
+    agents: AgentsState<'_>,
 ) -> CommandResult<Settings> {
     guarded(|| {
         let _in_order = state.settings_order();
@@ -154,6 +159,7 @@ pub fn settings_reset(
             &host,
             auto_launch.as_ref(),
             &updates,
+            &agents,
             Some(Settings::default().launch_at_startup),
             |storage| storage.settings().reset(),
         )
@@ -161,8 +167,8 @@ pub fn settings_reset(
 }
 
 /// Saves changed settings and applies them where they take effect outside
-/// the database: the capture engine, the update check and the system's
-/// startup entry.
+/// the database: the capture engine, the update check, the door for AI
+/// agents and the system's startup entry.
 /// `launch_at_startup` is what the change makes of that setting, if it
 /// touches it. The caller holds `AppState::settings_order`.
 ///
@@ -174,6 +180,7 @@ fn change_settings(
     host: &Arc<dyn OverlayService>,
     auto_launch: &dyn AutoLaunch,
     updates: &UpdateService,
+    agents: &Arc<AgentService>,
     launch_at_startup: Option<bool>,
     change: impl FnOnce(&Storage) -> Result<Settings, StorageError>,
 ) -> CommandResult<Settings> {
@@ -205,6 +212,7 @@ fn change_settings(
     };
     host.apply_settings(&settings);
     updates.set_allowed(settings.check_for_updates);
+    agents.set_wanted(settings.agent_control);
     Ok(settings)
 }
 
@@ -359,16 +367,28 @@ pub fn license_status(licensing: State<'_, Arc<Licensing>>) -> CommandResult<Lic
 #[tauri::command(async)]
 pub fn license_activate(
     licensing: State<'_, Arc<Licensing>>,
+    agents: AgentsState<'_>,
     key: String,
 ) -> CommandResult<LicenseStatus> {
-    guarded(|| licensing.activate(&key))
+    guarded(|| {
+        let status = licensing.activate(&key)?;
+        agents.refresh();
+        Ok(status)
+    })
 }
 
 /// Takes the license key off this device. Overlays, settings and shortcuts
 /// stay as they are.
 #[tauri::command(async)]
-pub fn license_remove(licensing: State<'_, Arc<Licensing>>) -> CommandResult<LicenseStatus> {
-    guarded(|| licensing.remove())
+pub fn license_remove(
+    licensing: State<'_, Arc<Licensing>>,
+    agents: AgentsState<'_>,
+) -> CommandResult<LicenseStatus> {
+    guarded(|| {
+        let status = licensing.remove()?;
+        agents.refresh();
+        Ok(status)
+    })
 }
 
 /// Every action with its shortcut and whether the system accepted it.
@@ -692,6 +712,41 @@ pub fn update_download(updates: Updates<'_>) -> CommandResult<UpdateStatus> {
 #[tauri::command]
 pub fn update_install(updates: Updates<'_>) -> CommandResult<UpdateStatus> {
     guarded(|| updates.install())
+}
+
+// AI agents.
+
+type AgentsState<'a> = State<'a, Arc<AgentService>>;
+
+/// Who may come in, what they did, and the question that is open.
+#[tauri::command(async)]
+pub fn agents_status(agents: AgentsState<'_>) -> CommandResult<AgentsStatus> {
+    guarded(|| agents.status())
+}
+
+/// Lets another agent in. Its key is in the answer and never again.
+#[tauri::command(async)]
+pub fn agent_add(agents: AgentsState<'_>, name: String) -> CommandResult<AddedAgent> {
+    guarded(|| agents.add(&name))
+}
+
+/// Takes an agent's key away and ends its connections.
+#[tauri::command(async)]
+pub fn agent_remove(agents: AgentsState<'_>, id: i64) -> CommandResult<AgentsStatus> {
+    guarded(|| agents.remove(id))
+}
+
+/// The user's answer to the question with this id. Only the window can call
+/// it: agents have no way to a command.
+#[tauri::command(async)]
+pub fn agent_consent_answer(agents: AgentsState<'_>, id: u32, allow: bool) -> CommandResult<()> {
+    guarded(|| agents.answer(id, allow))
+}
+
+/// Lets the agents go on after emergency recovery has stopped them.
+#[tauri::command(async)]
+pub fn agents_resume(agents: AgentsState<'_>) -> CommandResult<AgentsStatus> {
+    guarded(|| agents.resume())
 }
 
 #[cfg(test)]

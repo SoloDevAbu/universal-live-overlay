@@ -6,4 +6,4 @@ import type { RefreshRate } from "./RefreshRate";
  * A partial change to [`Settings`]: only the fields that are present
  * are changed. Unknown fields are rejected.
  */
-export type SettingsPatch = { appearance?: Appearance, defaultRefreshRate?: RefreshRate, adaptiveRefresh?: boolean, resolutionScalePercent?: number, defaultOpacityPercent?: number, snappingEnabled?: boolean, snapDistancePx?: number, excludeOverlaysFromCapture?: boolean, launchAtStartup?: boolean, startMinimized?: boolean, restoreLastLayout?: boolean, closeToTray?: boolean, checkForUpdates?: boolean, };
+export type SettingsPatch = { appearance?: Appearance, defaultRefreshRate?: RefreshRate, adaptiveRefresh?: boolean, resolutionScalePercent?: number, defaultOpacityPercent?: number, snappingEnabled?: boolean, snapDistancePx?: number, excludeOverlaysFromCapture?: boolean, launchAtStartup?: boolean, startMinimized?: boolean, restoreLastLayout?: boolean, closeToTray?: boolean, checkForUpdates?: boolean, agentControl?: boolean, };
